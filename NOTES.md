@@ -105,7 +105,11 @@ Textured outputs differ from stock on about 0.5% of pixels (texel-edge ties).
 |---|---|---|
 | Flat colour, K=16 | 10.6 fps | 3.8 fps |
 | Textured, K=16 | ~155 ms per frame (6.4 fps) | ~700 ms per frame |
-| + sprites and 2 see-through layers | ~190 ms per frame | (not measured) |
+| + sprites and 2 see-through layers | ~190–200 ms per frame | (not measured) |
+
+Frame time by stage, 160x100 K=16 (`exp/layer_prof.py`, synchronised so ~10% inflated): peel 62 ms (16 layers at ~4 ms,
+mostly per-layer overhead for small matrices), pixel MLP 50, solid texture fetch 29, wraps 20 (4 at ~5), wall tokens 17,
+see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 | Stock module (flat, 160×100) | 45 s per frame | — |
 
 - **List depth K:** cost is linear, about 5 ms per slot at 160×100 and 37 units per pixel per slot. In E1M1, K=24 fixes
@@ -138,6 +142,11 @@ Textured outputs differ from stock on about 0.5% of pixels (texel-edge ties).
 - **`mul(a, b)`:** `a` must stay above about −10. Put the bounded operand first.
 - **ViZDoom:** `TURN_LEFT_RIGHT_DELTA` had no effect, so comparisons face 0°. `warp x y` works. At (3120, 2240) the
   real game stands at z=224 where every nearby floor is 184: unexplained, so do not use that view.
+- **Query length divides sharpness:** attention normalises the query, so a peel query (thermometer, |q| = sqrt(W))
+  gets beta / sqrt(W). The peel now uses `3e6 * sqrt(W)`; before, score gaps of ~3e-5 blended two list entries.
+- **Exact depth ties** (a thing standing on a wall line, seen square-on) blend list entries; sprites get +2e-5 score.
+- **blocked can be 2** (floor above ceiling: below one threshold and above the other); earlier stops count double in
+  the first-stop rule, or such a slot becomes a second "first" and the ids add up.
 - **Odd heights:** the middle pixel row sits on the horizon (`v = 0`, `1/v` infinite, NaN). Use even H.
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
 

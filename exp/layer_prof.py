@@ -36,3 +36,17 @@ sc = eng._scale(ss); torch.cuda.synchronize(); t=time.time()
 for li in range(len(layers)): sc = eng._scale(ss)
 torch.cuda.synchronize(); print('scales %.1f ms' % ((time.time()-t)*1000))
 
+# by stage. Engine layer li holds the compiler's layer li + 1 (the compiler counts the embedding as layer 0).
+def role(a):
+    nv = len(a['value'])
+    return {1: 'texture wraps', 192: 'texture fetch (solid)', 256: 'texture fetch (see-through)'}.get(nv, 'pixel read' if a['beta'] == 1000.0 else 'peel')
+roles = {a['layer'] - 1: role(a) for a in c.attns}
+first_peel = min(li for li, r in roles.items() if r == 'peel'); last_peel = max(li for li, r in roles.items() if r == 'peel')
+stage = {}
+for (li, kind), dt in T.items():
+    if kind == 'attn': nm = roles.get(li, '?')
+    elif li < first_peel: nm = 'wall tokens (MLP)'
+    elif li <= last_peel: nm = 'column MLP (between peels)'
+    else: nm = 'pixel MLP (tests, coords, row picks)'
+    stage[nm] = stage.get(nm, 0) + dt
+print({k: round(v * 1000, 1) for k, v in sorted(stage.items(), key=lambda kv: -kv[1])})

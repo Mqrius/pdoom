@@ -33,7 +33,8 @@ def compile_vis(tex=False):
     c = Circuit()
     I = c.input
     # Doom's colormaps: level = startmap - distance term, clamped to 0..31; level l is about 1 - l/32 as bright
-    doom_light = lambda sm, dl: 1.0 - (c.relu(sm - dl) - c.relu(sm - dl - 31.0)) / 32.0
+    # (times 0.95: ViZDoom's ZDoom renderer reads ~5% darker than this in matching views)
+    doom_light = lambda sm, dl: 0.95 - (c.relu(sm - dl) - c.relu(sm - dl - 31.0)) * (0.95 / 32.0)
     px, py, e, ca, sa = I('px'), I('py'), I('e'), I('ca'), I('sa')
     iscol, ispix = I('iscol'), I('ispix')
     # ---- wall data (the map, as a prompt)
@@ -80,11 +81,14 @@ def compile_vis(tex=False):
     # GPU rasterisers: a wall owns the ray through its first end but not through its last, so walls meeting at a
     # corner never both claim (or both miss) the column through it.
     S_COV, EDGE = 1e6, 2e-6
+    # A thing standing on a wall line ties with the wall exactly (seen square-on), and an exact tie blends the two list
+    # entries into garbage. Sprites count as a hair nearer (2e-5 of score: ~0.002 map units up close), decisively.
+    sbias = spr * 2e-5 if tex else 0.0
     for x in range(W):
         cA, cB = pA + ucol[x] * qA, pB + ucol[x] * qB
         cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw - 2.5, S=100) + \
               c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) - 2.5, S=100)
-        fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0))
+        fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0 + sbias))
     key = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)] + [lit(0.0)] * W + [w * -LAM for w in wone]
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
@@ -115,7 +119,9 @@ def compile_vis(tex=False):
     query = therm + check
     slots = []
     for k in range(K):
-        out = c.attend(query, key, wone + payload, iscol * 50.0 - 25.0, beta=3e6, into=check + [None] * len(payload))
+        # attention normalises the query, and |therm| = sqrt(W): scale beta up by that, or near ties blend (3e6 / sqrt(W)
+        # left score gaps of ~3e-5 at a few logits)
+        out = c.attend(query, key, wone + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W), into=check + [None] * len(payload))
         p = out[NW:]
         thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
         inv = p[11] + c.mul(u, p[12])                                        # inverse depth here (map units / 4096)
@@ -151,10 +157,13 @@ def compile_vis(tex=False):
         low.append(c.cstep(tlo - v)); high.append(c.cstep(v - thi))
         blocked.append(low[-1] + high[-1])
         fl.append(c.cstep(tfl - v)); ce.append(c.cstep(v - tce))
+    for k in range(K): c.output('dbg_blk%d' % k, blocked[k]); c.output('dbg_sid%d' % k, sl[k][0] * 256 + sl[k][1] * 16 + sl[k][2])
     first = []
     for k in range(K):
         mine = blocked[k] if k < K - 1 else lit(1.0)           # the last slot always stops it: fuzz, not holes
-        first.append(c.cstep(mine - sum(blocked[:k], lit(0.0)) - 0.5, S=100))
+        # blocked is 2 where a sector's floor is above its ceiling (below the one, above the other): earlier stops
+        # count double, so such a slot can never be a second "first"
+        first.append(c.cstep(mine - 2.0 * sum(blocked[:k], lit(0.0)) - 0.5, S=100))
     for i in range(3):
         c.output('d%d' % i, sum((c.sel(first[k], sl[k][i]) for k in range(K)), lit(0.0)))
     isF = [c.cstep(first[k] + fl[k] - 1.5, S=100) for k in range(K)]
@@ -338,12 +347,12 @@ def embed(c, P, eye, ang):
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
         sp = slice(NL, NW)                                   # sprites: walls whose ends turn with the camera
-        TP = np.array([[o['x'], o['y']] for o in spr], float) / SC
+        TP = np.array([[o['x'], o['y']] for o in spr], float).reshape(-1, 2) / SC
         vals['ax'][sp], vals['ay'][sp] = TP[:, 0], TP[:, 1]; vals['bx'][sp], vals['by'][sp] = TP[:, 0], TP[:, 1]
         vals['aoff'][sp] = [o['aoff'] / SC for o in spr]; vals['boff'][sp] = [o['boff'] / SC for o in spr]
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         for nm, fld in (('fR', 'f'), ('cR', 'c'), ('fL', 'f'), ('cL', 'c')): vals[nm][sp] = [o[fld] / SC for o in spr]
-        fs = np.array([o['fields'] for o in spr])
+        fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]
         vals['tb'][sp] = (np.arange(NL, NW) + 1) / NW
         pr = slice(lay['per'], lay['tex']); nn = np.arange(*NPER)
