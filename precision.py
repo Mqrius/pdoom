@@ -43,7 +43,9 @@ def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, dev64=None):
     dev = x.device; dev64 = torch.device(dev64 or dev)
     rows = None if rows is None else torch.as_tensor(rows, device=dev64)
     h32 = run(model, x, None if rows is None else rows.to(dev)).to(dev64, torch.float64)
-    m64 = copy.deepcopy(model).to(dev64, torch.float64)
+    if dev64 == dev: m64 = copy.deepcopy(model).double()
+    else:                                           # copy via the host, never a second model on the GPU
+        m64 = copy.deepcopy(model.to('cpu')).to(dev64, torch.float64); model.to(dev)
     loc = torch.zeros(c.H, dtype=torch.float64, device=dev64)
 
     def layer_check(i, a, k, o64):
