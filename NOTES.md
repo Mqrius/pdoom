@@ -346,6 +346,22 @@ drift either). In one fp32 residual stream there is no per-channel dtype, so the
 rounding staircase (units, maybe a layer); the host must not round (it only copies). Not worth it while the drift
 fix holds.
 
+**First version built (2026-11-04): `ranges.py`, `exp/ranges_test.py` (movement stage, ~13 s, no GPU).** Each op
+records its units as math on its arguments (`Circuit.spec`); inputs declare ranges (`c.input(name, rng)`, movement's
+in `control.RANGES`); `c.assume(e, lo, hi, err=)` states what intervals cannot see (one-hot sums, minima, Newton
+steps), costs no units, and is listed in the report. Value sets are pieces (lo, hi, err, tie) so flags stay {0, 1};
+decisions near their threshold become ties (reported as blur, not error).
+- **Found:** `frac = pwl(|sC| * inv)` gets inputs up to ~1e7 (far corner, near-parallel move), where the pwl's two
+  ~1e11 gates round to garbage of a few units. Harmless in practice (non-crossing corners sit at frac + 2), fixed
+  anyway: `2 - relu(2 - x)` is exact there (silu's far negative side is 0) and 2 units cheaper. Movement A/B, 150
+  tics: one-tic max 0.0036 -> 0.0019, drift unchanged.
+- **Did not find the two known bugs** when reintroduced: the `mul` order in `recip` (bad only because a large r
+  comes with a small a; intervals do not pair them, so both orders bound the same) and the dirty flags (3.1 -> 3.4
+  on a worst-case `npfz` bound already far above reality). Worst-case intervals run ~10-100x above real errors and
+  lose correlations, so they catch gross problems (huge gates, range blow-ups, saturating ops fed millions) and not
+  1e-3-level ones that depend on how values move together. Those stay with the fp64 checker. Open: whether to go
+  further (relational ranges, or op error formulas evaluated on the values a short run actually sees).
+
 ## Ideas worth keeping
 - **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
   texture column per surface per screen column, just stretched) and floors/ceilings as horizontal spans (distance is
@@ -381,6 +397,7 @@ fix holds.
 - `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3). Drivers: `exp/control_test.py N seed stock
   prec [engine]`, `exp/render_prec.py`; `exp/row_probe.py` prints debug outputs along a pixel row (fp32 and fp64);
   `exp/engine_vs_stock.py` compares the two runtimes along a walk.
+- `ranges.py`: compile-time ranges and worst-case fp32 error per op (see Compile-time precision); `exp/ranges_test.py`.
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
   `attend` (full attention); the ballast B.
 - `stock.py`:

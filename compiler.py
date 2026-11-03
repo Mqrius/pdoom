@@ -47,9 +47,16 @@ class Circuit:
         s.n = 1; s.level = {0: 0}; s.units = {}; s.names = {}; s.inputs = {}; s.outputs = {}
         s.reads = []; s.attns = []; s.cse = {}; s.kinds = {}
         s.op = {0: ('ballast', '')}   # channel -> (the op that made it, where in the caller's code), for precision.py
+        # channel -> (args (E), units, decision?), each unit (coef, gate arg, gate slope, gate offset, up arg, up scale):
+        # coef * silu(slope * arg + offset) * scale * arg (an arg of None is the constant 1). What ranges.py evaluates
+        # to get each value's range and its worst fp32 error before anything runs.
+        s.spec = {}; s.declared = {}; s.assumed = []
 
-    def input(s, name):
-        c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; s.op[c] = ('input ' + name, ''); return E({c: 1.0})
+    def input(s, name, rng=None):
+        """rng: what the host may put there, for ranges.py: (lo, hi), or a list of exact values ([0, 1] for a flag)."""
+        c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; s.op[c] = ('input ' + name, '')
+        if rng is not None: s.declared[name] = rng
+        return E({c: 1.0})
 
     def lvl(s, *es):
         return max((s.level[k] for e in es for k in e), default=0)
@@ -66,12 +73,14 @@ class Circuit:
         s.kinds[(layer, len(s.units.get(layer, [])))] = 1
         s._unit(lit(K) + a, b, {c: 1.0}, layer)
         s._unit(lit(K), b, {c: -1.0}, layer)
+        s.spec[c] = ((a, b), [(1.0, 0, 1.0, K, 1, 1.0), (-1.0, None, 0.0, K, 1, 1.0)], False)
         return E({c: 1.0})
 
     def relu(s, a, S=2e4):
         """silu(S a)/S : a soft max(a, 0)."""
         a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
         s._unit(a * S, lit(1.0), {c: 1.0 / S}, layer)
+        s.spec[c] = ((a,), [(1.0 / S, 0, S, 0.0, None, 1.0)], False)
         return E({c: 1.0})
 
     def step(s, a, S=1e5, dedup=True):
@@ -87,6 +96,7 @@ class Circuit:
         s.kinds[(layer, len(s.units.get(layer, [])))] = 2
         s._unit(a * S + 7.0, lit(1.0), {c: 1.0}, layer)
         s._unit(a * S + 6.0, lit(1.0), {c: -1.0}, layer)
+        s.spec[c] = ((a,), [(1.0, 0, S, 7.0, None, 1.0), (-1.0, 0, S, 6.0, None, 1.0)], True)
         r = E({c: 1.0})
         if dedup: s.cse[key] = r
         return r
@@ -96,12 +106,14 @@ class Circuit:
         a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
         s._unit(a * S + 0.5, lit(1.0), {c: 1.0}, layer)
         s._unit(a * S - 0.5, lit(1.0), {c: -1.0}, layer)
+        s.spec[c] = ((a,), [(1.0, 0, S, 0.5, None, 1.0), (-1.0, 0, S, -0.5, None, 1.0)], True)
         return E({c: 1.0})
 
     def sel(s, flag, a, G=50.0):
         """flag * a for a clean 0/1 flag, without the multiplier: silu(G (flag - .5)) is G/2 or ~0."""
         flag, a = lit(flag), lit(a); layer = s.lvl(flag, a) + 1; c = s.new(layer)
         s._unit((flag - 0.5) * G, a * (2.0 / G), {c: 1.0}, layer)
+        s.spec[c] = ((flag, a), [(1.0, 0, G, -0.5 * G, 1, 2.0 / G)], False)
         return E({c: 1.0})
 
     def on(s, flag, a, G=30.0):
@@ -109,12 +121,14 @@ class Circuit:
         is 0, whatever a is, so tokens of other kinds leave an attention key exactly zero (and are never key candidates)."""
         flag, a = lit(flag), lit(a); layer = s.lvl(flag, a) + 1; c = s.new(layer)
         s._unit(flag * G, a, {c: 1.0 / (G / (1.0 + math.exp(-G)))}, layer)
+        s.spec[c] = ((flag, a), [(1.0 / (G / (1.0 + math.exp(-G))), 0, G, 0.0, 1, 1.0)], False)
         return E({c: 1.0})
 
     def buf(s, a):
         """Copy an expression into one fresh channel, ending any large cancellation inside it."""
         a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
         s._unit(lit(K), a, {c: 1.0 / (K * 0.99999999794)}, layer)
+        s.spec[c] = ((a,), [(1.0 / (K * 0.99999999794), None, 0.0, K, 0, 1.0)], False)
         return E({c: 1.0})
 
     def clamp1(s, a, S0=64.0):
@@ -124,6 +138,7 @@ class Circuit:
         s.kinds[(layer, len(s.units.get(layer, [])))] = 3
         s._unit((a + 1.0) * S0, lit(1.0), {c: 1.0 / S0}, layer)
         s._unit((a - 1.0) * S0, lit(1.0), {c: -1.0 / S0}, layer)
+        s.spec[c] = ((a,), [(1.0 / S0, 0, S0, S0, None, 1.0), (-1.0 / S0, 0, S0, -S0, None, 1.0)], False)
         return E({c: 1.0}) - 1.0
 
     def pwl(s, a, knots, vals, S=2e4):
@@ -135,6 +150,9 @@ class Circuit:
         for k, m in zip(knots[:-1], slopes):
             s._unit((a - k) * S, lit(1.0), {c: float(m - prev) / S}, layer); prev = m
         s._unit((a - knots[-1]) * S, lit(1.0), {c: float(-prev) / S}, layer)
+        cf = [float(m - p) / S for m, p in zip(slopes, [0.0] + list(slopes[:-1]))] + [float(-slopes[-1]) / S]
+        s.spec[c] = ((a,), [(1.0 / 0.7310585786, None, 0.0, 1.0, None, float(vals[0]))] +
+                     [(w_, 0, S, -S * float(k_), None, 1.0) for w_, k_ in zip(cf, knots)], False)
         return E({c: 1.0})
 
     def read(s, layer_min, query, gate_z, out_dim, name):
@@ -145,11 +163,11 @@ class Circuit:
         s.reads.append(dict(layer=layer, query=query, gate=gate_z, chans=chans, name=name))
         return [E({c: 1.0}) for c in chans]
 
-    def attend(s, query, key, value, gate, beta, into=None):
+    def attend(s, query, key, value, gate, beta, into=None, share=1.0):
         """Full (softmax) attention: every position compares its query with all earlier keys and takes the value
         of the best match. beta sets the sharpness; gate (an expression, ~+25 or ~-25) opens the output per
         position. into: per value, an existing channel to add the result to (a running total), or None for a
-        fresh channel."""
+        fresh channel. share: for ranges.py only: the read averages this many equal keys, and one holds the value."""
         query, key, value = [lit(e) for e in query], [lit(e) for e in key], [lit(e) for e in value]
         taken = {r['layer'] for r in s.reads} | {a['layer'] for a in s.attns}
         layer = s.lvl(*query, *key, *value, gate) + 1
@@ -161,8 +179,15 @@ class Circuit:
                 chans.append(s.new(layer - 1))            # readable by that layer's MLP
             else:
                 ch = next(iter(e)); s.level[ch] = max(s.level[ch], layer - 1); chans.append(ch)
-        s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans))
+        s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans, share=share))
         return [E({c: 1.0}) for c in chans]
+
+    def assume(s, a, lo, hi, err=None):
+        """Tell ranges.py that a stays in [lo, hi] (so is off by at most hi - lo), or by at most err: what interval
+        arithmetic cannot see, such as a minimum of correlated values or a converging Newton step. Costs nothing in
+        the network; any expression containing a (times a factor) benefits. ranges.report lists them all."""
+        a = lit(a); s.assumed.append((E(a), float(lo), float(hi), hi - lo if err is None else float(err), _origin()[1]))
+        return a
 
     def output(s, name, a):
         s.outputs[name] = lit(a)

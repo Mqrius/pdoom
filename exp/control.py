@@ -29,8 +29,17 @@ LINE = ['lax', 'lay', 'lbx', 'lby', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly
 NA, NB = 7, 8                     # query tokens per round
 
 
+FLAG = [0.0, 1.0]
+MAP, HGT = (-4096.0, 4096.0), (-1024.0, 1024.0)  # map coordinates, heights (map units)
+RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), sa=(-1.0, 1.0), mvx=(-32.0, 32.0),
+              mvy=(-32.0, 32.0), pz=HGT, pvz=(-64.0, 0.0), pfz=HGT, psf=HGT, psc=HGT, pth=(0.0, 1e4),
+              lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), lx0=MAP, lx1=MAP,
+              ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
+              lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0))   # every other input is a flag (ranges.py)
+
+
 def inp(c, name):
-    return E({c.inputs[name]: 1.0}) if name in c.inputs else c.input(name)
+    return E({c.inputs[name]: 1.0}) if name in c.inputs else c.input(name, RANGES.get(name, FLAG))
 
 
 def control_stage(c):
@@ -50,7 +59,9 @@ def control_stage(c):
         nxt = 0.0
         for i in range(n - 1, 0, -1):                  # on [k_{i-1}, k_i] the slope is sl[i-1]
             r = r + c.relu(kn[i] - a) * float(nxt - sl[i - 1]); nxt = sl[i - 1]
-        for _ in range(2): r = c.mul(r, 2.0 - c.mul(r, a))      # r on the gate side: a large up factor would cancel (K b)
+        r = c.assume(r, 1 / hi, 1.02 / lo)              # the chords lie above 1/a by under 2%
+        for _ in range(2):                               # r on the gate side: a large up factor would cancel (K b)
+            r = c.assume(c.mul(r, 2.0 - c.assume(c.mul(r, a), 0.98, 1.02)), 0.98 / hi, 1.02 / lo)
         return r
 
     def pmul(u, b):                                                    # u (any size, any sign) * b, exact to fp32
@@ -132,9 +143,16 @@ def control_stage(c):
         b0, b1 = ge(sC), ge(sC + nm)
         trail = AND(fx if ox < 0 else 1.0 - fx, fy if oy < 0 else 1.0 - fy)
         cr = AND(OR(AND(b0, 1.0 - b1), AND(b1, 1.0 - b0)), near, 1.0 - trail)
-        frac = c.pwl(c.mul(c.relu(sC) + c.relu(-sC), inv), [0.0, 2.0], [0.0, 2.0])
+        # min(x, 2) as 2 - relu(2 - x): x reaches ~1e7 for a far corner on a near-parallel line, where a pwl's two
+        # huge gates round to garbage (ranges.py); silu's far negative side is exactly 0 instead
+        frac = 2.0 - c.relu(2.0 - c.mul(c.relu(sC) + c.relu(-sC), inv))
+        # frac = |sC| / |nm|: fp32 holds both to ~2e-4 absolute, so a crossing (|sC| < |nm|) is good to ~2e-4 / |nm|:
+        # 0.05 once the move closes on the line by 4e-3 a tic; a closer-to-parallel graze can be off more (taken on
+        # trust here; intervals cannot pair a small |nm| with a small |sC|)
+        frac = c.assume(frac, 0.0, 2.0, err=0.05)
         fr.append(frac + 2.0 * (1.0 - cr)); crs.append(cr)
-    m01 = fr[0] - c.relu(fr[0] - fr[1]); m23 = fr[2] - c.relu(fr[2] - fr[3]); fmin = m01 - c.relu(m01 - m23)
+    mn = lambda a, b: c.assume(a - c.relu(a - b), 0.0, 4.0)                # fr in [0, 4]
+    m01 = mn(fr[0], fr[1]); m23 = mn(fr[2], fr[3]); fmin = mn(m01, m23)
     c._lines_dbg = dict(inv=inv, anm=anm, fr0=fr[0], fr1=fr[1], fr2=fr[2], fr3=fr[3], fmin=fmin, sP=sP)
     tblk = OR(AND(1.0 - L['l2s'], 1.0 - bkP), AND(L['l2s'], cond2))
     hit = AND(tblk, OR(*crs), L['lw'])
@@ -174,7 +192,7 @@ def control_stage(c):
     oB = split(outB, valsB)
     for i, o in enumerate(oB): priv += [c.sel(qb[i], v) for v in o]
     isq = qa[0] + sum(qa[1:] + qb, lit(0.0))
-    got = c.attend([qcs], [isq], priv, qcs * 50.0 - 25.0, beta=1e3)
+    got = c.attend([qcs], [isq], priv, qcs * 50.0 - 25.0, beta=1e3, share=float(NA + NB))
     got = [g * float(NA + NB) for g in got]
     ans, k = [], 0
     for o in oA + oB: ans.append(got[k:k + len(o)]); k += len(o)
@@ -186,8 +204,8 @@ def control_stage(c):
         # flags read back through the averaging attention are 1 only to ~3e-5; sharpen them before they scale a height
         # (times 128 that was ~0.004 a tic, and the kept heights carried it from tic to tic)
         cr_, tch_ = c.cstep(cr_ - 0.5, S=100), c.cstep(tch_ - 0.5, S=100)
-        sf = st['psf'] + c.sel(cr_, fl_ - st['psf']); sc = st['psc'] + c.sel(cr_, cl_ - st['psc'])
-        flo = sf + c.sel(tch_, c.relu(bot_ - sf))
+        sf = c.assume(st['psf'] + c.sel(cr_, fl_ - st['psf']), *HGT); sc = c.assume(st['psc'] + c.sel(cr_, cl_ - st['psc']), *HGT)
+        flo = c.assume(sf + c.sel(tch_, c.relu(bot_ - sf)), *HGT)
         ok = AND(1.0 - blk_, ge(sc - flo - HT_, EH), ge(sc - pz - HT_, EH), ge(STEP - (flo - pz), EH))
         return ok, flo, sf, sc
     cands = [outcome(ans[2 * i], ans[2 * i + 1]) for i in range(3)] + \
@@ -218,9 +236,10 @@ def control_stage(c):
     where = {'F': cands[0][1:], 'Y': cands[1][1:], 'X': cands[2][1:], 'P': (st['pfz'], st['psf'], st['psc']),
              'Q1': q1F, 'Q1t': q1F, 'S': cands[4][1:], 'Sy': cands[5][1:], 'Sx': cands[6][1:], 'TY': cands[1][1:],
              'TX': cands[2][1:], 'TP': (st['pfz'], st['psf'], st['psc'])}
-    nx_ = X + sum((c.sel(w[k], delta[k][0]) for k in w), lit(0.0))
-    ny_ = Y + sum((c.sel(w[k], delta[k][1]) for k in w), lit(0.0))
-    nfz, nsf, nsc = [sum((c.sel(w[k], where[k][i]) for k in w), lit(0.0)) for i in range(3)]
+    # the outcome weights are one-hot: each sum below is one of its terms (ranges.py cannot see that)
+    nx_ = X + c.assume(sum((c.sel(w[k], delta[k][0]) for k in w), lit(0.0)), -64.0, 64.0)
+    ny_ = Y + c.assume(sum((c.sel(w[k], delta[k][1]) for k in w), lit(0.0)), -64.0, 64.0)
+    nfz, nsf, nsc = [c.assume(sum((c.sel(w[k], where[k][i]) for k in w), lit(0.0)), *HGT) for i in range(3)]
     # momentum: the slide keeps only the part along the wall (unless nothing was left to slide)
     t_on = AND(slide, rpos)
     nmx = mx + c.sel(t_on, stx - mx); nmy = my + c.sel(t_on, sty - my)
