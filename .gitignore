@@ -1,0 +1,8 @@
+.venv/
+wad_in/
+__pycache__/
+*.png
+*.gif
+*.npz
+*.log
+_vizdoom.ini

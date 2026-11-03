@@ -1,0 +1,224 @@
+"""A tiny compiler: per-position programs -> weights of a stock Qwen3_5 decoder stack.
+
+Values live in residual channels. Channel 0 is ballast: a large constant that pins the
+RMSNorm scale and doubles as the source of constants. Every op becomes SwiGLU units:
+    unit = silu(gate . x) * (up . x),  output = sum(unit * coef) added to the residual.
+No per-pixel Python: the host only supplies inputs_embeds and reads last_hidden_state.
+"""
+import math
+import numpy as np, torch
+import torch.nn.functional as F
+
+B = 1e7  # ballast: large enough that no other channel moves the RMSNorm scale
+K = 20.0  # offset for the analog multiplier
+CONST = 1 / B
+
+
+class E(dict):
+    """Linear expression over channels."""
+    def __add__(s, o):
+        o = lit(o); r = E(s)
+        for k, v in o.items(): r[k] = r.get(k, 0.0) + v
+        return r
+    __radd__ = __add__
+    def __neg__(s): return E({k: -v for k, v in s.items()})
+    def __sub__(s, o): return s + (-lit(o))
+    def __rsub__(s, o): return lit(o) - s
+    def __mul__(s, c): return E({k: v * c for k, v in s.items()})
+    __rmul__ = __mul__
+    def __truediv__(s, c): return s * (1.0 / c)
+
+
+def lit(x): return x if isinstance(x, E) else E({0: float(x) * CONST})
+
+
+class Circuit:
+    def __init__(s):
+        s.n = 1; s.level = {0: 0}; s.units = {}; s.names = {}; s.inputs = {}; s.outputs = {}
+        s.reads = []; s.attns = []; s.cse = {}; s.kinds = {}
+
+    def input(s, name):
+        c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; return E({c: 1.0})
+
+    def lvl(s, *es):
+        return max((s.level[k] for e in es for k in e), default=0)
+
+    def _unit(s, gate, up, out, layer):
+        s.units.setdefault(layer, []).append((gate, up, out))
+
+    def new(s, layer):
+        c = s.n; s.n += 1; s.level[c] = layer; return c
+
+    def mul(s, a, b):
+        a, b = lit(a), lit(b)
+        layer = s.lvl(a, b) + 1; c = s.new(layer)
+        s.kinds[(layer, len(s.units.get(layer, [])))] = 1
+        s._unit(lit(K) + a, b, {c: 1.0}, layer)
+        s._unit(lit(K), b, {c: -1.0}, layer)
+        return E({c: 1.0})
+
+    def relu(s, a, S=2e4):
+        """silu(S a)/S : a soft max(a, 0)."""
+        a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
+        s._unit(a * S, lit(1.0), {c: 1.0 / S}, layer)
+        return E({c: 1.0})
+
+    def step(s, a, S=1e5, dedup=True):
+        """Ramp from 0 to 1 across a width of 1/S; a two-unit clamp."""
+        a = lit(a)
+        key = None
+        if dedup:
+            key = tuple(sorted((k, round(v, 9)) for k, v in a.items() if abs(v) > 1e-12))
+            if key in s.cse: return s.cse[key]
+        layer = s.lvl(a) + 1; c = s.new(layer)
+        # +6 makes both ramps saturated at a=0: tests are inclusive by about 6/S, so
+        # neighbouring surfaces overlap by a hair instead of leaving cracks.
+        s.kinds[(layer, len(s.units.get(layer, [])))] = 2
+        s._unit(a * S + 7.0, lit(1.0), {c: 1.0}, layer)
+        s._unit(a * S + 6.0, lit(1.0), {c: -1.0}, layer)
+        r = E({c: 1.0})
+        if dedup: s.cse[key] = r
+        return r
+
+    def cstep(s, a, S=1e4):
+        """Step centred on 0: silu(S a + .5) - silu(S a - .5) is exactly 0.5 at a = 0, so ties fall either way."""
+        a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
+        s._unit(a * S + 0.5, lit(1.0), {c: 1.0}, layer)
+        s._unit(a * S - 0.5, lit(1.0), {c: -1.0}, layer)
+        return E({c: 1.0})
+
+    def sel(s, flag, a, G=50.0):
+        """flag * a for a clean 0/1 flag, without the multiplier: silu(G (flag - .5)) is G/2 or ~0."""
+        flag, a = lit(flag), lit(a); layer = s.lvl(flag, a) + 1; c = s.new(layer)
+        s._unit((flag - 0.5) * G, a * (2.0 / G), {c: 1.0}, layer)
+        return E({c: 1.0})
+
+    def buf(s, a):
+        """Copy an expression into one fresh channel, ending any large cancellation inside it."""
+        a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
+        s._unit(lit(K), a, {c: 1.0 / (K * 0.99999999794)}, layer)
+        return E({c: 1.0})
+
+    def clamp1(s, a, S0=64.0):
+        """a limited to [-1, 1], so a later sharp step never sees a huge gate.
+        (fp32: silu(g+7) - silu(g+6) rounds to 0, 0.5 or 1 once |g| is in the millions.)"""
+        a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
+        s.kinds[(layer, len(s.units.get(layer, [])))] = 3
+        s._unit((a + 1.0) * S0, lit(1.0), {c: 1.0 / S0}, layer)
+        s._unit((a - 1.0) * S0, lit(1.0), {c: -1.0 / S0}, layer)
+        return E({c: 1.0}) - 1.0
+
+    def pwl(s, a, knots, vals, S=2e4):
+        """Piecewise-linear f(a) from knots, clamped at both ends, as a sum of soft ReLUs."""
+        a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)
+        slopes = np.diff(vals) / np.diff(knots)
+        s._unit(lit(1.0) * 1.0, lit(vals[0]), {c: 1.0 / (1.0 * math.tanh(0) + 0.7310585786)}, layer)
+        prev = 0.0
+        for k, m in zip(knots[:-1], slopes):
+            s._unit((a - k) * S, lit(1.0), {c: float(m - prev) / S}, layer); prev = m
+        s._unit((a - knots[-1]) * S, lit(1.0), {c: float(-prev) / S}, layer)
+        return E({c: 1.0})
+
+    def read(s, layer_min, query, gate_z, out_dim, name):
+        """Reserve a DeltaNet read. query: list of (E) per row; gate_z: E opening the head."""
+        layer = max(layer_min, s.lvl(*query, gate_z) + 1)
+        while layer in [r['layer'] for r in s.reads]: layer += 1  # one DeltaNet head per layer
+        chans = [s.new(layer - 1) for _ in range(out_dim)]  # readable by that layer's MLP
+        s.reads.append(dict(layer=layer, query=query, gate=gate_z, chans=chans, name=name))
+        return [E({c: 1.0}) for c in chans]
+
+    def attend(s, query, key, value, gate, beta, into=None):
+        """Full (softmax) attention: every position compares its query with all earlier keys and takes the value
+        of the best match. beta sets the sharpness; gate (an expression, ~+25 or ~-25) opens the output per
+        position. into: per value, an existing channel to add the result to (a running total), or None for a
+        fresh channel."""
+        query, key, value = [lit(e) for e in query], [lit(e) for e in key], [lit(e) for e in value]
+        taken = {r['layer'] for r in s.reads} | {a['layer'] for a in s.attns}
+        layer = s.lvl(*query, *key, *value, gate) + 1
+        while layer in taken: layer += 1                 # one token mixer per layer
+        into = into or [None] * len(value)
+        chans = []
+        for e in into:
+            if e is None:
+                chans.append(s.new(layer - 1))            # readable by that layer's MLP
+            else:
+                ch = next(iter(e)); s.level[ch] = max(s.level[ch], layer - 1); chans.append(ch)
+        s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans))
+        return [E({c: 1.0}) for c in chans]
+
+    def output(s, name, a):
+        s.outputs[name] = lit(a)
+
+    # ------------------------------------------------------------------ assemble
+    def finish(s):
+        s.outputs_raw = {k: dict((a, b * 1.0) for a, b in v.items()) for k, v in s.outputs.items()}
+        s.L = max(list(s.units) + [r['layer'] for r in s.reads] + [a['layer'] for a in s.attns] + [1])
+        # Outputs must be plain channels so they survive the final norm unmixed.
+        for nm in list(s.outputs):
+            e = s.outputs[nm]
+            if not (len(e) == 1 and abs(list(e.values())[0] - 1) < 1e-12):
+                layer = s.lvl(e) + 1; c = s.new(layer)
+                s._unit(lit(K), e, {c: 1.0 / (K * 0.99999999794)}, layer)
+                s.outputs[nm] = E({c: 1.0})
+        s.L = max(list(s.units) + [r['layer'] for r in s.reads] + [a['layer'] for a in s.attns] + [1])
+        s.H = s.n
+        s.M = max(len(u) for u in s.units.values())
+        s.rms_ref = B / math.sqrt(s.H)
+        s.mats = {}
+        for L, us in s.units.items():
+            g, u, d = ([], [], []), ([], [], []), ([], [], [])
+            for i, (gate, up, out) in enumerate(us):
+                for k, v in gate.items(): g[0].append(i); g[1].append(k); g[2].append(v)
+                for k, v in up.items(): u[0].append(i); u[1].append(k); u[2].append(v)
+                for k, v in out.items(): d[0].append(k); d[1].append(i); d[2].append(v)
+            mk = lambda t, sh: torch.sparse_coo_tensor([t[0], t[1]], t[2], sh, dtype=torch.float32).coalesce().to_sparse_csr()
+            s.mats[L] = (mk(g, (len(us), s.H)), mk(u, (len(us), s.H)), mk(d, (s.H, len(us))))
+        return s
+
+    def nnz(s):
+        return sum(sum(m.values().numel() for m in t) for t in s.mats.values())
+
+    def stats(s):
+        return dict(layers=s.L, hidden=s.H, mlp=s.M, units=sum(len(u) for u in s.units.values()), nonzero=s.nnz())
+
+    def embed(s, **vals):
+        n = next(np.size(v) for v in vals.values() if np.size(v) > 1) if any(np.size(v) > 1 for v in vals.values()) else 1
+        x = torch.zeros(n, s.H)
+        x[:, 0] = B
+        for k, v in vals.items():
+            x[:, s.inputs[k]] = torch.as_tensor(v, dtype=torch.float32)
+        return x
+
+    # ------------------------------------------------------------------ zero-skipping forward
+    def run_sparse(s, x, states=None, batch=4000):
+        """Same arithmetic as the stock module, skipping every zero weight."""
+        if len(x) > batch:
+            return torch.cat([s.run_sparse(x[i:i + batch], states, batch) for i in range(0, len(x), batch)])
+        gain = s.rms_ref
+        def norm(v):  # Qwen3_5RMSNorm with (1 + w) = rms_ref
+            return v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + 1e-6) * gain
+        for L in range(1, s.L + 1):
+            for r in [r for r in s.reads if r['layer'] == L]:
+                x = s._read_sparse(x, norm(x), r, states[r['name']])
+            if L in s.mats:
+                G, U, D = s.mats[L]
+                xn = norm(x).T
+                a = F.silu((G @ xn).T); b = (U @ xn).T
+                x = x + (D @ (a * b).T).T
+        return norm(x)
+
+    def _read_sparse(s, x, xn, r, state):
+        """The stock read, skipping zeros: a one-hot query returns one row of the state."""
+        qch = [next(iter(q)) for q in r['query']]
+        scale = r.get('qscale', 1e3)
+        q = F.silu(xn[:, qch] * scale)
+        mag, idx = q.max(1)
+        row = state[idx] * (mag > 0).float()[:, None]
+        var = row.pow(2).mean(-1, keepdim=True)
+        out = row * torch.rsqrt(var / state.shape[0] + 1e-6) / state.shape[0] ** 0.5
+        z = F.silu(xn[:, 0] * r['gate'][0])
+        gain = r['ball'] / state.shape[1] ** 0.5 / F.silu(torch.tensor(20.0))
+        out = out[:, :len(r['chans']) + 1]
+        x = x.clone()
+        x[:, r['chans']] += out[:, 1:] * z[:, None] * gain
+        return x

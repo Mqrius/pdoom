@@ -1,0 +1,333 @@
+"""2.5D visibility as one compiled program in a stock Qwen3_5TextModel; the map is tokens, nothing is precomputed.
+
+Inputs per token: the camera (every token), plus
+  wall:   its endpoints, unit normal, heights, one-sided flag, id (one-hot and base-16 digits)  -- the "map prompt"
+  column: its thermometer code and its u                                                      -- like a position
+  pixel:  its column one-hot and its v                                                        -- like a position
+Program:
+  walls:   per frame, which columns the segment covers and the score 1 + inverse depth / 64 in each of them,
+           the side the camera is on, and the height thresholds as coefficients of u.
+  columns: K peels; each attends to the nearest crossed wall not yet on the checklist, then evaluates thresholds.
+  pixels:  read their column's list, test each slot, take the first slot that stops the ray.
+"""
+import sys, time, numpy as np, torch
+sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
+from compiler import Circuit, lit, E, B as BALL
+from stock import build_attn
+from wad import Wad
+from world import Level
+from scene import camera_inputs
+from truth25 import MapLines, BIG
+
+SC = 4096.0
+W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+LAM = 20.0
+wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
+mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
+ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
+
+
+def compile_vis(tex=False):
+    c = Circuit()
+    I = c.input
+    px, py, e, ca, sa = I('px'), I('py'), I('e'), I('ca'), I('sa')
+    iscol, ispix = I('iscol'), I('ispix')
+    # ---- wall data (the map, as a prompt)
+    ax, ay, bx, by, nx, ny, cw = I('ax'), I('ay'), I('bx'), I('by'), I('nx'), I('ny'), I('cw')
+    lo, hi, fR, cR, fL, cL, os = I('lo'), I('hi'), I('fR'), I('cR'), I('fL'), I('cL'), I('os')
+    dig = [I('dig%d' % i) for i in range(3)]
+    tb = I('tb')                                               # tiny per-wall tie-breaker
+    if tex:
+        ex, ey = I('ex'), I('ey')                              # unit direction A -> B
+        sR = [I('sR%d' % i) for i in range(17)]; sL = [I('sL%d' % i) for i in range(17)]   # texture alignment per side
+    else:
+        colR = [I('cR%d' % i) for i in range(12)]; colL = [I('cL%d' % i) for i in range(12)]  # lower, upper, floor, ceiling
+    wone = [I('w%d' % j) for j in range(NL)]
+    # ---- column and pixel positions
+    therm = [I('t%d' % i) for i in range(2 * W)]
+    u = I('u'); v = I('v')
+    xone = [I('x%d' % i) for i in range(W)]
+    check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
+
+    # ================= wall program (per frame)
+    rAx, rAy, rBx, rBy = ax - px, ay - py, bx - px, by - py
+    pA = c.mul(rAx, sa) - c.mul(rAy, ca); qA = c.mul(rAx, ca) + c.mul(rAy, sa)   # cross(A - P, d_u) = pA + u qA
+    pB = c.mul(rBx, sa) - c.mul(rBy, ca); qB = c.mul(rBx, ca) + c.mul(rBy, sa)
+    nf = c.mul(nx, ca) + c.mul(ny, sa); nl = c.mul(ny, ca) - c.mul(nx, sa)
+    dist = cw - c.mul(nx, px) - c.mul(ny, py)                  # signed distance from the camera to the wall's line
+    left = c.step(dist)                                        # camera on the line's left side
+    ccw = left        # = B counter-clockwise from A seen from the camera: cross(A-P, B-P) = |AB| * dist, but dist
+                      # stays well clear of the step's soft zone even for short walls, where the cross product does not
+    ad = c.relu(dist) + c.relu(-dist)
+    kn = np.geomspace(1 / SC, 2.0, 48); r = c.pwl(ad, kn, 1 / kn)
+    for _ in range(2): r = c.mul(r, 2.0 - c.mul(ad, r))        # Newton steps for 1 / |dist|
+    sr = c.mul(2.0 * left - 1.0, r)
+    ia, ib = c.mul(nf, sr), c.mul(nl, sr)                      # inverse depth along column u: ia + u ib
+    fx = []
+    # Rays hitting a segment lie between its ends, seen counter-clockwise from the camera. Half-open, as in Doom and
+    # GPU rasterisers: a wall owns the ray through its first end but not through its last, so walls meeting at a
+    # corner never both claim (or both miss) the column through it.
+    S_COV, EDGE = 1e6, 2e-6
+    for x in range(W):
+        cA, cB = pA + ucol[x] * qA, pB + ucol[x] * qB
+        cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw - 2.5, S=100) + \
+              c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) - 2.5, S=100)
+        fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0))
+    key = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)] + [lit(0.0)] * W + [w * -LAM for w in wone]
+    ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
+    def th(h, solid):
+        a, b = c.mul(h - e, ia), c.mul(h - e, ib)
+        if solid: a, b = c.sel(1.0 - os, a) + os * BIG, c.sel(1.0 - os, b)
+        return [a, b]
+    if tex:
+        sfx = [c.sel(left, b_) + c.sel(1.0 - left, a_) for a_, b_ in zip(sR, sL)]  # the side facing the camera
+        # floor / ceiling tests stop where this side's floor and ceiling visibly stop (missing textures: see texdata)
+        payload = dig + th(lo, True) + th(hi, True) + th(sfx[15], False) + th(sfx[16], False) + [ia, ib]
+        a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
+        e0 = c.mul(ex, ca) + c.mul(ey, sa); e1 = c.mul(ey, ca) - c.mul(ex, sa)   # ray direction along the wall
+        payload += [a0, e0, e1] + sfx + [ff, fc]
+    else:
+        payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
+        payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
+
+    # ================= columns: peel the nearest unlisted wall, K times
+    query = therm + check
+    slots = []
+    for k in range(K):
+        out = c.attend(query, key, wone + payload, iscol * 50.0 - 25.0, beta=3e6, into=check + [None] * len(payload))
+        p = out[NL:]
+        thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
+        inv = p[11] + c.mul(u, p[12])                                        # inverse depth here (map units / 4096)
+        shade = c.pwl(inv, [0.0, 2.0, 5.0, 10.0, 20.0, 40.0], [0.35, 0.5, 0.68, 0.85, 1.0, 1.0])  # light fades with distance
+        if tex:
+            f_ = p[16:33]
+            # depth = 1 / inverse depth. Clamp first: unused slots carry garbage (even negative) inverse depths, and an
+            # unbounded Newton step on those grows to ~1e7 and swamps the ballast that fixes RMSNorm's scale.
+            invc = c.pwl(inv, [0.2, 65536.0], [0.2, 65536.0])          # down to 1/16 map unit away
+            kt = np.geomspace(0.2, 65536.0, 64); t = c.pwl(invc, kt, 1 / kt)
+            for _ in range(2): t = c.mul(t, 2.0 - c.mul(invc, t))
+            along = p[13] + c.mul(p[14] + c.mul(u, p[15]), t)               # hit point, along the wall from A
+            uw = f_[8] + c.mul(f_[9], along * SC)                           # Doom texture u (map units, both sides)
+            slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [p[33], p[34], c.mul(shade, f_[12]), f_[13]])
+        else:
+            lit_walls = [c.mul(shade, z) for z in p[13:19]]
+            slots.append(p[:3] + thr + lit_walls + p[19:25])
+
+    # ================= pixels: read the column's list, find the first slot that stops the ray
+    colkey = [therm[x] - therm[x + 1] if x + 1 < W else therm[x] for x in range(W)]
+    got = c.attend(xone, colkey, [z for sl in slots for z in sl], ispix * 50.0 - 25.0, beta=1e3)
+    NS = len(slots[0])
+    sl = [got[NS * k:NS * k + NS] for k in range(K)]
+    blocked, low, high, fl, ce = [], [], [], [], []
+    for k in range(K):
+        tlo, thi, tfl, tce = sl[k][3:7]
+        low.append(c.cstep(tlo - v)); high.append(c.cstep(v - thi))
+        blocked.append(low[-1] + high[-1])
+        fl.append(c.cstep(tfl - v)); ce.append(c.cstep(v - tce))
+    first = []
+    for k in range(K):
+        mine = blocked[k] if k < K - 1 else lit(1.0)           # the last slot always stops it: fuzz, not holes
+        first.append(c.cstep(mine - sum(blocked[:k], lit(0.0)) - 0.5, S=100))
+    for i in range(3):
+        c.output('d%d' % i, sum((c.sel(first[k], sl[k][i]) for k in range(K)), lit(0.0)))
+    isF = [c.cstep(first[k] + fl[k] - 1.5, S=100) for k in range(K)]
+    isC = [c.cstep(first[k] + ce[k] - 1.5, S=100) for k in range(K)]
+    # wall parts exclude both the floor and the ceiling: a one-sided wall "blocks low" at every height
+    isLo = [c.cstep(first[k] + low[k] - fl[k] - ce[k] - 1.5, S=100) for k in range(K)]
+    isUp = [c.cstep(first[k] + high[k] - ce[k] - fl[k] - 1.5, S=100) for k in range(K)]
+    c.output('floor', sum(isF, lit(0.0))); c.output('ceil', sum(isC, lit(0.0)))
+    fsh = c.pwl(c.relu(v) + c.relu(-v), [0.0, 0.02, 0.06, 0.15, 0.3], [0.3, 0.45, 0.68, 0.9, 1.0])
+    if not tex:
+        # colour: walls already lit at the column; floors and ceilings fade towards the horizon
+        rgb_w, rgb_fc = [lit(0.0)] * 3, [lit(0.0)] * 3
+        for k in range(K):
+            lw, uw, fcol, ccol = sl[k][7:10], sl[k][10:13], sl[k][13:16], sl[k][16:19]
+            for i in range(3):
+                rgb_w[i] = rgb_w[i] + c.sel(isLo[k], lw[i]) + c.sel(isUp[k], uw[i])
+                rgb_fc[i] = rgb_fc[i] + c.sel(isF[k], fcol[i]) + c.sel(isC[k], ccol[i])
+        for i, nm in enumerate('rgb'): c.output(nm, rgb_w[i] + c.mul(fsh, rgb_fc[i]))
+        return c.finish()
+
+    # ================= textures: where did the ray hit, in texture space?
+    pick = lambda flags, idx: sum((c.sel(flags[k], sl[k][idx]) for k in range(K)), lit(0.0))
+    both = lambda f1, f2, i1, i2: sum((c.sel(f1[k], sl[k][i1]) + c.sel(f2[k], sl[k][i2]) for k in range(K)), lit(0.0))
+    tw, uw = pick(first, 7), pick(first, 8)                    # depth and texture u of the stopping wall
+    tid_w, vt_w, sx_w, sy_w = (both(isLo, isUp, 9 + i, 13 + i) for i in range(4))
+    tid_f = both(isF, isC, 17, 18); h_f = both(isF, isC, 19, 20)
+    shade_w = pick(first, 21)
+    fcl = [isF[k] + isC[k] for k in range(K)]
+    shade_f = pick(fcl, 22)
+    isW = sum(isLo + isUp, lit(0.0)); isFC = sum(fcl, lit(0.0))
+    invv, pu = I('invv'), I('pu')
+    zmap = (e + c.mul(v, tw)) * SC                             # height of the hit on the wall
+    ut_w = c.mul(sx_w, uw); vt_w2 = c.mul(sy_w, vt_w - zmap)
+    tf = c.mul(h_f - e, invv)                                  # distance to the floor or ceiling plane
+    dxp, dyp = ca - c.mul(pu, sa), sa + c.mul(pu, ca)
+    X, Y = px + c.mul(dxp, tf), py + c.mul(dyp, tf)
+    # + 1/100 texel: hits exactly on a texel edge (common with whole-number cameras) land decisively in one texel
+    ut = c.sel(isW, ut_w) + c.sel(isFC, X * SC) + 0.01; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + 0.01
+    tid = c.sel(isW, tid_w) + c.sel(isFC, tid_f)
+    # wrap into one texture period: attend to the period token n nearest to t/64 - 1/2. The score
+    # 2 (t/64) (n + .5) - (n + .5)^2 is -(t/64 - n - .5)^2 plus a term that is the same for every key.
+    pk1, pk2, pn, pkp = I('pk1'), I('pk2'), I('pn'), I('pkpad')   # pkpad: every period key the same length
+    QC = 100.0                                                 # a constant query part keeps |q| steady
+    wrapped = []
+    for t_ in (ut, vt):
+        nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], ispix * 50.0 - 25.0, beta=1e5)[0]
+        wrapped.append(t_ - nn * 64.0)
+    u_t, v_t = wrapped
+    for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
+    # texture id as two base-16 one-hots
+    T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+    hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
+    Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+    oh_hi = [T[k] - T[k + 1] for k in range(16)]; oh_lo = [Lt[k] - Lt[k + 1] for k in range(16)]
+    # fetch the texture column: texture match (both digits) plus nearest column centre
+    th_ = [I('th%d' % i) for i in range(16)]; tl_ = [I('tl%d' % i) for i in range(16)]
+    tk1, tk2, tkp = I('tk1'), I('tk2'), I('tkpad')                    # tkpad: equal key lengths
+    txl = [I('tx%d' % i) for i in range(3 * 64)]
+    colv = c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
+                    txl, ispix * 50.0 - 25.0, beta=1e5)
+    # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel exactly
+    # on a row boundary (step = 0.5, which sel() maps to 0) then simply keeps the row below instead of turning black.
+    texel = [colv[ch] for ch in range(3)]
+    for r in range(1, 64):
+        R = c.cstep(v_t - r, S=1000)
+        for ch in range(3): texel[ch] = texel[ch] + c.sel(R, colv[3 * r + ch] - colv[3 * (r - 1) + ch])
+    shade = c.sel(isW, shade_w) + c.sel(isFC, c.mul(fsh, shade_f))
+    for i, nm in enumerate('rgb'): c.output(nm, c.mul(shade, texel[i]))
+    return c.finish()
+
+
+_cols = {}
+def wall_colours():
+    """Per wall and side: lower, upper, floor, ceiling colour, each times its sector's light (static map data)."""
+    if 'v' in _cols: return _cols['v']
+    w = lv.w; pal = w.palette() / 255.0; tx = w.textures(); cache = {}
+    def avg(name, flat):
+        if name in cache: return cache[name]
+        if name == 'F_SKY1': col = np.array([0.35, 0.45, 0.75])
+        else:
+            try:
+                im = w.flat(name) if flat else w.texture(tx, name)
+                col = pal[im[im >= 0]].mean(0)
+            except Exception:
+                col = np.array([0.45, 0.45, 0.45])
+        cache[name] = col; return col
+    out = []
+    for side in (5, 6):
+        arr = np.zeros((NL, 12))
+        for j, L in enumerate(ml.LD):
+            sd = L[side] if L[side] != -1 else L[5 if side == 6 else 6]
+            S_ = mp['D'][sd]; sec = mp['S'][S_['sec']]
+            light = min(1.0, 1.45 * sec["light"] / 255.0)   # average colours read darker than textures look
+            E_ = ml.B[j] - ml.A[j]; fake = 0.88 + 0.12 * abs(E_[1]) / (np.hypot(*E_) + 1e-9)   # Doom-ish wall contrast
+            onesided = ml.os[j]
+            lowt = S_['mid'] if onesided else S_['lo']; upt = S_['mid'] if onesided else S_['up']
+            arr[j, 0:3] = avg(lowt, False) * light * fake
+            arr[j, 3:6] = avg(upt, False) * light * fake
+            arr[j, 6:9] = avg(sec['ft'], True) * light
+            arr[j, 9:12] = avg(sec['ct'], True) * (1.0 if sec['ct'] == 'F_SKY1' else light)
+        out.append(arr)
+    _cols['v'] = (out[0], out[1]); return _cols['v']
+
+
+NPER = (-80, 80)                                            # period tokens n
+_tex = {}
+def tex_data():
+    if 'v' not in _tex:
+        import texdata
+        _tex['v'] = texdata.build(lv, mp, ml)
+    return _tex['v']
+
+
+def layout(c):
+    """Token blocks in sequence order: walls, columns, [periods, texture columns], pixels."""
+    tex = 'pk1' in c.inputs
+    nper = NPER[1] - NPER[0] if tex else 0
+    ntex = len(tex_data()[0]) * 64 if tex else 0
+    o = dict(walls=0, cols=NL, per=NL + W, tex=NL + W + nper, pix=NL + W + nper + ntex)
+    o['n'] = o['pix'] + HT * W
+    return o
+
+
+def embed(c, P, eye, ang):
+    cam = camera_inputs(P[0], P[1], eye, ang, W, HT)
+    u = cam['u'].reshape(HT, W)[0]; v = cam['v'].reshape(HT, W)[:, 0]
+    lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
+    vals = {k: np.zeros(n, np.float32) for k in c.inputs}
+    for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
+        vals[k][:] = val
+    w = slice(0, NL); cs = slice(NL, NL + W); ps = slice(lay['pix'], n)
+    E_ = ml.B - ml.A; ln = np.hypot(E_[:, 0], E_[:, 1]); nrm = np.stack([E_[:, 1], -E_[:, 0]], 1) / ln[:, None]
+    vals['ax'][w], vals['ay'][w] = ml.A[:, 0] / SC, ml.A[:, 1] / SC
+    vals['bx'][w], vals['by'][w] = ml.B[:, 0] / SC, ml.B[:, 1] / SC
+    vals['nx'][w], vals['ny'][w] = nrm[:, 0], nrm[:, 1]
+    vals['cw'][w] = (nrm * ml.A).sum(1) / SC
+    vals['lo'][w], vals['hi'][w] = np.where(ml.os, 0, ml.lo) / SC, np.where(ml.os, 0, ml.hi) / SC
+    for nm, side, fld in (('fR', ml.R, 'f'), ('cR', ml.R, 'c'), ('fL', ml.Lf, 'f'), ('cL', ml.Lf, 'c')):
+        vals[nm][w] = [(sd if sd is not None else ml.R[j])[fld] / SC for j, sd in enumerate(side)]
+    vals['os'][w] = ml.os
+    vals['tb'][w] = (np.arange(NL) + 1) / NL
+    if tex:
+        txs, side, _ = tex_data()
+        vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln
+        for i in range(17): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
+        pr = slice(lay['per'], lay['tex']); nn = np.arange(*NPER)
+        vals['pn'][pr] = nn; vals['pk1'][pr] = 2 * (nn + 0.5); vals['pk2'][pr] = 1.0 - (nn + 0.5) ** 2      # + 1: the winner scores >= x^2 + 3/4, above the 0 every other token scores
+        tr = slice(lay['tex'], lay['pix']); T_ = len(txs)
+        ti = np.repeat(np.arange(T_), 64); cc = np.tile(np.arange(64), T_)
+        for i in range(16):
+            vals['th%d' % i][tr] = (ti // 16 == i); vals['tl%d' % i][tr] = (ti % 16 == i)
+        vals['tk1'][tr] = 2 * (cc + 0.5); vals['tk2'][tr] = -(cc + 0.5) ** 2
+        # attention normalises each key's length; keep them all equal, or keys with big entries score differently
+        pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)
+        vals['tkpad'][tr] = pad(2 * 100.0 ** 2 + vals['tk1'][tr].astype(float) ** 2 + vals['tk2'][tr].astype(float) ** 2)
+        vals['pkpad'][pr] = pad(vals['pk1'][pr].astype(float) ** 2 + vals['pk2'][pr].astype(float) ** 2)
+        colsv = txs.transpose(0, 2, 1, 3).reshape(T_ * 64, 64 * 3)     # per (texture, column): 64 rows of rgb
+        for i in range(192): vals['tx%d' % i][tr] = colsv[:, i]
+    else:
+        cR, cL = wall_colours()
+        for i in range(12): vals['cR%d' % i][w] = cR[:, i]; vals['cL%d' % i][w] = cL[:, i]
+    ids = np.arange(NL) + 1
+    for i, dg in enumerate((ids // 256, ids // 16 % 16, ids % 16)): vals['dig%d' % i][w] = dg
+    for j in range(NL): vals['w%d' % j][j] = 1.0
+    vals['iscol'][cs] = 1.0; vals['u'][cs] = u
+    tcol = np.zeros((W, 2 * W))
+    for x in range(W): tcol[x, :x + 1] = 1.0; tcol[x, W + x + 1:] = 1.0
+    for i in range(2 * W): vals['t%d' % i][cs] = tcol[:, i]
+    vals['ispix'][ps] = 1.0
+    yy, xx = np.mgrid[0:HT, 0:W]
+    vals['v'][ps] = v[yy.ravel()]
+    if tex: vals['invv'][ps] = 1.0 / v[yy.ravel()]; vals['pu'][ps] = u[xx.ravel()]
+    for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
+    return c.embed(**vals), u, v
+
+
+if __name__ == '__main__':
+    t0 = time.time(); c = compile_vis(); print('compiled', round(time.time() - t0, 1), 's', c.stats(), 'attention layers', [a['layer'] for a in c.attns], flush=True)
+    t0 = time.time(); model = build_attn(c).cuda(); print('built', round(time.time() - t0, 1), 's, params', sum(p.numel() for p in model.parameters()) // 10 ** 6, 'M', flush=True)
+    views = [((-416, 256), 0.0)]
+    pts = [(x, y) for (x, y, a, t, f) in mp['T'] if lv.leaf_at(x, y) is not None]
+    rng = np.random.default_rng(0)
+    views += [(pts[i], rng.uniform(0, 2 * np.pi)) for i in rng.choice(len(pts), int(sys.argv[4]) if len(sys.argv) > 4 else 3, replace=False)]
+    oc = {k: next(iter(c.outputs[k])) for k in c.outputs}
+    for vi, (P, ang) in enumerate(views):
+        P = np.array(P, float); eye = lv.floor_under(*P) + 41
+        x, u, v = embed(c, P, eye, ang)
+        torch.cuda.synchronize(); t1 = time.time()
+        with torch.no_grad():
+            o = model(inputs_embeds=x.cuda()[None], position_ids=torch.arange(len(x), device='cuda')[None],
+                      use_cache=False).last_hidden_state[0][layout(c)['pix']:].cpu().numpy()
+        torch.cuda.synchronize(); dt = time.time() - t1
+        sc = BALL / o[:, 0]
+        dg = np.stack([o[:, oc['d%d' % i]] * sc for i in range(3)], 1)
+        pid = (np.rint(dg) @ np.array([256, 16, 1])).astype(int) - 1
+        ppart = np.where(o[:, oc['floor']] * sc > 0.5, 1, np.where(o[:, oc['ceil']] * sc > 0.5, 2, 0))
+        tid, tpart, _ = ml.truth(P, eye, ang, u, v)
+        from PIL import Image
+        img = np.stack([o[:, oc[k]] * sc for k in 'rgb'], 1).reshape(HT, W, 3)
+        Image.fromarray((img.clip(0, 1) * 255).astype('uint8')).resize((W * 6, int(HT * 6 * 1.2)), 0).save('exp/rgb%d.png' % vi)
+        np.savez('exp/full%d.npz' % vi, pid=pid.reshape(HT, W), ppart=ppart.reshape(HT, W), tid=tid, tpart=tpart)
+        print(f'view {vi}: wall differs {100 * (pid != tid.ravel()).mean():.2f}%, part differs '
+              f'{100 * (ppart != tpart.ravel()).mean():.2f}%, forward {dt:.2f}s', flush=True)

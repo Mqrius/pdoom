@@ -1,0 +1,267 @@
+"""A fast forward pass for a Qwen3_5TextModel, read from its weights. It knows nothing about Doom.
+
+It computes the same function as the stock module, but skips work that is provably (near) zero:
+  * every projection is a sparse matrix: only non-zero weights are multiplied, in chunks of tokens;
+  * RMSNorm never materialises the normalised state: each token keeps a running sum of squares (float64), updated
+    only for the channels a layer writes, and projections scale the few inputs they gather;
+  * a token-mixer layer whose weights are all zero is skipped;
+  * attention runs only for queries whose output gate is open (sigmoid(gate) > ~1e-9 somewhere), and compares them
+    only with keys that can score non-zero. All other keys score exactly 0; their softmax share is e^(-max score),
+    added in closed form (and exactly 0 in float32 once the best score exceeds ~104, as in the stock kernel).
+  * plan(): after one probe frame, tokens that open the same gates and supply keys to the same layers form a group.
+    Working back from the requested outputs, each group keeps only the MLP units that can reach them; the rest are
+    skipped for that group. Skipped units can still nudge the RMSNorm scale through the sum of squares; with the
+    compiler's ballast at 1e7 that is ~1e-6 of the scale.
+The one convention it relies on: channel 0 is the same for every token (the compiler's ballast), so a key that
+reads nothing else is the same constant for every token.
+"""
+import torch
+import torch.nn.functional as F
+
+GATE_SHUT = -20.0          # sigmoid(-20) = 2e-9: such a token's attention output is dropped
+CHUNK = 8192               # tokens per chunk for sparse products
+
+
+def _chunks(sel, n):
+    """Token selections in chunks: sel is None (all n tokens), a slice, or an index tensor."""
+    if sel is None: sel = slice(0, n)
+    if isinstance(sel, slice):
+        for i in range(sel.start, sel.stop, CHUNK): yield slice(i, min(i + CHUNK, sel.stop))
+    else:
+        for i in range(0, len(sel), CHUNK): yield sel[i:i + CHUNK]
+
+
+def _gather(x, t, cols):
+    return x[t][:, cols] if isinstance(t, slice) else x[t[:, None], cols[None, :]]
+
+
+def _len(t):
+    return t.stop - t.start if isinstance(t, slice) else len(t)
+
+
+class Sparse:
+    """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
+    def __init__(s, w, norm=None, dtype=torch.float32):
+        nz = w.nonzero(as_tuple=True)
+        s.r, s.c = nz[0], nz[1]; s.v = w[nz].float(); s.n_out = w.shape[0]
+        if norm is not None: s.v = s.v * (1.0 + norm[s.c])
+        s.v = s.v.to(dtype); s._index()
+
+    def _index(s):
+        s.rows, s.rpos = torch.unique(s.r, return_inverse=True)    # output rows in use, and each weight's slot
+        s.cols = torch.unique(s.c)
+
+    def subset(s, keep_rows):
+        """The same matrix restricted to output rows in keep_rows (a bool mask over rows)."""
+        m = keep_rows[s.r]; t = Sparse.__new__(Sparse)
+        t.r, t.c, t.v, t.n_out = s.r[m], s.c[m], s.v[m], s.n_out; t._index(); return t
+
+    def __call__(s, x, scale, sel=None, compact=False):
+        """normalised(x[sel]) @ w.T; scale is every token's 1 / rms. compact: only rows in use (in s.rows order)."""
+        n = len(s.rows) if compact else s.n_out
+        idx = s.rpos if compact else s.r
+        outs = []
+        for t in _chunks(sel, x.shape[0]):
+            o = torch.zeros(_len(t), n, device=x.device, dtype=x.dtype)
+            if len(s.r): o.index_add_(1, idx, _gather(x, t, s.c) * scale[t][:, None].to(x.dtype) * s.v)
+            outs.append(o)
+        return torch.cat(outs) if len(outs) != 1 else outs[0]
+
+
+class Engine:
+    def __init__(s, model, dtype=torch.float32):
+        """dtype: the residual stream and all products (float32; bfloat16 breaks the compiler's arithmetic)."""
+        cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
+        SP = lambda w, n=None: Sparse(w, n, dtype)
+        s.final = model.norm.weight.detach().float()
+        s.layers = []; s.groups = None; s._rec = None; s.roles = None
+        with torch.no_grad():
+            for lay in model.layers:
+                inn, post = lay.input_layernorm.weight.detach().float(), lay.post_attention_layernorm.weight.detach().float()
+                L = dict()
+                if lay.block_type == 'full_attention':
+                    a = lay.self_attn; D = a.head_dim
+                    assert cfg.num_attention_heads == 1 and cfg.num_key_value_heads == 1, 'one head for now'
+                    rot = int(D * cfg.rope_parameters.get('partial_rotary_factor', 1.0))
+                    qw, gw, kw = a.q_proj.weight[:D], a.q_proj.weight[D:], a.k_proj.weight
+                    assert not qw[:rot].any() and not kw[:rot].any(), 'rotated dims must be unused'
+                    ug, ginv = torch.unique(gw, dim=0, return_inverse=True)   # identical gate rows computed once
+                    kvar = kw.clone(); kvar[:, 0] = 0                           # the key minus its constant part
+                    L.update(kind='attn', D=D, q=SP(qw, inn), g=SP(ug, inn), ginv=ginv, k=SP(kw, inn),
+                             kvar=SP(kvar, inn), v=SP(a.v_proj.weight, inn), o=SP(a.o_proj.weight),
+                             qn=a.q_norm.weight.detach().float(), kn=a.k_norm.weight.detach().float())
+                    qs, ks, vs, os_ = L['q'], L['k'], L['v'], L['o']
+                    common = qs.rows[torch.isin(qs.rows, ks.rows)]               # dims both q and k can fill
+                    L['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
+                    om = torch.isin(os_.c, vs.rows)                              # o weights on dims v can fill
+                    L['ov'] = (om, torch.searchsorted(vs.rows, os_.c[om]))
+                else:
+                    la = lay.linear_attn
+                    used = any(p.any() for p in (la.in_proj_qkv.weight, la.in_proj_z.weight, la.out_proj.weight))
+                    assert not used, 'linear attention with weights is not supported yet'
+                    L.update(kind='none')
+                m = lay.mlp
+                L.update(gp=SP(m.gate_proj.weight, post), up=SP(m.up_proj.weight, post), dn=SP(m.down_proj.weight))
+                s.layers.append(L)
+
+    def _scale(s, ss):
+        return torch.rsqrt(ss / s.H + s.eps).float()
+
+    def _write(s, x, ss, idx, rows, d):
+        """x[idx, rows] += d (idx: token indices or a slice), keeping each token's sum of squares exact."""
+        old = _gather(x, idx, rows); new = (old + d).to(x.dtype)
+        ss[idx] += (new.double() ** 2 - old.double() ** 2).sum(1)
+        if isinstance(idx, slice): x[idx, rows] = new
+        else: x[idx[:, None], rows[None, :]] = new
+
+    def _mlp(s, x, ss, sc, gp, up, dn, sel):
+        if len(dn.r) == 0: return
+        for t in _chunks(sel, x.shape[0]):
+            act = F.silu(gp(x, sc, t)) * up(x, sc, t)
+            d = torch.zeros(_len(t), len(dn.rows), device=x.device, dtype=x.dtype)
+            d.index_add_(1, dn.rpos, act[:, dn.c] * dn.v)
+            s._write(x, ss, t, dn.rows, d)
+
+    @torch.no_grad()
+    def __call__(s, x, out_chans=None):
+        """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns."""
+        x = x.to(s.dt).clone(); ss = (x.double() ** 2).sum(1)
+        for li, L in enumerate(s.layers):
+            if L['kind'] == 'attn': s._attn(x, ss, L, li)
+            sc = s._scale(ss)
+            if s.groups is None: s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None)
+            else:
+                for sel, plans in s.groups:
+                    if li in plans: s._mlp(x, ss, sc, *plans[li], sel)
+        sc = s._scale(ss)[:, None]
+        if out_chans is None: return x.float() * sc * (1.0 + s.final)
+        oc = torch.as_tensor(out_chans, device=x.device)
+        return x[:, oc].float() * sc * (1.0 + s.final[oc])
+
+    def _roles(s, x, sc, L):
+        """Which queries are open, and which earlier tokens have a key with a non-constant part."""
+        g = L['g'](x, sc)                                              # unique gate rows only
+        open_ = (g > GATE_SHUT).any(1).nonzero(as_tuple=True)[0]
+        if len(open_) == 0: return open_, 0, None
+        last = int(open_.max()) + 1                                    # causal: later keys cannot matter
+        kv = L['kvar']
+        cand = torch.cat([(_gather(x, t, kv.cols) != 0).any(1).nonzero(as_tuple=True)[0] + t.start
+                          for t in _chunks(slice(0, last), x.shape[0])])
+        return open_, last, cand
+
+    def _attn(s, x, ss, L, li):
+        D = L['D']; sc = s._scale(ss)
+        if s.roles is not None:                                        # planned: roles are known, gate only the open
+            open_, last, cand = s.roles[li]
+            if len(open_) == 0: return
+            g = L['g'](x, sc, open_)
+        else:
+            open_, last, cand = s._roles(x, sc, L)
+            if s._rec is not None: s._rec[li] = dict(open=open_, last=last, cand=cand)
+            if len(open_) == 0: return
+            g = L['g'](x, sc, open_)
+        # Only the head dimensions a projection can write are computed (compact); norms still divide by all D.
+        qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
+        q = qs(x, sc, open_, compact=True).float()
+        q = q * torch.rsqrt(q.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['qn'][qs.rows])
+        k = ks(x, sc, cand, compact=True).float()
+        k = k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['kn'][ks.rows])
+        qi, ki = L['qk']                                               # dimensions both can be non-zero in
+        qd = (q[:, qi] != 0).any(0)                                    # ... and some open query uses
+        qi, ki = qi[qd], ki[qd]
+        vis_m = (k[:, ki] != 0).any(1)
+        vi = cand[vis_m]
+        if s._rec is not None: s._rec[li]['vis'] = vi
+        kq = k[vis_m][:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).float()
+        nums, dens, ms = [], [], []
+        for i in range(0, len(open_), 4096):                           # bounded score matrices
+            oq = open_[i:i + 4096]
+            sco = (q[i:i + 4096][:, qi].to(s.dt) @ kq).float() * D ** -0.5
+            sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
+            mm = torch.clamp(sco.max(1).values, min=0.0)
+            p = torch.exp(sco - mm[:, None])
+            nums.append(p @ vv); dens.append(p.sum(1)); ms.append(mm)
+        num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
+        if float(m.min()) < 104.0:                                     # invisible keys still carry some weight
+            invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
+            cnt = torch.cumsum(invis.float(), 0)[open_]
+            vsum = torch.cumsum(vs(x, sc, slice(0, last), compact=True).float() * invis[:, None].float(), 0)[open_]
+            z = torch.exp(-m); num = num + z[:, None] * vsum; den = den + z * cnt
+        out = (num / den[:, None] * torch.sigmoid(g[:, L['ginv'][vs.rows]].float())).to(s.dt)   # compact value dims
+        om, opos = L['ov']                                             # o's weights on value dims v can write
+        d = torch.zeros(len(open_), len(o.rows), device=x.device, dtype=x.dtype)
+        d.index_add_(1, o.rpos[om], out[:, opos] * o.v[om])
+        s._write(x, ss, open_, o.rows, d)
+
+    # ------------------------------------------------------------------ pruning
+    @torch.no_grad()
+    def plan(s, x, out_rows, out_chans):
+        """Probe one frame, group tokens by how they take part in attention, and keep per group only the MLP units
+        that can reach out_chans at out_rows. Returns a summary."""
+        s.groups = None; s.roles = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
+        N, dev = x.shape[0], x.device
+        att = [li for li, L in enumerate(s.layers) if L['kind'] == 'attn']
+        sig = torch.zeros(N, 2 * len(att) + 1, dtype=torch.bool, device=dev)
+        for j, li in enumerate(att):
+            sig[rec[li]['open'], 2 * j] = True
+            if 'vis' in rec[li]: sig[rec[li]['vis'], 2 * j + 1] = True
+        sig[torch.as_tensor(out_rows, device=dev), -1] = True
+        uniq, inv = torch.unique(sig, dim=0, return_inverse=True)
+        G = len(uniq)
+        members = [torch.nonzero(inv == gi, as_tuple=True)[0] for gi in range(G)]
+        live = torch.zeros(G, s.H, dtype=torch.bool, device=dev)
+        oc = torch.as_tensor(out_chans, device=dev)
+        for gi in range(G):
+            if uniq[gi, -1]: live[gi, oc] = True
+        plans = [dict() for _ in range(G)]
+        for li in reversed(range(len(s.layers))):
+            L = s.layers[li]
+            for gi in range(G):                                        # MLP: units writing a live channel
+                dn = L['dn']
+                if len(dn.r) == 0: continue
+                units = torch.zeros(L['gp'].n_out, dtype=torch.bool, device=dev)
+                units[dn.c[live[gi, dn.r]]] = True
+                if units.any():
+                    gp, up = L['gp'].subset(units), L['up'].subset(units)
+                    plans[gi][li] = (gp, up, s._subset_cols(dn, units))
+                    live[gi, gp.cols] = True; live[gi, up.cols] = True
+            if L['kind'] == 'attn':
+                j = att.index(li); o = L['o']
+                live[:, L['g'].cols] = True                                 # every token: is my gate open
+                last = rec[li].get('last', 0)                               # tokens after the last open query
+                for gi in range(G):                                         # are never keys (causal)
+                    if int(members[gi][0]) < last: live[gi, L['kvar'].cols] = True
+                vdims = torch.zeros(L['D'], dtype=torch.bool, device=dev)
+                for gi in range(G):
+                    if not uniq[gi, 2 * j]: continue
+                    used = live[gi, o.r]
+                    if used.any():
+                        vdims[o.c[used]] = True; live[gi, L['q'].cols] = True
+                if vdims.any():
+                    v = L['v']; vcols = torch.unique(v.c[vdims[v.r]])
+                    for gi in range(G):
+                        if uniq[gi, 2 * j + 1]: live[gi, L['k'].cols] = True; live[gi, vcols] = True
+        s.roles = {li: (r['open'], r['last'], r['cand']) for li, r in rec.items()}
+        s.groups = []
+        for gi in range(G):
+            mem = members[gi]
+            sel = slice(int(mem[0]), int(mem[-1]) + 1) if int(mem[-1]) - int(mem[0]) + 1 == len(mem) else mem
+            s.groups.append((sel, plans[gi]))
+        full = sum(len(L['dn'].c.unique()) for L in s.layers)
+        return [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
+
+    @torch.no_grad()
+    def verify(s, x):
+        """Recompute every token's role on input x and check it against the plan (a planned frame skips this)."""
+        roles, s.roles = s.roles, None
+        s._rec = {}; groups, s.groups = s.groups, None
+        try: s(x, [0])
+        finally: rec, s._rec, s.roles, s.groups = s._rec, None, roles, groups
+        same = lambda a, b: (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
+        return all(torch.equal(rec[li]['open'], roles[li][0]) and same(rec[li]['cand'], roles[li][2]) for li in rec)
+
+    @staticmethod
+    def _subset_cols(dn, units):
+        """down_proj restricted to the given units (its columns)."""
+        m = units[dn.c]; t = Sparse.__new__(Sparse)
+        t.r, t.c, t.v, t.n_out = dn.r[m], dn.c[m], dn.v[m], dn.n_out; t._index(); return t
