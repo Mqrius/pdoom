@@ -27,6 +27,9 @@ execution over precision.
     organ, and they are honest about their cheats.
 - **Working style:** the owner brings ideas (the last layer as display, MoE streaming, attention for ray hits). Explain the
   mechanism plainly enough that they can spot "why not X?".
+- **Test time:** estimate how long a run takes before starting it and size it to the question (20-60 tics, one seed,
+  a small resolution) rather than long multi-seed sweeps; long or broad runs only when they are the point. (A 230-tic
+  fp64 walk took over 10 minutes where 20 tics would have pointed at the same op.)
 
 ## Architecture now: the map as tokens (`exp/attn_full.py`)
 One stock `Qwen3_5TextModel`. Weights are written by `compiler.py`, with no training. Inputs are tokens and the output is

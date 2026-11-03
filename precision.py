@@ -14,10 +14,10 @@ first line is where fp32 starts to drift.
 import copy, collections, numpy as np, torch
 
 
-def _cast(v, dt):
-    if torch.is_tensor(v): return v.to(dt) if v.is_floating_point() else v
-    if isinstance(v, (tuple, list)): return type(v)(_cast(u, dt) for u in v)
-    if isinstance(v, dict): return {k: _cast(u, dt) for k, u in v.items()}
+def _cast(v, dt, dev):
+    if torch.is_tensor(v): return v.to(dev, dt) if v.is_floating_point() else v.to(dev)
+    if isinstance(v, (tuple, list)): return type(v)(_cast(u, dt, dev) for u in v)
+    if isinstance(v, dict): return {k: _cast(u, dt, dev) for k, u in v.items()}
     return v
 
 
@@ -35,24 +35,28 @@ def run(model, x, rows=None, layer_check=None):
     return got['h']
 
 
-def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False):
+def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, dev64=None):
     """model: the fp32 stock model of circuit c (left as it is); x: inputs_embeds (fp32, on the model's device).
-    rows: tokens to check (default all). Returns per-channel (global, local, scale) as numpy arrays."""
-    dev = x.device; rows = None if rows is None else torch.as_tensor(rows, device=dev)
-    h32 = run(model, x, rows).double()
-    m64 = copy.deepcopy(model).double()
-    loc = torch.zeros(c.H, dtype=torch.float64, device=dev)
+    rows: tokens to check (default all). dev64: where the fp64 run goes; 'cpu' for big inputs, since Windows resets the
+    GPU when one kernel runs over ~2 s, and fp64 kernels over 18k tokens do. Returns per-channel (global, local, scale)
+    as numpy arrays."""
+    dev = x.device; dev64 = torch.device(dev64 or dev)
+    rows = None if rows is None else torch.as_tensor(rows, device=dev64)
+    h32 = run(model, x, None if rows is None else rows.to(dev)).to(dev64, torch.float64)
+    m64 = copy.deepcopy(model).to(dev64, torch.float64)
+    loc = torch.zeros(c.H, dtype=torch.float64, device=dev64)
 
     def layer_check(i, a, k, o64):
         lay = model.layers[i]
         in64 = a[0][0] if rows is None else a[0][0, rows]
-        o32 = lay(a[0].float(), **_cast(k, torch.float32))
-        o32, i32 = (o32[0], a[0][0].float()) if rows is None else (o32[0, rows], a[0][0, rows].float())
+        with torch.no_grad(): o32 = lay(a[0].to(dev, torch.float32), **_cast(k, torch.float32, dev))
+        o32 = o32[0].to(dev64) if rows is None else o32[0, rows.to(dev)].to(dev64)
+        i32 = (a[0][0] if rows is None else a[0][0, rows]).float()
         o64 = o64[0] if rows is None else o64[0, rows]
         d = (o32.double() - i32.double()) - (o64 - in64)       # the increment this layer adds, fp32 against fp64
         loc.copy_(torch.maximum(loc, d.abs().amax(0)))
 
-    h64 = run(m64, x.double(), rows, layer_check)
+    h64 = run(m64, x.to(dev64, torch.float64), rows, layer_check)
     del m64; torch.cuda.empty_cache()
     scale = h64.abs().amax(0).clamp(min=1.0)
     glob = ((h32 - h64).abs().amax(0) / scale).cpu().numpy(); loc = (loc / scale).cpu().numpy(); scale = scale.cpu().numpy()
