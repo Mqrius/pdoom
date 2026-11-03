@@ -330,6 +330,22 @@ tokens. Options so far, none chosen:
   again limits it to anticipated edits).
 The goal is the general version: Qwen can change anything in the world, not a menu of knobs.
 
+## Compile-time precision (agreed 2026-11-03, after the precision checker; do with or before world state)
+Every fp32 bug so far was an op fed a far larger value than it was built for (a large up factor in `mul`, `clamp1`
+on ~1e6, a ~1 flag times a height). The compiler knows the code but not the sizes. Plan: declare a range per input
+(map coordinates +-4096, flags exactly 0/1, ...), propagate ranges through every op at compile time, and report
+each op's worst-case fp32 error with its call site (`Circuit.op` already records it) before anything runs. Then:
+- clean vs dirty flags as a type: a value read back through an averaging attention is dirty; `sel` into a large
+  value requires a clean flag (insert or demand the `cstep`);
+- let the compiler choose the cheap safe form (large factor first in `mul`, `pmul` splits) instead of the author.
+The fp64 checker stays the ground truth that the range analysis is checked against.
+Considered and not adopted: a one-hot-by-construction `choose()` primitive and automatic picture regression checks
+(owner: too tailored to the bugs we happened to hit). Rounding carried integer state (heights) each tic so it cannot
+drift: maybe later. Owner's angle on it: some state could live at *lower* precision (an 8-bit float height cannot
+drift either). In one fp32 residual stream there is no per-channel dtype, so the equivalent is an in-network
+rounding staircase (units, maybe a layer); the host must not round (it only copies). Not worth it while the drift
+fix holds.
+
 ## Ideas worth keeping
 - **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
   texture column per surface per screen column, just stretched) and floors/ceilings as horizontal spans (distance is
