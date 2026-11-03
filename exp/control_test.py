@@ -103,8 +103,9 @@ if __name__ == '__main__':
             vs_vizdoom(step, 0, k, warp=(int(sx), int(sy)), bts=[(1, 0, 0)] * 14 + [(1, 1, 0)] * 8 + [(1, -1, 1)] * 10)
         sys.exit()
     if len(sys.argv) > 4 and sys.argv[4] == 'prec':            # fp32 against fp64 along the network's own walk
-        from precision import check, report
+        from precision import check, check_engine, report
         assert use == 'stock'
+        if 'engine' in sys.argv: check = check_engine          # the engine in fp32 and fp64 instead of the stock module
         net = with_sector(mr.start(m, lv, -416, 256)); worst = None; outs = [next(iter(c.outputs[k])) for k in OUT]
         for t, b in enumerate(buttons(n, seed)):
             x = embed(c, net, b, lines).cuda()

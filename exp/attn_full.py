@@ -394,7 +394,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
     vals['ispix'][ps] = 1.0
     yy, xx = np.mgrid[0:HT, 0:W]
     vals['v'][ps] = v[yy.ravel()]
-    if tex: vals['invv'][ps] = 1.0 / v[yy.ravel()]; vals['pu'][ps] = u[xx.ravel()]
+    if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0
+        vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=vy != 0)
+        vals['pu'][ps] = u[xx.ravel()]
     for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)

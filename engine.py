@@ -43,9 +43,9 @@ class Sparse:
     """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
     def __init__(s, w, norm=None, dtype=torch.float32):
         nz = w.nonzero(as_tuple=True)
-        s.r, s.c = nz[0], nz[1]; s.v = w[nz].float(); s.n_out = w.shape[0]
-        if norm is not None: s.v = s.v * (1.0 + norm[s.c])
-        s.v = s.v.to(dtype); s._index()
+        s.r, s.c = nz[0], nz[1]; s.v = w[nz].to(dtype); s.n_out = w.shape[0]
+        if norm is not None: s.v = s.v * (1.0 + norm[s.c].to(dtype))
+        s._index()
 
     def _index(s):
         s.rows, s.rpos = torch.unique(s.r, return_inverse=True)    # output rows in use, and each weight's slot
@@ -70,10 +70,11 @@ class Sparse:
 
 class Engine:
     def __init__(s, model, dtype=torch.float32):
-        """dtype: the residual stream and all products (float32; bfloat16 breaks the compiler's arithmetic)."""
+        """dtype: the residual stream and all products (float32; bfloat16 breaks the compiler's arithmetic; float64 is the
+        exact reference for precision.py)."""
         cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
         SP = lambda w, n=None: Sparse(w, n, dtype)
-        s.final = model.norm.weight.detach().float()
+        s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None
         with torch.no_grad():
             for lay in model.layers:
@@ -89,7 +90,7 @@ class Engine:
                     kvar = kw.clone(); kvar[:, 0] = 0                           # the key minus its constant part
                     L.update(kind='attn', D=D, q=SP(qw, inn), g=SP(ug, inn), ginv=ginv, k=SP(kw, inn),
                              kvar=SP(kvar, inn), v=SP(a.v_proj.weight, inn), o=SP(a.o_proj.weight),
-                             qn=a.q_norm.weight.detach().float(), kn=a.k_norm.weight.detach().float())
+                             qn=a.q_norm.weight.detach().to(dtype), kn=a.k_norm.weight.detach().to(dtype))
                     qs, ks, vs, os_ = L['q'], L['k'], L['v'], L['o']
                     common = qs.rows[torch.isin(qs.rows, ks.rows)]               # dims both q and k can fill
                     L['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
@@ -105,7 +106,7 @@ class Engine:
                 s.layers.append(L)
 
     def _scale(s, ss):
-        return torch.rsqrt(ss / s.H + s.eps).float()
+        return torch.rsqrt(ss / s.H + s.eps).to(s.dt)
 
     def _write(s, x, ss, idx, rows, d):
         """x[idx, rows] += d (idx: token indices or a slice), keeping each token's sum of squares exact."""
@@ -122,26 +123,36 @@ class Engine:
             d.index_add_(1, dn.rpos, act[:, dn.c] * dn.v)
             s._write(x, ss, t, dn.rows, d)
 
-    @torch.no_grad()
-    def __call__(s, x, out_chans=None):
-        """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns."""
-        # reuse one work buffer (a fresh ~1 GB copy per frame costs more than the copy itself), and sum squares over
-        # the non-zero inputs only
+    def start(s, x):
+        """The residual stream and each token's sum of squares (float64, over the non-zero inputs only)."""
+        # reuse one work buffer (a fresh ~1 GB copy per frame costs more than the copy itself)
         if getattr(s, '_buf', None) is None or s._buf.shape != x.shape: s._buf = torch.empty_like(x, dtype=s.dt)
         x = s._buf.copy_(x)
         r_, c_ = x.nonzero(as_tuple=True); v_ = x[r_, c_].double()
-        ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
-        for li, L in enumerate(s.layers):
-            if L['kind'] == 'attn': s._attn(x, ss, L, li)
-            sc = s._scale(ss)
-            if s.groups is None: s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None)
-            else:
-                for sel, plans in s.groups:
-                    if li in plans: s._mlp(x, ss, sc, *plans[li], sel)
+        return x, torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
+
+    @torch.no_grad()
+    def layer(s, x, ss, li):
+        """Decoder layer li, in place on (x, ss)."""
+        L = s.layers[li]
+        if L['kind'] == 'attn': s._attn(x, ss, L, li)
+        sc = s._scale(ss)
+        if s.groups is None: s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None)
+        else:
+            for sel, plans in s.groups:
+                if li in plans: s._mlp(x, ss, sc, *plans[li], sel)
+
+    @torch.no_grad()
+    def __call__(s, x, out_chans=None, raw=False):
+        """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns (raw: before the final
+        norm, the circuit's own values)."""
+        x, ss = s.start(x)
+        for li in range(len(s.layers)): s.layer(x, ss, li)
+        if raw: return x if out_chans is None else x[:, torch.as_tensor(out_chans, device=x.device)]
         sc = s._scale(ss)[:, None]
-        if out_chans is None: return x.float() * sc * (1.0 + s.final)
+        if out_chans is None: return x * sc * (1.0 + s.final)
         oc = torch.as_tensor(out_chans, device=x.device)
-        return x[:, oc].float() * sc * (1.0 + s.final[oc])
+        return x[:, oc] * sc * (1.0 + s.final[oc])
 
     def _roles(s, x, sc, L):
         """Which queries are open, and which earlier tokens have a key with a non-constant part."""
@@ -167,9 +178,9 @@ class Engine:
             g = L['g'](x, sc, open_)
         # Only the head dimensions a projection can write are computed (compact); norms still divide by all D.
         qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
-        q = qs(x, sc, open_, compact=True).float()
+        q = qs(x, sc, open_, compact=True).to(s.dt)
         q = q * torch.rsqrt(q.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['qn'][qs.rows])
-        k = ks(x, sc, cand, compact=True).float()
+        k = ks(x, sc, cand, compact=True).to(s.dt)
         k = k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['kn'][ks.rows])
         qi, ki = L['qk']                                               # dimensions both can be non-zero in
         qd = (q[:, qi] != 0).any(0)                                    # ... and some open query uses
@@ -177,11 +188,11 @@ class Engine:
         vis_m = (k[:, ki] != 0).any(1)
         vi = cand[vis_m]
         if s._rec is not None: s._rec[li]['vis'] = vi
-        kq = k[vis_m][:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).float()
+        kq = k[vis_m][:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
         nums, dens, ms = [], [], []
         for i in range(0, len(open_), 4096):                           # bounded score matrices
             oq = open_[i:i + 4096]
-            sco = (q[i:i + 4096][:, qi].to(s.dt) @ kq).float() * D ** -0.5
+            sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
             sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
             mm = torch.clamp(sco.max(1).values, min=0.0)
             p = torch.exp(sco - mm[:, None])
@@ -194,10 +205,10 @@ class Engine:
         num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
         if float(m.min()) < 104.0:                                     # invisible keys still carry some weight
             invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
-            cnt = torch.cumsum(invis.float(), 0)[open_]
-            vsum = torch.cumsum(vs(x, sc, slice(0, last), compact=True).float() * invis[:, None].float(), 0)[open_]
+            cnt = torch.cumsum(invis.to(s.dt), 0)[open_]
+            vsum = torch.cumsum(vs(x, sc, slice(0, last), compact=True).to(s.dt) * invis[:, None].to(s.dt), 0)[open_]
             z = torch.exp(-m); num = num + z[:, None] * vsum; den = den + z * cnt
-        out = (num / den[:, None] * torch.sigmoid(g[:, L['ginv'][vs.rows]].float())).to(s.dt)   # compact value dims
+        out = (num / den[:, None] * torch.sigmoid(g[:, L['ginv'][vs.rows]]))   # compact value dims
         om, opos = L['ov']                                             # o's weights on value dims v can write
         d = torch.zeros(len(open_), len(o.rows), device=x.device, dtype=x.dtype)
         d.index_add_(1, o.rpos[om], out[:, opos] * o.v[om])

@@ -9,7 +9,8 @@ holds every value the circuit computed):
 Errors are scaled by the channel's size, max(|value|, 1) over the checked tokens, and listed in layer order, so the
 first line is where fp32 starts to drift.
 
-    from precision import check;  check(c, model, x, rows)
+    from precision import check;  check(c, model, x, rows)            # the stock module (small circuits only)
+    from precision import check_engine;  check_engine(c, model, x, rows)   # the engine: fast, and what is played
 """
 import copy, collections, numpy as np, torch
 
@@ -59,14 +60,44 @@ def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, dev64=None):
         loc.copy_(torch.maximum(loc, d.abs().amax(0)))
 
     h64 = run(m64, x.to(dev64, torch.float64), rows, layer_check)
-    del m64; torch.cuda.empty_cache()
+    del m64
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
     scale = h64.abs().amax(0).clamp(min=1.0)
     glob = ((h32 - h64).abs().amax(0) / scale).cpu().numpy(); loc = (loc / scale).cpu().numpy(); scale = scale.cpu().numpy()
     if not quiet: report(c, glob, loc, scale, tol, show)
     return glob, loc, scale
 
 
+def check_engine(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, plan=None, keep=False):
+    """As check, through engine.Engine in float32 and float64 (sparse and chunked: no long GPU kernels, no dense
+    weights). model: the stock module (only read for its weights).
+    plan: (out_rows, out_chans): run only the units that can reach those outputs (Engine.plan), so values no output
+    reads (a movement test on a pixel token) are not computed, and not reported."""
+    from engine import Engine
+    e32, e64 = Engine(model), Engine(model, torch.float64)
+    if plan is not None:
+        e64.plan(x, *plan); e32.plan(x, *plan)
+    rows = torch.arange(len(x), device=x.device) if rows is None else torch.as_tensor(rows, device=x.device)
+    h32 = e32(x, raw=True)[rows].double()
+    x64, ss64 = e64.start(x); loc = torch.zeros(c.H, dtype=torch.float64, device=x.device)
+    for li in range(len(e64.layers)):
+        x32, ss32 = e32.start(x64)                      # this layer in fp32 from the exact state (ss kept exact too)
+        ss32.copy_(ss64)
+        before = x64[rows].clone()
+        e32.layer(x32, ss32, li); e64.layer(x64, ss64, li)
+        d = (x32[rows].double() - before.float().double()) - (x64[rows] - before)
+        loc = torch.maximum(loc, d.abs().amax(0)); del x32
+    h64 = x64[rows]
+    scale = h64.abs().amax(0).clamp(min=1.0)
+    bad = torch.isnan(h32).any(0) | torch.isnan(h64).any(0)
+    if bad.any(): print('NaN in channels', bad.nonzero()[:10, 0].tolist(), [c.op.get(int(ch)) for ch in bad.nonzero()[:3, 0]])
+    glob = ((h32 - h64).abs().amax(0) / scale).cpu().numpy(); loc = (loc / scale).cpu().numpy(); scale = scale.cpu().numpy()
+    if not quiet: report(c, glob, loc, scale, tol, show)
+    return (glob, loc, scale, h32, h64) if keep else (glob, loc, scale)
+
+
 def report(c, glob, loc, scale, tol=1e-5, show=25):
+    glob, loc = np.nan_to_num(glob, nan=np.inf), np.nan_to_num(loc, nan=np.inf)
     outs = sorted(((glob[next(iter(e))] * scale[next(iter(e))], k) for k, e in c.outputs.items()), reverse=True)
     print('outputs, worst absolute error:', ', '.join(f'{k} {v:.2g}' for v, k in outs[:show]))
     lvl = np.array([c.level.get(ch, 0) for ch in range(c.H)])

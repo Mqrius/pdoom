@@ -261,6 +261,17 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
      through the final averaging attention (`cr_`, `tch_`) are 1 only to ~3e-5, and `sel` scaled them into heights,
      ~0.004 a tic, carried by the kept sector heights. Sharpened with `cstep` first: drift 63 -> 0.1, worst
      own-state tic 1.08 -> 0.009. `exp/engine_vs_stock.py` compares the engine and the stock model on one walk.
+   - **Run it on the engine** (`check_engine`; `engine.Engine(model, torch.float64)` is the exact twin): sparse and
+     chunked, so it is fast and safe on the GPU, and it checks what is played. The dense stock module in fp64 hit the
+     Windows GPU watchdog (2 s per kernel), and its fp32 attention over the merged network's 18k tokens crashed the
+     ROCm driver outright; on the CPU it took over 20 minutes. Pass `plan=(out_rows, out_chans)` so values no output
+     reads (movement tests on pixel tokens) are skipped, not reported. `exp/render_prec.py W H K [x,y,deg] [y,x|col,x]`
+     checks one view (160x100: ~3 min; 40x25: ~20 s), writes fp32 | fp64 | differing pixels to `exp/render_prec.png`,
+     and with the last argument traces one pixel or column token channel by channel.
+   - Renderer result (start view, 160x100): movement outputs exact to ~1e-8 (carried ceiling 0.007); 349 of 16000
+     pixels differ by more than 8/255, all ties (texel edges, two rows exactly on a texture boundary). Saturated
+     `clamp1`s on huge inputs show large local errors but the next sharp step flattens them: harmless.
+   - Read the report from the outputs down: a large local error only matters if it reaches an output.
 4. **Fewer layers.** At our sizes a layer costs a few ms whatever it holds, so depth is frame time. The compiler gives
    every op its own layer (mul -> clamp -> step -> AND); fuse chains and schedule the critical path. Same family as
    multi-head layers.
