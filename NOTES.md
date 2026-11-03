@@ -30,6 +30,11 @@ execution over precision.
 - **Test time:** estimate how long a run takes before starting it and size it to the question (20-60 tics, one seed,
   a small resolution) rather than long multi-seed sweeps; long or broad runs only when they are the point. (A 230-tic
   fp64 walk took over 10 minutes where 20 tics would have pointed at the same op.)
+- **MVP first, then check against what is known to matter.** World state as tokens went smoothly: the owner cut it to
+  an MVP (keep the player's sector in state), it was built in small steps with a check after each (`snap.py` renders,
+  then a movement run), and the gaps were written down instead of solved. The range pass went the other way: hours of
+  refining bounds before the first test of whether it caught the two known bugs, which it did not. Test a new tool on
+  known cases after its first version, not its fifth.
 
 ## Architecture now: the map as tokens (`exp/attn_full.py`)
 One stock `Qwen3_5TextModel`. Weights are written by `compiler.py`, with no training. Inputs are tokens and the output is
@@ -141,6 +146,12 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 - **Against the real game** (`exp/real.py`, ViZDoom): textures and geometry match in the start and water rooms.
 
 ## Pitfalls already paid for (do not relearn)
+- **Reading a before/after diff:** values arriving through attention instead of as inputs move ~1% of pixels at
+  160x100 (scattered single pixels and short runs on texel and row boundaries: ties). A real bug looks different:
+  whole surfaces, blocks, or full rows and columns.
+- **Moving baked data into the network:** record *how* a field depends on state (constants and 0/1 coefficients, as
+  `texdata`'s `dep`), not its value, and compute it per frame with `on()` (exact for 0/1 inputs). Reads by id are
+  cheap and slot into layers that already exist; depth, not reads, is what costs.
 - **Norm drift:** RMSNorm assumes the ballast dominates the scale. B is now 1e7 (was 5e4). Garbage in unused slots can
   still swamp it, so **clamp before reciprocals**: an unbounded Newton step on a garbage inverse depth reached 1e7.
 - **Equal key lengths:** attention normalises each key's length, so keys must have **equal raw length**. Data keys carry a

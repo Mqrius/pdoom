@@ -19,7 +19,8 @@ S = af.lv.m['S']
 sid = lambda px, py: next(i for i, s in enumerate(S) if s is af.lv.sector_at(px, py))
 edits = [(sid(-160, 256), 'sf', 40.0),                 # the room ahead: floor up (flooded)
          (sid(-160, 256), 'slev', 4.0),                # ... and darker
-         (sid(-416, 256), 'sc', -40.0)]                 # the start room's ceiling comes down
+         (sid(-416, 256), 'sc', -40.0),                # the start room's ceiling comes down
+         (sid(-416, 256), 'sf', -40.0)]                # the start room's floor drops down
 imgs = []
 for ed in ([], edits):
     xe = x.clone()
