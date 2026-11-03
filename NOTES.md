@@ -207,6 +207,31 @@ closed-loop beside ViZDoom (`exp/play_net_side.gif`).
 - **Not yet:** running (moves over 15 units are split into 2 steps: a second pass), view height smoothing on steps and view bob,
   doors and use.
 
+### Monsters: movement and collision (step 2, design)
+The player's stage (`control.py`) is most of it. What carries over and what is new:
+- **Same check, own radius:** monsters move with P_TryMove like the player (box against lines, blocking flags, step
+  24, headroom = their height), plus **no dropoff:** they refuse moves where floor - lowest floor under them > 24
+  (`tmfloorz - tmdropoffz`; players have MF_DROPOFF). Monster-blocking lines (flag 2) block them too.
+- **No sliding:** P_Move tries one step of `speed` in one of 8 directions (movedir); if blocked, P_NewChaseDir picks
+  another (towards the target, then the other axis, then random order, then turnaround) and the move count resets.
+  Doors are opened by monsters bumping into them (P_UseSpecialLine) - later, with doors.
+- **In the network:** each monster is a token holding its state (x, y, z, movedir, movecount, state, tics, health,
+  target, reaction time); its output is its next state, copied back by the host like the player's. One query token per
+  monster per candidate direction attends to the line tokens with the round-A machinery (`test()` in control.py:
+  max floor with blockers outranking, crossed line for the sector). All monsters share the same attention layers, so
+  cost grows with tokens, not layers. Candidates: the current direction plus the fallbacks P_NewChaseDir would try, in
+  its order, then pick the first that passes (like the player's outcome weights).
+- **Things against things:** monster-monster and monster-player are the barrel test (box overlap, strict) with moving
+  positions: mover tokens are also keys for each other. Watch the causal order: a mover only sees movers before it,
+  so test against **last tic's** positions (all inputs), as Doom effectively does within its thinker order... check
+  ViZDoom: Doom moves thinkers in sequence, so later ones see earlier ones' new positions. Decide by measurement.
+- **Brains:** chase/attack/pain/death state machine from the info tables (states as data tokens: sprite, tics, action,
+  next), line of sight (REJECT table, then a trace over lines: the same crossing tests as the slide traces), and
+  Doom's random numbers: a fixed 256-entry table (data tokens) plus an index in the state, so it is deterministic and
+  can match ViZDoom tic for tic, the way movement does.
+- **Test** like movement: Python reference first (`move_ref.py` style), against ViZDoom with monsters and a fixed seed,
+  then compile and compare against the reference one tic at a time.
+
 ### HUD and weapon (step 1, after movement)
 - Drop the pixel tokens under the status bar (16% at 320x200): Doom shrinks its 3D view the same way.
 - The status bar is a static image plus numbers (health, ammo, armour) from game state: digit glyphs fetched from a
