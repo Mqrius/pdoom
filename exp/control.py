@@ -1,0 +1,252 @@
+"""Player movement in the same weights: one game tic of ZDoom's rules (exp/move_ref.py, ITERS = 1, cell boxes).
+
+Tokens, after everything else:
+  lines (the map's wall tokens):  round A: each tests the full move, y-only and x-only at its own line (box touches me? do I
+                                  block? does the centre cross me?), and traces P_SlideMove's three corner rays against itself
+  A queries (7):                  one per question; each attends to the line answering it (max floor, crossed line, nearest hit)
+  line copies (NL):               read the slide hit, test the slide candidates: up to the wall, along it, and the two stairsteps
+  B queries (8):                  the same questions for round B
+  final (1):                      reads all 15 answers (equal weights, private channels), picks ZDoom's outcome, writes the next
+                                  state. The host copies it into the next frame's state channels; it computes nothing.
+All lengths here are map units; px, py, e stay in the renderer's units (/4096)."""
+import numpy as np
+from compiler import lit, E
+
+SC = 4096.0
+R, HT_, STEP, FRIC, STOP = 16.0, 56.0, 24.0, 0.90625, 1 / 16
+FWD, SIDE = 25 * 2048 / 65536, 24 * 2048 / 65536
+TURN = 640 / 65536 * 2 * np.pi
+FUDGE = 1 / 32
+EPS = 1e-4                        # strict tests (fp32 holds map coordinates to ~6e-5 near the origin, 2e-4 at 3000)
+VIEW = 41.0
+
+STATE = ['mvx', 'mvy', 'pz', 'pvz', 'pfz', 'psf', 'psc', 'pth']       # besides px, py, e, ca, sa
+BUTTONS = ['bfw', 'bbk', 'bsr', 'bsl', 'btl', 'btr']
+LINE = ['lax', 'lay', 'lbx', 'lby', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'lcx0', 'lcx1', 'lcy0', 'lcy1',
+        'l2s', 'lblk', 'ltop', 'lbot', 'lff', 'lfc', 'lbf', 'lbc', 'lhor', 'lver', 'lw', 'ltb', 'lcopy', 'rdhit']
+NA, NB = 7, 8                     # query tokens per round
+
+
+def inp(c, name):
+    return E({c.inputs[name]: 1.0}) if name in c.inputs else c.input(name)
+
+
+def control_stage(c):
+    I = lambda n: inp(c, n)
+    # sharp tests that stay exact in fp32: amplify 100x, clamp to [-1, 1], then a step with gates below ~1e3
+    # (a step of S = 1e5 on values near 1 is off by up to 0.8%: silu(g + 7) - silu(g + 6) rounds at g ~ 1e5)
+    gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
+    ge = lambda a, eps=EPS: c.step(c.clamp1((a + eps) * 100.0), S=1e3)   # a >= 0
+    AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+    OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
+    def recip(a, lo, hi, n=48):
+        """1 / a for a in [lo, hi]: ramps relu(k - a) that switch off above their knot, so no term is ever much larger
+        than the result (the usual sum of relu(a - k) cancels huge terms when the range is wide), then two Newton steps."""
+        a = c.pwl(a, [lo, hi], [lo, hi])
+        kn = np.geomspace(lo, hi, n); fv = 1 / kn; sl = np.diff(fv) / np.diff(kn)       # segment slopes (negative)
+        r = lit(fv[-1])
+        nxt = 0.0
+        for i in range(n - 1, 0, -1):                  # on [k_{i-1}, k_i] the slope is sl[i-1]
+            r = r + c.relu(kn[i] - a) * float(nxt - sl[i - 1]); nxt = sl[i - 1]
+        for _ in range(2): r = c.mul(r, 2.0 - c.mul(a, r))
+        return r
+
+    def pmul(u, b):                                                    # u (any size, any sign) * b, exact to fp32
+        return c.mul(c.relu(u), b) - c.mul(c.relu(-u), b)
+
+    X, Y = I('px') * SC, I('py') * SC
+    ca, sa = I('ca'), I('sa')
+    st = {k: I(k) for k in STATE}; bt = {k: I(k) for k in BUTTONS}
+    L = {k: I(k) for k in LINE}
+    qa = [I('qa%d' % i) for i in range(NA)]; qb = [I('qb%d' % i) for i in range(NB)]; qcs = I('qcs')
+    pz = st['pz']
+
+    # ---- turn (5 slow tics, then full speed), thrust with the new angle on the ground
+    th1 = c.sel(bt['btl'] + bt['btr'], st['pth'] + 1.0)
+    slow = c.step(5.5 - th1, S=100)
+    ls, rs = AND(bt['btl'], slow), AND(bt['btr'], slow)
+    lf, rf = bt['btl'] - ls, bt['btr'] - rs
+    sind = np.sin(TURN / 2) * (ls - rs) + np.sin(TURN) * (lf - rf)
+    cosd = 1.0 - (1 - np.cos(TURN / 2)) * (ls + rs) - (1 - np.cos(TURN)) * (lf + rf)
+    ca1 = c.mul(cosd, ca) - c.mul(sind, sa); sa1 = c.mul(cosd, sa) + c.mul(sind, ca)
+    n2 = c.mul(ca1, ca1) + c.mul(sa1, sa1)
+    ca2, sa2 = c.mul(1.5 - 0.5 * n2, ca1), c.mul(1.5 - 0.5 * n2, sa1)  # keep unit length
+    fw, sd = bt['bfw'] - bt['bbk'], bt['bsr'] - bt['bsl']
+    ground = ge(st['pfz'] - pz)
+    tx = FWD * (c.sel(bt['bfw'], ca2) - c.sel(bt['bbk'], ca2)) + SIDE * (c.sel(bt['bsr'], sa2) - c.sel(bt['bsl'], sa2))
+    ty = FWD * (c.sel(bt['bfw'], sa2) - c.sel(bt['bbk'], sa2)) - SIDE * (c.sel(bt['bsr'], ca2) - c.sel(bt['bsl'], ca2))
+    mx = st['mvx'] + c.sel(ground, tx); my = st['mvy'] + c.sel(ground, ty)
+
+    # ---- per line, shared by all tests: signed distance of the centre (>= 0: back side, as P_PointOnLineSide)
+    dx, dy = L['ldx'], L['ldy']
+    sP = pmul(Y - L['lay'], dx) - pmul(X - L['lax'], dy)
+    bkP = ge(sP)
+    top, bot = L['ltop'], L['lbot']
+    # a two-sided line blocks if flagged, or its opening is too low, or the head or a step does not fit
+    cond2 = OR(L['lblk'], gt(HT_ - (top - bot)), gt(HT_ - (top - pz)), gt(bot - pz - STEP))
+    blk_line = OR(1.0 - L['l2s'], cond2)
+
+    def test(ddx, ddy):
+        """The centre moved by (ddx, ddy) from P: (keys, values) for 'max floor' (F) and 'crossed line' (X)."""
+        qx, qy = X + ddx, Y + ddy
+        sQ = sP + c.mul(dx, ddy) - c.mul(dy, ddx)
+        bb = [gt(qx + R - L['lx0']), gt(L['lx1'] - qx + R), gt(qy + R - L['ly0']), gt(L['ly1'] - qy + R)]
+        tch = AND(*bb, ge(sQ + L['lr']), gt(L['lr'] - sQ), L['lw'])
+        blk = AND(tch, blk_line)
+        kF = c.sel(tch, 2.0 + bot / 8192.0) + 2.0 * blk
+        vF = [c.sel(tch, bot), blk, tch]
+        bkQ = ge(sQ)
+        sA = ge(pmul(L['lay'] - Y, ddx) - pmul(L['lax'] - X, ddy))  # line ends on either side of the path
+        sB = ge(pmul(L['lby'] - Y, ddx) - pmul(L['lbx'] - X, ddy))
+        crossed = AND(OR(AND(bkP, 1.0 - bkQ), AND(bkQ, 1.0 - bkP)), OR(AND(sA, 1.0 - sB), AND(sB, 1.0 - sA)), L['lw'])
+        kX = c.sel(crossed, 2.0 + L['ltb'] * 1e-3)
+        vX = [L['lff'] + c.sel(bkQ, L['lbf'] - L['lff']), L['lfc'] + c.sel(bkQ, L['lbc'] - L['lfc']), crossed]
+        return kF, vF, kX, vX
+
+    # ---- round A: full move, y only, x only
+    keysA, valsA = [], []
+    for ddx, ddy in ((mx, my), (lit(0.0), my), (mx, lit(0.0))):
+        kF, vF, kX, vX = test(ddx, ddy)
+        keysA += [kF, kX]; valsA += [vF, vX]
+    # P_SlideMove's traces from the three leading corners: short traces count a line in their blockmap cells when they
+    # cross its infinite line; the line blocks if one-sided and seen from the front, or (two-sided) as above
+    fx, fy = gt(mx, 1e-6), gt(my, 1e-6)                                 # lead = +radius when moving that way
+    ax_, by_ = c.sel(fy, 2 * dx) - dx, c.sel(fx, 2 * dy) - dy           # dx * sign(my), dy * sign(mx)
+    nm = c.mul(dx, my) - c.mul(dy, mx)                                  # change of signed distance along the trace
+    anm = c.relu(nm) + c.relu(-nm)
+    inv = recip(anm, 1e-3, 64.0)
+    sgx, sgy = 2 * fx - 1.0, 2 * fy - 1.0
+    def incell(px_, py_):
+        return AND(ge(px_ - L['lcx0']), gt(L['lcx1'] - px_), ge(py_ - L['lcy0']), gt(L['lcy1'] - py_))
+    fr = []; crs = []
+    for ox, oy in ((1, 1), (-1, 1), (1, -1)):                           # lead-lead, trail-lead, lead-trail
+        sC = sP + R * (oy * ax_ - ox * by_)
+        cx_, cy_ = X + R * ox * sgx, Y + R * oy * sgy
+        near = OR(incell(cx_, cy_), incell(cx_ + mx, cy_ + my))
+        b0, b1 = ge(sC), ge(sC + nm)
+        cr = AND(OR(AND(b0, 1.0 - b1), AND(b1, 1.0 - b0)), near)
+        frac = c.pwl(c.mul(c.relu(sC) + c.relu(-sC), inv), [0.0, 2.0], [0.0, 2.0])
+        fr.append(frac + 2.0 * (1.0 - cr)); crs.append(cr)
+    m01 = fr[0] - c.relu(fr[0] - fr[1]); fmin = m01 - c.relu(m01 - fr[2])
+    c._lines_dbg = dict(inv=inv, anm=anm, fr0=fr[0], fr1=fr[1], fr2=fr[2], cr0=crs[0], cr1=crs[1], cr2=crs[2], fmin=fmin, sP=sP)
+    tblk = OR(AND(1.0 - L['l2s'], 1.0 - bkP), AND(L['l2s'], cond2))
+    hit = AND(tblk, OR(*crs), L['lw'])
+    c._lines_dbg['hit'] = hit
+    keysA.append(c.sel(hit, 3.0 - fmin + L['ltb'] * 1e-5))
+    valsA.append([c.sel(L['lw'], fmin), dx, dy, L['lhor'], L['lver'], hit])
+    flatA = [v for vs in valsA for v in vs]
+    outA = c.attend(qa, [k + q for k, q in zip(keysA, qa)], flatA, (qa[0] + sum(qa[1:], lit(0.0))) * 50.0 - 25.0, beta=3e6)
+
+    # ---- the slide (copies and the final token read the hit; the same expressions serve both)
+    hv = outA[-6:]
+    rd = c.attend([L['rdhit']], [qa[6]], hv, L['rdhit'] * 50.0 - 25.0, beta=1e3)
+    hf, hdx, hdy, hhor, hver, hhit = rd
+    f1p = c.relu(hf - FUDGE)
+    d1x, d1y = c.mul(f1p, mx), c.mul(f1p, my)                           # up to the wall
+    rem = c.pwl(1.0 - hf, [0.0, 1.0], [0.0, 1.0])
+    trx, try_ = c.mul(rem, mx), c.mul(rem, my)
+    p = c.mul(hdx, trx) + c.mul(hdy, try_)
+    gen = 1.0 - hhor - hver
+    stx = c.sel(hhor, trx) + c.sel(gen, c.mul(hdx, p)); sty = c.sel(hver, try_) + c.sel(gen, c.mul(hdy, p))
+    keysB, valsB = [], []
+    for ddx, ddy in ((d1x, d1y), (d1x + stx, d1y + sty), (d1x, d1y + sty), (d1x + stx, d1y)):
+        kF, vF, kX, vX = test(ddx, ddy)
+        keysB += [c.sel(L['lcopy'], kF), c.sel(L['lcopy'], kX)]; valsB += [vF, vX]
+    flatB = [v for vs in valsB for v in vs]
+    outB = c.attend(qb, [k + q for k, q in zip(keysB, qb)], flatB, (qb[0] + sum(qb[1:], lit(0.0))) * 50.0 - 25.0, beta=3e6)
+
+    # ---- final: every query token copies its own answer into private channels; one equal-weight read collects them
+    priv = []
+    oA = [outA[0:3], outA[3:6], outA[6:9], outA[9:12], outA[12:15], outA[15:18], outA[18:24]]
+    for i, o in enumerate(oA): priv += [c.sel(qa[i], v) for v in o]
+    oB = [outB[3 * i:3 * i + 3] for i in range(NB)]
+    for i, o in enumerate(oB): priv += [c.sel(qb[i], v) for v in o]
+    isq = qa[0] + sum(qa[1:] + qb, lit(0.0))
+    got = c.attend([qcs], [isq], priv, qcs * 50.0 - 25.0, beta=1e3)
+    got = [g * float(NA + NB) for g in got]
+    ans, k = [], 0
+    for o in oA + oB: ans.append(got[k:k + len(o)]); k += len(o)
+    hit_ = ans[6]
+
+    def outcome(F, X_):
+        """Is the move allowed, its floor and the centre's sector (P_CheckPosition + P_TryMove's height rules)."""
+        bot_, blk_, tch_ = F; fl_, cl_, cr_ = X_
+        sf = st['psf'] + c.sel(cr_, fl_ - st['psf']); sc = st['psc'] + c.sel(cr_, cl_ - st['psc'])
+        flo = sf + c.sel(tch_, c.relu(bot_ - sf))
+        ok = AND(1.0 - blk_, ge(sc - flo - HT_), ge(sc - pz - HT_), ge(STEP - (flo - pz)))
+        return ok, flo, sf, sc
+    cands = [outcome(ans[2 * i], ans[2 * i + 1]) for i in range(3)] + \
+            [outcome(ans[7 + 2 * i], ans[7 + 2 * i + 1]) for i in range(4)]
+    (okF, *_), (okY, *_), (okX, *_), (okQ1, *_), (okS, *_), (okSy, *_), (okSx, *_) = cands
+    moved = gt(hf - FUDGE)                                              # the approach move was made (and tested)
+    q1ok = OR(1.0 - moved, okQ1)
+    rpos = gt(1.0 - hf)
+    stair = AND(1.0 - okF, OR(1.0 - hhit, 1.0 - q1ok))
+    slide = AND(1.0 - okF, hhit, q1ok)
+    w = {}                                                              # outcome weights (exactly one is 1)
+    w['F'] = okF
+    w['Y'] = AND(stair, okY); w['X'] = AND(stair, 1.0 - okY, okX); w['P'] = AND(stair, 1.0 - okY, 1.0 - okX)
+    s_on = AND(slide, rpos)
+    w['Q1'] = AND(slide, 1.0 - rpos)
+    w['S'] = AND(s_on, okS); w['Sy'] = AND(s_on, 1.0 - okS, okSy); w['Sx'] = AND(s_on, 1.0 - okS, 1.0 - okSy, okSx)
+    w['Q1t'] = AND(s_on, 1.0 - okS, 1.0 - okSy, 1.0 - okSx)
+    delta = {'F': (mx, my), 'Y': (lit(0.0), my), 'X': (mx, lit(0.0)), 'P': (lit(0.0), lit(0.0)),
+             'Q1': (d1x, d1y), 'S': (d1x + stx, d1y + sty), 'Sy': (d1x, d1y + sty), 'Sx': (d1x + stx, d1y),
+             'Q1t': (d1x, d1y)}
+    # floor and sector where it ends up: staying put keeps the old ones; Q1 counts as moved only if the approach ran
+    q1F = [c.sel(moved, a - b) + b for a, b in zip(cands[3][1:], (st['pfz'], st['psf'], st['psc']))]
+    where = {'F': cands[0][1:], 'Y': cands[1][1:], 'X': cands[2][1:], 'P': (st['pfz'], st['psf'], st['psc']),
+             'Q1': q1F, 'Q1t': q1F, 'S': cands[4][1:], 'Sy': cands[5][1:], 'Sx': cands[6][1:]}
+    nx_ = X + sum((c.sel(w[k], delta[k][0]) for k in w), lit(0.0))
+    ny_ = Y + sum((c.sel(w[k], delta[k][1]) for k in w), lit(0.0))
+    nfz, nsf, nsc = [sum((c.sel(w[k], where[k][i]) for k in w), lit(0.0)) for i in range(3)]
+    # momentum: the slide keeps only the part along the wall (unless nothing was left to slide)
+    t_on = AND(slide, rpos)
+    nmx = mx + c.sel(t_on, stx - mx); nmy = my + c.sel(t_on, sty - my)
+    # friction on the ground (after the move: old z against the new floor), or a stop when slow and no move pressed
+    g2 = ge(nfz - pz)
+    still = AND(gt(STOP - nmx), gt(STOP + nmx), gt(STOP - nmy), gt(STOP + nmy), 1.0 - bt['bfw'], 1.0 - bt['bbk'],
+                1.0 - bt['bsr'], 1.0 - bt['bsl'])
+    keep = c.sel(g2, FRIC - 1.0) + 1.0                                  # 0.90625 on the ground, 1 in the air
+    nmx = c.sel(1.0 - AND(g2, still), c.mul(keep, nmx)); nmy = c.sel(1.0 - AND(g2, still), c.mul(keep, nmy))
+    # P_ZMovement: fall 2 the first tic off a ledge, then 1 more each tic; land on the floor
+    z1 = pz + st['pvz']
+    land = ge(nfz - z1)
+    nz = z1 + c.sel(land, nfz - z1)
+    nvz = c.sel(1.0 - land, st['pvz'] - 1.0 - c.sel(gt(st['pvz'] + 0.5), lit(1.0)))
+    outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + VIEW) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,
+                npfz=nfz, npsf=nsf, npsc=nsc, npth=th1)
+    for k, v in outs.items(): c.output(k, v)
+    dbg = dict(hf=hf, hhit=hhit, hdx=hdx, hdy=hdy, okF=okF, okY=okY, okX=okX, okQ1=okQ1, okS=okS, okSy=okSy, okSx=okSx,
+               moved=moved, rpos=rpos, stx=stx, sty=sty)
+    for k, v in dbg.items(): c.output('dbg_' + k, v)
+    return outs
+
+
+# ------------------------------------------------------------------ data
+def line_data(mp, ml, bmap_w=None, mapname='E1M1'):
+    """Static per-line inputs (map units)."""
+    import move_ref as mr
+    m = mr.Map(mp, ml)
+    if bmap_w is not None: m.blockmap(bmap_w, mapname)
+    ln = np.hypot(*m.E.T); d = m.E / ln[:, None]
+    top, bot = mr.opening(m)
+    two = m.twosided
+    v = dict(lax=m.A[:, 0], lay=m.A[:, 1], lbx=m.B[:, 0], lby=m.B[:, 1], ldx=d[:, 0], ldy=d[:, 1],
+             lr=R * (np.abs(d[:, 0]) + np.abs(d[:, 1])), lx0=m.lo[:, 0], lx1=m.hi[:, 0], ly0=m.lo[:, 1], ly1=m.hi[:, 1],
+             lcx0=m.c0[:, 0], lcx1=m.c1[:, 0], lcy0=m.c0[:, 1], lcy1=m.c1[:, 1], l2s=two * 1.0,
+             lblk=(m.flags & 1) * 1.0, ltop=np.where(two, top, 0.0), lbot=np.where(two, bot, 0.0),
+             lff=m.ff, lfc=m.fc, lbf=np.where(two, m.bf, m.ff), lbc=np.where(two, m.bc, m.fc),
+             lhor=(m.E[:, 1] == 0) * 1.0, lver=(m.E[:, 0] == 0) * 1.0, lw=np.ones(m.NL), ltb=np.arange(m.NL) % 8 * 1.0)
+    return v
+
+
+def state_inputs(s):
+    """Reference state (move_ref dict) -> this stage's state channels."""
+    return dict(px=s['x'] / SC, py=s['y'] / SC, e=(s['z'] + VIEW) / SC, ca=np.cos(s['ang']), sa=np.sin(s['ang']),
+                mvx=s['mx'], mvy=s['my'], pz=s['z'], pvz=s['mz'], pfz=s['floorz'], psf=s['sf'], psc=s['sc'], pth=s['th'])
+
+
+def button_inputs(fwd, side, turn):
+    return dict(bfw=float(fwd == 1), bbk=float(fwd == -1), bsr=float(side == 1), bsl=float(side == -1),
+                btl=float(turn == 1), btr=float(turn == -1))
