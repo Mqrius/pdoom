@@ -239,6 +239,29 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
 - The weapon is a screen-space sprite. Only pixels in its rectangle need its fetch (a static pixel group in the plan).
   Pixels fully covered by the idle weapon could be skipped (needs a plan per weapon pose; small win, later).
 
+## Bigger-picture changes (agreed 2026-11-03, after movement)
+1. **World state as tokens, not numbers copied into walls.** Today each wall token carries its sectors' floor and
+   ceiling (and movement has its own copy: `ltop`, `lbot`, `lff`...). Instead: one token per sector (floor, ceiling,
+   light, flats) and per dynamic thing; walls fetch their sectors' current values by attention every frame (an id
+   match, like the texture fetch). A door is then "this sector's ceiling rises": renderer and collision both see it.
+   It is also the LLM hook: "flood this room" edits one sector token. Every dynamic token's output is its own next
+   state, copied back by the host (the player is one such token). Do this before doors and monsters.
+2. **One mover stage.** Player, monsters and projectiles run the same collision test (`control.test()`); make the
+   player mover 0 and monsters more movers with their own rules after the test (see "Monsters").
+3. **Precision checker in the compiler:** run the circuit in float64 beside fp32, compare every channel, report the
+   first op where they part. Every movement bug was fp32 (steps at 1 +- 0.8%, flags times large values, a cancelling
+   reciprocal); this finds them at once.
+4. **Fewer layers.** At our sizes a layer costs a few ms whatever it holds, so depth is frame time. The compiler gives
+   every op its own layer (mul -> clamp -> step -> AND); fuse chains and schedule the critical path. Same family as
+   multi-head layers.
+5. **The map is the prompt, a frame is a generated chunk.** Static tokens (textures, periods, static wall data) go
+   first and are processed once into the KV cache; each frame runs only the per-frame tokens after them and is then
+   **discarded** (roll the cache back to the prompt: prefix caching, as inference servers do with a shared system
+   prompt). Unlike an LLM the frames do not pile up: the state tokens of frame t+1 replace those of frame t, because
+   the whole present is in the current token set (with item 1, the world state too). Causality sets the order:
+   static data first, then dynamic state (sectors, things, player), then walls (which read the state), columns,
+   pixels, movers. Saves the static tokens' work; the camera-dependent wall work stays per frame.
+
 ## Ideas worth keeping
 - **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
   texture column per surface per screen column, just stretched) and floors/ceilings as horizontal spans (distance is
