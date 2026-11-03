@@ -150,7 +150,18 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 - **Exact depth ties** (a thing standing on a wall line, seen square-on) blend list entries; sprites get +2e-5 score.
 - **blocked can be 2** (floor above ceiling: below one threshold and above the other); earlier stops count double in
   the first-stop rule, or such a slot becomes a second "first" and the ids add up.
-- **Odd heights:** the middle pixel row sits on the horizon (`v = 0`, `1/v` infinite, NaN). Use even H.
+- **Odd heights:** the middle pixel row sits on the horizon (`v = 0`); `embed` now samples off centre and sets
+  `1/v` to 0 near the horizon, but play at even H.
+- **Edges exactly on pixel centres** (whole-number geometry) made cover steps read 0.5 on both sides: no surface,
+  a black line. Pixels sample a tenth of a row off centre (the tie rule).
+- **`mul(a, b)` precision:** the error is ~ulp(K * |b|), so put the *large* factor in the first (gate) slot when
+  the product is small (recip's Newton step `mul(r, a)`, not `mul(a, r)`).
+- **Flags read back through an averaging attention** are 1 only to ~3e-5: `cstep` them clean before `sel` scales
+  them into anything large (it was 0.004 a tic on carried heights, 63 units of closed-loop drift).
+- **The stock module at full size on the GPU** (merged network, 18k tokens) crashed the ROCm driver; fp64 hit the
+  2 s watchdog. Run big checks through the engine (`precision.check_engine`).
+- **Check your own edits by A/B against the committed file** when a picture changes: a one-line edit that put a
+  comment mid-line dropped `pu` and blacked out every floor; it first looked like a precision effect.
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
 - **fp32 flags are 1 only to ~ulp(gate):** `step(a, S=1e5)` on values near 1 is off by up to 0.8% (silu(g+7) -
   silu(g+6) rounds at g ~ 1e5). For sharp tests amplify, `clamp1`, then step with gates below ~1e3 (`control.py`
@@ -170,6 +181,11 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
    with a separate sprite list peeled in a parallel attention head.
 3. **Engine speed pass last** (standalone): launch overhead and fusion, multi-head layers. Do it before measuring
    for the post.
+
+**Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens + one
+mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->
+monsters + column-and-span sprites -> speed pass (multi-head, fusion, prefix caching). Not yet in movement: running
+(moves over 15 units split into two), view bob, doors (come free with sector tokens).
 
 ### Movement and collision (step 1, done: `exp/control.py`)
 One forward pass renders the frame **and** computes the next player state; the host copies the final token's outputs
@@ -346,7 +362,9 @@ The goal is the general version: Qwen can change anything in the world, not a me
   ViZDoom (flickering sector?).
 
 ## File map
-- `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3).
+- `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3). Drivers: `exp/control_test.py N seed stock
+  prec [engine]`, `exp/render_prec.py`; `exp/row_probe.py` prints debug outputs along a pixel row (fp32 and fp64);
+  `exp/engine_vs_stock.py` compares the two runtimes along a walk.
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
   `attend` (full attention); the ballast B.
 - `stock.py`:
