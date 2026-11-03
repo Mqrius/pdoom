@@ -30,6 +30,8 @@ ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
 def compile_vis(tex=False):
     c = Circuit()
     I = c.input
+    # Doom's colormaps: level = startmap - distance term, clamped to 0..31; level l is about 1 - l/32 as bright
+    doom_light = lambda sm, dl: 1.0 - (c.relu(sm - dl) - c.relu(sm - dl - 31.0)) / 32.0
     px, py, e, ca, sa = I('px'), I('py'), I('e'), I('ca'), I('sa')
     iscol, ispix = I('iscol'), I('ispix')
     # ---- wall data (the map, as a prompt)
@@ -86,6 +88,12 @@ def compile_vis(tex=False):
         a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
         e0 = c.mul(ex, ca) + c.mul(ey, sa); e1 = c.mul(ey, ca) - c.mul(ex, sa)   # ray direction along the wall
         payload += [a0, e0, e1] + sfx + [ff, fc]
+        # 1 / height of the floor and ceiling above or below the eye: a flat pixel's inverse depth is then |v| times it
+        for h in (ff, fc):
+            ah = c.pwl(c.relu(h - e) + c.relu(e - h), [1 / SC, 2.0], [1 / SC, 2.0])
+            kh = np.geomspace(1 / SC, 2.0, 48); rh = c.pwl(ah, kh, 1 / kh)
+            for _ in range(2): rh = c.mul(rh, 2.0 - c.mul(ah, rh))
+            payload.append(rh)
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
@@ -108,7 +116,10 @@ def compile_vis(tex=False):
             for _ in range(2): t = c.mul(t, 2.0 - c.mul(invc, t))
             along = p[13] + c.mul(p[14] + c.mul(u, p[15]), t)               # hit point, along the wall from A
             uw = f_[8] + c.mul(f_[9], along * SC)                           # Doom texture u (map units, both sides)
-            slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [p[33], p[34], c.mul(shade, f_[12]), f_[13]])
+            # Doom's wall light: 1280 / distance is 0.3125 * inv, at most 23.5 levels (its light scale tops out at 47)
+            dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
+            slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [p[33], p[34], doom_light(f_[12], dl)] +
+                         [p[35], p[36], f_[13], f_[14]])
         else:
             lit_walls = [c.mul(shade, z) for z in p[13:19]]
             slots.append(p[:3] + thr + lit_walls + p[19:25])
@@ -156,7 +167,6 @@ def compile_vis(tex=False):
     tid_f = both(isF, isC, 17, 18); h_f = both(isF, isC, 19, 20)
     shade_w = pick(first, 21)
     fcl = [isF[k] + isC[k] for k in range(K)]
-    shade_f = pick(fcl, 22)
     isW = sum(isLo + isUp, lit(0.0)); isFC = sum(fcl, lit(0.0))
     invv, pu = I('invv'), I('pu')
     zmap = (e + c.mul(v, tw)) * SC                             # height of the hit on the wall
@@ -194,7 +204,11 @@ def compile_vis(tex=False):
     for r in range(1, 64):
         R = c.cstep(v_t - r, S=1000)
         for ch in range(3): texel[ch] = texel[ch] + c.sel(R, colv[3 * r + ch] - colv[3 * (r - 1) + ch])
-    shade = c.sel(isW, shade_w) + c.sel(isFC, c.mul(fsh, shade_f))
+    # flats: inverse depth = |v| / |height above the eye|, at most 80 levels brighter (Doom's zlight table)
+    inv_f = c.mul(c.relu(v) + c.relu(-v), both(isF, isC, 22, 23))
+    dl_f = 0.3125 * inv_f - c.relu(0.3125 * inv_f - 80.0)
+    shade_f = doom_light(both(isF, isC, 24, 25), dl_f)
+    shade = c.sel(isW, shade_w) + c.sel(isFC, shade_f)
     for i, nm in enumerate('rgb'): c.output(nm, c.mul(shade, texel[i]))
     return c.finish()
 

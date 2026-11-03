@@ -50,13 +50,17 @@ def build(lv, mp, ml):
                 if sd['lo'] == '-': ffe = max(fr['f'], bk['f'])
                 if sd['up'] == '-' or (fr['ct'] == 'F_SKY1' and bk['ct'] == 'F_SKY1'): fce = min(fr['c'], bk['c'])
             E_ = ml.B[j] - ml.A[j]; ln = np.hypot(*E_)
-            light = min(1.0, 1.15 * fr['light'] / 255.0)
-            fake = 0.88 + 0.12 * abs(E_[1]) / (ln + 1e-9)
+            # Doom's light: colormap level = startmap - 1280 / distance (clamped to 0..31), startmap = (15 - light/16) * 4.
+            # Walls get the fake contrast: one level darker running east-west, one brighter running north-south.
+            ln_ = fr['light'] >> 4
+            sm = lambda n: (15 - min(15, max(0, n))) * 4.0
+            fake = -1 if E_[1] == 0 else (1 if E_[0] == 0 else 0)
+            sky = fr['ct'] == 'F_SKY1'
             a[j] = [lt, lv_ + sd['y'], TS / sizes[lt][0], TS / sizes[lt][1],
                     ut, uv_ + sd['y'], TS / sizes[ut][0], TS / sizes[ut][1],
                     sd['x'] + (ln if s_i == 1 else 0.0), -1.0 if s_i == 1 else 1.0,   # u = base + sign * along
                     tid(fr['ft'], True), tid(fr['ct'], True),
-                    light * fake, light, 0.0, ffe / 4096.0, fce / 4096.0]
+                    sm(ln_ + fake), sm(ln_), 0.0 if sky else sm(ln_), ffe / 4096.0, fce / 4096.0]   # the sky is fullbright
         side[s_i] = a
     tex = np.stack(imgs)                                    # T, rows, cols, 3
     assert len(tex) < 256, 'texture ids are two base-16 digits'

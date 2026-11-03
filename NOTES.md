@@ -58,7 +58,11 @@ Program stages:
      `-(x-n-.5)^2 + const(query)`, so no squaring is needed.
    - It fetches the texture column by attention, matching the texture id as two base-16 one-hots plus the nearest column.
    - It picks the row as a running sum of `step(v >= r) * (row r - row r-1)`.
-5. **Light:** walls use `light * fake-contrast * shade(invdepth)`, floors and ceilings use `light * shade(|v|)`.
+5. **Light (Doom's own rule):** colormap level = `startmap - 1280/distance`, clamped to 0..31, where
+   `startmap = (15 - light/16)*4`; walls get fake contrast (±1 for east-west/north-south walls) and a cap of 23.5
+   levels; sky ceilings are fullbright. Brightness is about `1 - level/32` (measured from Freedoom's COLORMAP). Walls use
+   `0.3125 * invdepth`; flats use `|v| / |plane height - eye|`, with the reciprocal computed per wall token. Ours
+   matches ViZDoom to within about 10% per screen band (`exp/real.py`). The flat-colour mode still uses the old curves.
 
 Run: `exp/tex_test.py W H K [views]` (textured, engine) or `exp/attn_full.py W H K [views]` (flat colour, stock module).
 
@@ -122,20 +126,18 @@ Textured outputs differ from stock on about 0.5% of pixels (texel-edge ties).
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
 
 ## Open threads (rough priority)
-1. **Distance darkness:** Doom's light falloff (colormaps by distance) is much stronger than ours, so far things should
-   get darker. The owner noticed our view looks flatter.
-2. **See-through layer:** masked middle textures (grates, bars) and sprites, as one overlay pass. After the solid hit,
+1. **See-through layer:** masked middle textures (grates, bars) and sprites, as one overlay pass. After the solid hit,
    find the nearest see-through layer in front of it and fetch its texel; opaque replaces, transparent keeps the solid.
-3. **HUD and weapon:** pixels under the status bar can be dropped entirely (16% fewer at 320×200).
-4. **Movement and collision in-network:** the old `scene.control_stage` did this with baked geometry. Redo it with map
+2. **HUD and weapon:** pixels under the status bar can be dropped entirely (16% fewer at 320×200).
+3. **Movement and collision in-network:** the old `scene.control_stage` did this with baked geometry. Redo it with map
    tokens and use the `floor_under` rule.
-5. **Gameplay:** doors, lifts and monsters as state in the notebook (DeltaNet) or as tokens.
-6. **The LLM aspect** (see the goal above). The world in the notebook lets words change it.
-7. **More speed:** Python overhead, bf16 for robust parts only, MoE routing by map zone (and streaming levels from disk,
+4. **Gameplay:** doors, lifts and monsters as state in the notebook (DeltaNet) or as tokens.
+5. **The LLM aspect** (see the goal above). The world in the notebook lets words change it.
+6. **More speed:** Python overhead, bf16 for robust parts only, MoE routing by map zone (and streaming levels from disk,
    the owner's idea), and dropping HUD pixels.
-8. **Native texture resolution** (128/256) instead of 64×64.
-9. **K per map** or adaptive.
-10. **Sky:** Doom draws the sky texture by view angle; we map a gradient flat in world space.
+7. **Native texture resolution** (128/256) instead of 64×64.
+8. **K per map** or adaptive.
+9. **Sky:** Doom draws the sky texture by view angle; we map a gradient flat in world space.
 
 ## File map
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
