@@ -150,19 +150,64 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 - **Odd heights:** the middle pixel row sits on the horizon (`v = 0`, `1/v` infinite, NaN). Use even H.
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
 
-## Open threads (rough priority)
-1. **Many sprite layers (monster crowds):** cost is ~20 ms per layer per 160x100 frame, mostly the per-pixel row pick.
-   Idea: fetch sprite texture columns per *screen column* (as Doom draws sprites), so pixels only pick rows.
-2. **HUD and weapon:** pixels under the status bar can be dropped entirely (16% fewer at 320×200).
-3. **Movement and collision in-network:** the old `scene.control_stage` did this with baked geometry. Redo it with map
-   tokens and use the `floor_under` rule.
-4. **Gameplay:** doors, lifts and monsters as state in the notebook (DeltaNet) or as tokens.
-5. **The LLM aspect** (see the goal above). The world in the notebook lets words change it.
-6. **More speed:** Python overhead, bf16 for robust parts only, MoE routing by map zone (and streaming levels from disk,
-   the owner's idea), and dropping HUD pixels.
-7. **Native texture resolution** (128/256) instead of 64×64.
-8. **K per map** or adaptive.
-9. **Sky:** Doom draws the sky texture by view angle; we map a gradient flat in world space.
+## Plan (agreed 2026-11-03)
+1. **Make it a game:** movement and collision, then the status bar (HUD) and weapon.
+2. **When monsters come in:** rebuild the see-through and pixel stages Doom-style (see "Column-and-span rendering"),
+   with a separate sprite list peeled in a parallel attention head.
+3. **Engine speed pass last** (standalone): launch overhead and fusion, multi-head layers. Do it before measuring
+   for the post.
+
+### Movement and collision: starting design (step 1)
+- The old baked-map `scene.control_stage` did a point-in-leaf test per BSP leaf (no radius, no sliding). Redo it with the
+  map tokens. Inputs per frame are only the camera plus the buttons (forward/back, strafe, turn); outputs are the next
+  camera state (px, py, eye, cos, sin), copied by the host into the next frame's camera channels. The host computes
+  nothing.
+- Doom's rules: player radius 16 (a 32x32 box), max step-up 24, head clearance 56 (eye at floor + 41). A line
+  blocks if it is one-sided, flagged blocking (linedef flag 1), or two-sided with too high a step or too small a gap.
+  Doom slides along the blocking wall (P_SlideMove; a simpler try-x-then-y fallback is close enough to start).
+  Floor = the highest floor under the box (`Level.floor_under`).
+- Idea: one player token (or every token, like `control_stage`) attends over wall tokens. Each wall token computes,
+  per frame, "does the move box cross me, and do I block". Aggregate with attention (any blocker, nearest blocker
+  normal for sliding, max floor touched). Walls are already tokens with endpoints, heights and sides.
+- Test against ViZDoom: replay the same button sequence in both and compare positions frame by frame.
+
+### HUD and weapon (step 1, after movement)
+- Drop the pixel tokens under the status bar (16% at 320x200): Doom shrinks its 3D view the same way.
+- The status bar is a static image plus numbers (health, ammo, armour) from game state: digit glyphs fetched from a
+  small font token set.
+- The weapon is a screen-space sprite. Only pixels in its rectangle need its fetch (a static pixel group in the plan).
+  Pixels fully covered by the idle weapon could be skipped (needs a plan per weapon pose; small win, later).
+
+## Ideas worth keeping
+- **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
+  texture column per surface per screen column, just stretched) and floors/ceilings as horizontal spans (distance is
+  constant along a screen row). For us:
+  - column tokens fetch each list entry's texture column once, plus sprite opacity runs ("posts"), instead of once per
+    pixel;
+  - row tokens handle flats;
+  - pixels only combine the two.
+  The per-pixel stages are ~115 of ~200 ms now; estimate 1.5–2x overall (flats still need a fetch per pixel),
+  unmeasured. It also tells a better story: a token per screen column, like Doom, and close to "last layer is the
+  display".
+- **Unlimited sprite layers via posts:** with each column entry carrying its opaque runs as v-thresholds, "nearest opaque
+  entry" is the same cheap threshold test as for walls, across the whole list; only the winner needs a colour fetch.
+  Today a sprite rectangle (transparent margins included) uses up one of only 2 layers: too few for monster crowds.
+- **Parallel heads:** Qwen layers have several heads; we use one. A separate sprite list can be peeled in head 2 while
+  walls peel in head 1 (no extra layers, and sprites stop crowding walls out of the K entries). Pipelining also works:
+  fetch data for entry k in the same layer that peels entry k+1. Needs multi-head support in `stock.build_attn` and
+  the engine.
+- **Visibility culling (PVS / zone routing):** shrinks wall-token work (~17 ms), not K: the K entries are openings and
+  steps in front of the first solid wall, which are visible by definition.
+- **Previous frame as draft:** reuse last frame's lists as a guess; incompatible with a fixed plan for now.
+- **qwenGPU/qwenFS merge** (see the goal section): for the LLM aspect, put our layers in front of a real Qwen3.5.
+
+## Other open threads
+- Native texture resolution (128/256) instead of 64x64.
+- K per map, or adaptive.
+- Sky: Doom draws the sky texture by view angle; we map a gradient flat in world space.
+- Gameplay: doors, lifts, monsters as state (DeltaNet notebook or tokens). The LLM aspect (see the goal).
+- FOV differs slightly from ViZDoom (only matters for pixel-exact comparisons). View 6 reads ~15% brighter than
+  ViZDoom (flickering sector?).
 
 ## File map
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
