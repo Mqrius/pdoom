@@ -19,6 +19,7 @@ from world import Level
 from scene import camera_inputs
 from truth25 import MapLines, BIG
 from texdata import NF
+import control as ct
 
 SC = 4096.0
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -29,7 +30,7 @@ mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
 
 
-def compile_vis(tex=False):
+def compile_vis(tex=False, control=False):
     c = Circuit()
     I = c.input
     # Doom's colormaps: level = startmap - distance term, clamped to 0..31; level l is about 1 - l/32 as bright
@@ -182,6 +183,7 @@ def compile_vis(tex=False):
                 rgb_w[i] = rgb_w[i] + c.sel(isLo[k], lw[i]) + c.sel(isUp[k], uw[i])
                 rgb_fc[i] = rgb_fc[i] + c.sel(isF[k], fcol[i]) + c.sel(isC[k], ccol[i])
         for i, nm in enumerate('rgb'): c.output(nm, rgb_w[i] + c.mul(fsh, rgb_fc[i]))
+        if control: ct.control_stage(c)
         return c.finish()
 
     # ================= textures: where did the ray hit, in texture space?
@@ -263,6 +265,7 @@ def compile_vis(tex=False):
         opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)
         colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
+    if control: ct.control_stage(c)
     return c.finish()
 
 
@@ -320,10 +323,15 @@ def layout(c):
     NW = nwalls(tex)
     o = dict(walls=0, cols=NW, per=NW + W, tex=NW + W + nper, pix=NW + W + nper + ntex)
     o['n'] = o['pix'] + HT * W
+    if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
+        o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NL; o['final'] = o['qb'] + ct.NB
+        o['n'] = o['final'] + 1
     return o
 
 
-def embed(c, P, eye, ang):
+_lines = {}
+def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
+    """st: the movement state (control.STATE, map units), btn: (forward, strafe right, turn left), each -1, 0 or 1."""
     cam = camera_inputs(P[0], P[1], eye, ang, W, HT)
     u = cam['u'].reshape(HT, W)[0]; v = cam['v'].reshape(HT, W)[:, 0]
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
@@ -331,7 +339,7 @@ def embed(c, P, eye, ang):
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
         vals[k][:] = val
     NW = nwalls(tex)
-    w = slice(0, NL); cs = slice(NW, NW + W); ps = slice(lay['pix'], n)
+    w = slice(0, NL); cs = slice(NW, NW + W); ps = slice(lay['pix'], lay['pix'] + HT * W)
     E_ = ml.B - ml.A; ln = np.hypot(E_[:, 0], E_[:, 1]); nrm = np.stack([E_[:, 1], -E_[:, 0]], 1) / ln[:, None]
     vals['ax'][w], vals['ay'][w] = ml.A[:, 0] / SC, ml.A[:, 1] / SC
     vals['bx'][w], vals['by'][w] = ml.B[:, 0] / SC, ml.B[:, 1] / SC
@@ -388,6 +396,17 @@ def embed(c, P, eye, ang):
     vals['v'][ps] = v[yy.ravel()]
     if tex: vals['invv'][ps] = 1.0 / v[yy.ravel()]; vals['pu'][ps] = u[xx.ravel()]
     for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
+    if 'qcs' in c.inputs:
+        if 'v' not in _lines: _lines['v'] = ct.line_data(mp, ml, Wad(wad))
+        st = st or dict(mvx=0.0, mvy=0.0, pz=eye - ct.VIEW, pvz=0.0, pfz=eye - ct.VIEW,
+                        psf=float(lv.sector_at(*P)['f']), psc=float(lv.sector_at(*P)['c']), pth=0)
+        for k, val in list(st.items()) + list(ct.button_inputs(*btn).items()): vals[k][:] = val
+        cp = slice(lay['copies'], lay['copies'] + NL)
+        for k, val in _lines['v'].items(): vals[k][:NL] = val; vals[k][cp] = val
+        vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
+        for i in range(ct.NA): vals['qa%d' % i][lay['qa'] + i] = 1.0
+        for i in range(ct.NB): vals['qb%d' % i][lay['qb'] + i] = 1.0
+        vals['qcs'][lay['final']] = 1.0; vals['rdhit'][lay['final']] = 1.0
     return c.embed(**vals), u, v
 
 
