@@ -280,6 +280,16 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
   then compile and compare against the reference one tic at a time.
 
 ### HUD and weapon (step 1, after movement)
+**MVP done 2026-11-04** (textured + movement, i.e. the game; `exp/snap_hud.png`): the 3D view is Doom's 168 of 200 rows
+(same scale, centre at row 84); the bottom 32/200 are bar pixels, which reuse the main texture fetch with their own
+texture id and (u, v): the bar background (STBAR + arms panel + face + percent signs pasted at build time, five 64-wide
+textures) or a big digit (STTNUM, consecutive ids; transparent texels filled with the colour under the number boxes).
+Ammo, health and armour are player state (`HUD`, read through the broadcast); digits are floor(N/10), floor(N/100) as
+sums of csteps, right-aligned, no leading zeros. The pistol (PISGA0, Doom's psprite placement) is one more alpha fetch
+over everything, a static screen rectangle, constant light 0.85. Still 67 layers, +~560 units; frame time not yet
+measured. Not yet: the numbers are not yet outputs (nothing changes them), the face is static, keys, small ammo
+counts, weapon bob and light, other weapons.
+Earlier plan notes:
 - Drop the pixel tokens under the status bar (16% at 320x200): Doom shrinks its 3D view the same way.
 - The status bar is a static image plus numbers (health, ammo, armour) from game state: digit glyphs fetched from a
   small font token set.

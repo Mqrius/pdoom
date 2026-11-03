@@ -38,7 +38,8 @@ def compile_vis(tex=False, control=False):
     doom_light = lambda sm, dl: 0.95 - (c.relu(sm - dl) - c.relu(sm - dl - 31.0)) * (0.95 / 32.0)
     # ---- the player token holds the camera (and movement's state and buttons); every later token reads it once
     isply = I('isply')
-    names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else [])
+    hud = tex and control                                      # the game: status bar and weapon
+    names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else []) + (HUD if hud else [])
     raw = [ct.inp(c, n) for n in names]
     c.shared = dict(zip(names, c.attend([lit(1.0)], [isply], raw, lit(25.0), beta=1e3)))
     px, py, e, ca, sa = (c.shared[n] for n in ('px', 'py', 'e', 'ca', 'sa'))
@@ -277,6 +278,21 @@ def compile_vis(tex=False, control=False):
             R = c.cstep(v_t - r, S=1000)
             for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
         return texel
+    if hud:
+        # ---- status bar: its pixels fetch the bar background, or a big digit of the player's ammo, health or armour
+        # (Doom's layout: right-aligned, no leading zeros). Where in the bar a pixel is, is static (like a position).
+        ui = tex_data()[7]; isbar = I('isbar')
+        bn = [I('bn%d' % i) for i in range(3)]; bp = [I('bp%d' % i) for i in range(3)]   # which number, which digit
+        N = sum((c.on(bn[i], c.shared[HUD[i]]) for i in range(3)), lit(0.0))
+        q1 = sum((c.cstep(N - 10.0 * k + 0.5, S=100) for k in range(1, 41)), lit(0.0))   # floor(N / 10), N <= 409
+        q2 = sum((c.cstep(N - 100.0 * k + 0.5, S=100) for k in range(1, 5)), lit(0.0))   # floor(N / 100)
+        dig = c.on(bp[0], N - 10.0 * q1) + c.on(bp[1], q1 - 10.0 * q2) + c.on(bp[2], q2)
+        show = bp[0] + c.on(bp[1], c.cstep(q1 - 0.5, S=100)) + c.on(bp[2], c.cstep(q2 - 0.5, S=100))
+        btid, bu, bv, du, dv = I('btid'), I('bu'), I('bv'), I('du'), I('dv')
+        tid_b = btid + c.on(show, ui['dig0'] + dig - btid)
+        u_b, v_b = bu + c.on(show, du - bu), bv + c.on(show, dv - bv)
+        tid = c.on(1.0 - isbar, tid) + c.on(isbar, tid_b)
+        u_t, v_t = c.on(1.0 - isbar, u_t) + c.on(isbar, u_b), c.on(1.0 - isbar, v_t) + c.on(isbar, v_b)
     texel = fetch(tid, u_t, v_t)
     # flats: inverse depth = |v| / |height above the eye|, at most 80 levels brighter (Doom's zlight table)
     inv_f = c.mul(c.relu(v) + c.relu(-v), both(isF, isC, 22, 23))
@@ -304,6 +320,13 @@ def compile_vis(tex=False, control=False):
         tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
         opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)
         colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
+    if hud:
+        colour = [c.on(1.0 - isbar, colour[i]) + c.on(isbar, texel[i]) for i in range(3)]   # the bar is unlit
+        # ---- weapon: one more see-through layer on top, at a static place on the screen
+        isw = I('isweap')
+        tex_w = fetch(lit(float(ui['wpn'])), I('wu'), I('wv'), alpha=True)
+        opw = c.cstep(isw + tex_w[3] - 1.5, S=100)
+        colour = [c.sel(opw, 0.85 * tex_w[i]) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     if control: ct.control_stage(c)
     return c.finish()
@@ -343,6 +366,8 @@ def wall_colours():
 
 
 NPER = (-80, 80)                                            # period tokens n
+HUD = ['am', 'hp', 'ap']                                    # ammo, health, armour: player state, in the bar's order
+HUD0 = (50.0, 100.0, 0.0)                                   # Doom's start (until pickups and damage change them)
 _tex = {}
 def tex_data():
     if 'v' not in _tex:
@@ -371,10 +396,14 @@ def layout(c):
 
 
 _lines = {}
-def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
-    """st: the movement state (control.STATE, map units), btn: (forward, strafe right, turn left), each -1, 0 or 1."""
+def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
+    """st: the movement state (control.STATE, map units), btn: (forward, strafe right, turn left), each -1, 0 or 1;
+    hud: ammo, health, armour (with the status bar)."""
     cam = camera_inputs(P[0], P[1], eye, ang, W, HT)
     u = cam['u'].reshape(HT, W)[0]; v = cam['v'].reshape(HT, W)[:, 0]
+    bar = 'isbar' in c.inputs
+    if bar:                                                   # Doom with the status bar: a 168-row view, same scale
+        Ys = (np.arange(HT) + 0.5) * 200.0 / HT; v = (84.0 - Ys) / 160.0
     # sample a tenth of a row off the pixel centre: with whole-number heights and distances an edge can project exactly
     # onto a centre, where both surfaces' cover steps read 0.5 and neither takes the pixel (a black line). The shift is
     # the tie rule, like Doom's pixel-centre convention; the picture moves by a tenth of a pixel.
@@ -463,6 +492,25 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
         vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=np.abs(vy) > 0.25 * dv)
         vals['pu'][ps] = u[xx.ravel()]
     for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
+    if bar:
+        import texdata as td
+        ui = tex_data()[7]; HV = int(round(HT * 168 / 200))
+        for k, val in zip(HUD, hud): vals[k][pl] = val
+        X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
+        inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
+        tile = np.clip(X // 64, 0, 4).astype(int)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, X - 64 * tile); pix('bv', inb, Yb * 2)
+        dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
+        for n_, right in enumerate(td.UI_NUM):
+            for p_ in range(3):
+                x0 = right - (p_ + 1) * td.UI_DW
+                m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
+                vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
+                dsum['du'] += m_ * (X - x0) * 64 / td.UI_DW; dsum['dv'] += m_ * (Yb - td.UI_NUMY) * 64 / td.UI_DH
+        vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
+        sw_, sh_, lo_, to_ = ui['woff']; x1 = 1 - lo_; ytop = 84.0 - (100.5 - (32 - to_))   # Doom's psprite placement
+        m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * 64 / sw_); pix('wv', m_, (Y - ytop) * 64 / sh_)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr

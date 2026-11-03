@@ -28,6 +28,7 @@ SPRITES = {
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
+UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
 
 
 def things(mp, monsters=False):
@@ -140,8 +141,29 @@ def build(lv, mp, ml, monsters=False):
               st, top / 4096.0, (top - sh) / 4096.0, TS / sw, TS / sh, 1.0]
         sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
         spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid))
+    # ---- status bar and weapon (Doom's 320x200 screen). The bar background is STBAR with the arms panel, the face and
+    # the percent signs pasted on (static), cut into five 64-wide textures; the big digits are textures of their own
+    # (consecutive ids), their transparent texels filled with the colour under the number boxes.
+    def paste(dst, nm, x, y):
+        im = w.patch(nm); _, _, lo_, to_ = w.patch_offsets(nm); x, y = x - lo_, y - to_
+        h_, w_ = im.shape; reg = dst[y:y + h_, x:x + w_]; m_ = im[:reg.shape[0], :reg.shape[1]] >= 0
+        reg[m_] = im[:reg.shape[0], :reg.shape[1]][m_]
+    bar = -np.ones((32, 320), int); paste(bar, 'STBAR', 0, 0); paste(bar, 'STARMS', 104, 0); paste(bar, 'STFST00', 143, 0)
+    for x_ in UI_NUM[1:]: paste(bar, 'STTPRCNT', x_, UI_NUMY)
+    under = np.concatenate([bar[UI_NUMY:UI_NUMY + 16, x_ - 3 * UI_DW:x_].ravel() for x_ in UI_NUM])
+    fillc = np.bincount(under[under >= 0]).argmax()
+
+    def add(name, raw):
+        im, ww, hh = resample(raw)
+        index[(name, 'ui')] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+        return index[(name, 'ui')]
+    ui = dict(bar=[add('BAR%d' % i, bar[:, 64 * i:64 * i + 64]) for i in range(5)])
+    for d_ in range(10):
+        g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g)
+        if d_ == 0: ui['dig0'] = i_
+    ui['wpn'] = tid('PISGA0', 'sprite'); seen.add(ui['wpn']); ui['woff'] = w.patch_offsets('PISGA0')
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
     assert len(tex) < 256, 'texture ids are two base-16 digits'
-    return tex, side, names, spr, sorted(seen), secflat, sky
+    return tex, side, names, spr, sorted(seen), secflat, sky, ui
