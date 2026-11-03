@@ -36,17 +36,57 @@ def compile_vis(tex=False, control=False):
     # Doom's colormaps: level = startmap - distance term, clamped to 0..31; level l is about 1 - l/32 as bright
     # (times 0.95: ViZDoom's ZDoom renderer reads ~5% darker than this in matching views)
     doom_light = lambda sm, dl: 0.95 - (c.relu(sm - dl) - c.relu(sm - dl - 31.0)) * (0.95 / 32.0)
-    px, py, e, ca, sa = I('px'), I('py'), I('e'), I('ca'), I('sa')
+    # ---- the player token holds the camera (and movement's state and buttons); every later token reads it once
+    isply = I('isply')
+    names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else [])
+    raw = [ct.inp(c, n) for n in names]
+    c.shared = dict(zip(names, c.attend([lit(1.0)], [isply], raw, lit(25.0), beta=1e3)))
+    px, py, e, ca, sa = (c.shared[n] for n in ('px', 'py', 'e', 'ca', 'sa'))
     iscol, ispix = I('iscol'), I('ispix')
     # ---- wall data (the map, as a prompt)
     ax, ay, bx, by, nx, ny, cw = I('ax'), I('ay'), I('bx'), I('by'), I('nx'), I('ny'), I('cw')
-    lo, hi, fR, cR, fL, cL, os = I('lo'), I('hi'), I('fR'), I('cR'), I('fL'), I('cL'), I('os')
+    os = I('os')
+    if tex:
+        # ---- sector tokens (world state, before the player): floor, ceiling, light level (Doom's light >> 4), floor
+        # and ceiling flats. Walls, sprites and movement's line copies read their two sectors by id (two base-16 digits)
+        # and compute every height-, light- and flat-dependent field from them, so editing a sector token changes the
+        # world: renderer and collision alike.
+        zkey = [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)]
+        svals = [I('sf'), I('sc'), I('slev'), I('sft'), I('sct')]
+        issq = I('issq')
+        rdsec = lambda pf: c.attend([I('%sh%d' % (pf, i)) for i in range(16)] + [I('%sl%d' % (pf, i)) for i in range(16)],
+                                    zkey, svals, issq * 50.0 - 25.0, beta=1e3)
+        SR, SL = rdsec('qr'), rdsec('ql')                      # right (front) and left sector, map units
+        mf = SR[0] + c.relu(SL[0] - SR[0]); mc = SR[1] - c.relu(SR[1] - SL[1])   # the opening: max floor, min ceiling
+        fR, cR, fL, cL = SR[0] / SC, SR[1] / SC, SL[0] / SC, SL[1] / SC
+        lo, hi = c.on(1.0 - os, mf / SC), c.on(1.0 - os, mc / SC)
+        if control: c.shared.update(lff=SR[0], lfc=SR[1], lbf=SL[0], lbc=SL[1], ltop=mc, lbot=mf)
+    else:
+        lo, hi, fR, cR, fL, cL = I('lo'), I('hi'), I('fR'), I('cR'), I('fL'), I('cL')
     NW = nwalls(tex)                                           # walls, then sprites (walls that face the camera)
     dig = [I('dig%d' % i) for i in range(3)]
     tb = I('tb')                                               # tiny per-wall tie-breaker
     if tex:
         ex, ey = I('ex'), I('ey')                              # unit direction A -> B
         sR = [I('sR%d' % i) for i in range(NF)]; sL = [I('sL%d' % i) for i in range(NF)]   # texture alignment per side
+        SKY = float(tex_data()[6])
+
+        def from_sectors(own, bk, pf):
+            """The side's sector-dependent fields (texdata's dep: constants and 0/1 coefficients)."""
+            D = lambda k: I(pf + k); on = c.on
+            f_, c_, lev, ft, ct_ = own; bf, bc = bk
+            out = {1: D('k1') + on(D('a1'), f_) + on(D('b1'), c_) + on(D('d1'), bf),      # texture pegging
+                   5: D('k5') + on(D('a5'), f_) + on(D('b5'), c_) + on(D('e5'), bc), 10: ft, 11: ct_}
+            n = lev + D('fake'); n = n - c.relu(n - 15.0) + c.relu(-n)                  # Doom: startmap = (15 - n) * 4
+            out[12] = on(D('g12'), (15.0 - n) * 4.0); out[13] = on(D('g13'), (15.0 - lev) * 4.0)
+            sky = c.cstep(ct_ - SKY + 0.5, S=100) - c.cstep(ct_ - SKY - 0.5, S=100)
+            out[14] = c.sel(1.0 - sky, out[13])                                          # sky ceilings: fullbright
+            out[15] = (f_ + on(D('m15'), mf - f_)) / SC; out[16] = (c_ + on(D('m16'), mc - c_)) / SC
+            t18 = D('k18') + on(D('af18'), f_) + on(D('ac18'), c_) + on(D('amf18'), mf) + on(D('amc18'), mc)
+            out[18], out[19] = t18 / SC, (t18 + D('k19')) / SC                          # see-through middle: top, bottom
+            return out
+        for i, v_ in from_sectors(SR, SL[:2], 'dR').items(): sR[i] = v_
+        for i, v_ in from_sectors(SL, SR[:2], 'dL').items(): sL[i] = v_
         # A sprite turns with the camera: its ends are T + offset * (screen right), screen right = (sin, -cos), and
         # its normal points back at the camera. Walls have all of these coefficients zero.
         spr, aoff, boff, cwx, cwy = I('spr'), I('aoff'), I('boff'), I('cwx'), I('cwy')
@@ -316,12 +356,13 @@ def nwalls(tex):
 
 
 def layout(c):
-    """Token blocks in sequence order: walls, columns, [periods, texture columns], pixels."""
+    """Token blocks in sequence order: [sectors], player, walls, columns, [periods, texture columns], pixels."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
     ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 if tex else 0     # all textures, then see-through ones again
-    NW = nwalls(tex)
-    o = dict(walls=0, cols=NW, per=NW + W, tex=NW + W + nper, pix=NW + W + nper + ntex)
+    NW = nwalls(tex); NS = len(mp['S']) if tex else 0
+    o = dict(sec=0, player=NS, walls=NS + 1)
+    o['cols'] = o['walls'] + NW; o['per'] = o['cols'] + W; o['tex'] = o['per'] + nper; o['pix'] = o['tex'] + ntex
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
@@ -341,32 +382,51 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
     v = v + 0.1 * dv
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
+    pl = lay['player']; vals['isply'][pl] = 1.0
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
-        vals[k][:] = val
-    NW = nwalls(tex)
-    w = slice(0, NL); cs = slice(NW, NW + W); ps = slice(lay['pix'], lay['pix'] + HT * W)
+        vals[k][pl] = val
+    NW = nwalls(tex); w0 = lay['walls']
+    w = slice(w0, w0 + NL); cs = slice(lay['cols'], lay['cols'] + W); ps = slice(lay['pix'], lay['pix'] + HT * W)
     E_ = ml.B - ml.A; ln = np.hypot(E_[:, 0], E_[:, 1]); nrm = np.stack([E_[:, 1], -E_[:, 0]], 1) / ln[:, None]
     vals['ax'][w], vals['ay'][w] = ml.A[:, 0] / SC, ml.A[:, 1] / SC
     vals['bx'][w], vals['by'][w] = ml.B[:, 0] / SC, ml.B[:, 1] / SC
     vals['nx'][w], vals['ny'][w] = nrm[:, 0], nrm[:, 1]
     vals['cw'][w] = (nrm * ml.A).sum(1) / SC
-    vals['lo'][w], vals['hi'][w] = np.where(ml.os, 0, ml.lo) / SC, np.where(ml.os, 0, ml.hi) / SC
-    for nm, side, fld in (('fR', ml.R, 'f'), ('cR', ml.R, 'c'), ('fL', ml.Lf, 'f'), ('cL', ml.Lf, 'c')):
-        vals[nm][w] = [(sd if sd is not None else ml.R[j])[fld] / SC for j, sd in enumerate(side)]
+    if not tex:
+        vals['lo'][w], vals['hi'][w] = np.where(ml.os, 0, ml.lo) / SC, np.where(ml.os, 0, ml.hi) / SC
+        for nm, side, fld in (('fR', ml.R, 'f'), ('cR', ml.R, 'c'), ('fL', ml.Lf, 'f'), ('cL', ml.Lf, 'c')):
+            vals[nm][w] = [(sd if sd is not None else ml.R[j])[fld] / SC for j, sd in enumerate(side)]
     vals['os'][w] = ml.os
     vals['tb'][w] = (np.arange(NL) + 1) / NW
     if tex:
-        txs, side, _, spr, see = tex_data()
+        txs, side, _, spr, see = tex_data()[:5]
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
-        sp = slice(NL, NW)                                   # sprites: walls whose ends turn with the camera
+        for s_i, pf in ((0, 'dR'), (1, 'dL')):
+            for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_
+        # sectors: the world state the walls read
+        S_ = mp['S']; ss = slice(lay['sec'], lay['sec'] + len(S_)); sid = np.arange(len(S_)); secflat = tex_data()[5]
+        for i in range(16): vals['zh%d' % i][ss] = sid // 16 == i; vals['zl%d' % i][ss] = sid % 16 == i
+        vals['sf'][ss] = [S['f'] for S in S_]; vals['sc'][ss] = [S['c'] for S in S_]
+        vals['slev'][ss] = [S['light'] >> 4 for S in S_]; vals['sft'][ss], vals['sct'][ss] = secflat[:, 0], secflat[:, 1]
+        D_ = mp['D']
+        secR = [D_[L[5]]['sec'] for L in ml.LD]; secL = [D_[L[6]]['sec'] if L[6] != -1 else D_[L[5]]['sec'] for L in ml.LD]
+        sp = slice(w0 + NL, w0 + NW)                         # sprites: walls whose ends turn with the camera
         TP = np.array([[o['x'], o['y']] for o in spr], float).reshape(-1, 2) / SC
         vals['ax'][sp], vals['ay'][sp] = TP[:, 0], TP[:, 1]; vals['bx'][sp], vals['by'][sp] = TP[:, 0], TP[:, 1]
         vals['aoff'][sp] = [o['aoff'] / SC for o in spr]; vals['boff'][sp] = [o['boff'] / SC for o in spr]
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
-        for nm, fld in (('fR', 'f'), ('cR', 'c'), ('fL', 'f'), ('cL', 'c')): vals[nm][sp] = [o[fld] / SC for o in spr]
         fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]
+        for pf in ('dR', 'dL'):
+            for k in (spr[0]['dep'] if spr else []): vals[pf + k][sp] = [o['dep'][k] for o in spr]
+        secs = np.array(secR + [o['sec'] for o in spr]); secs2 = np.array(secL + [o['sec'] for o in spr])   # sprites: one sector
+        def put_sec(rows, a_, b_):
+            for i in range(16):
+                vals['qrh%d' % i][rows] = a_ // 16 == i; vals['qrl%d' % i][rows] = a_ % 16 == i
+                vals['qlh%d' % i][rows] = b_ // 16 == i; vals['qll%d' % i][rows] = b_ % 16 == i
+            vals['issq'][rows] = 1.0
+        put_sec(slice(w0, w0 + NW), secs, secs2)
         vals['tb'][sp] = (np.arange(NL, NW) + 1) / NW
         pr = slice(lay['per'], lay['tex']); nn = np.arange(*NPER)
         vals['pn'][pr] = nn; vals['pk1'][pr] = 2 * (nn + 0.5); vals['pk2'][pr] = 1.0 - (nn + 0.5) ** 2      # + 1: the winner scores >= x^2 + 3/4, above the 0 every other token scores
@@ -390,8 +450,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
         cR, cL = wall_colours()
         for i in range(12): vals['cR%d' % i][w] = cR[:, i]; vals['cL%d' % i][w] = cL[:, i]
     ids = np.arange(NW) + 1
-    for i, dg in enumerate((ids // 256, ids // 16 % 16, ids % 16)): vals['dig%d' % i][:NW] = dg
-    for j in range(NW): vals['w%d' % j][j] = 1.0
+    for i, dg in enumerate((ids // 256, ids // 16 % 16, ids % 16)): vals['dig%d' % i][w0:w0 + NW] = dg
+    for j in range(NW): vals['w%d' % j][w0 + j] = 1.0
     vals['iscol'][cs] = 1.0; vals['u'][cs] = u
     tcol = np.zeros((W, 2 * W))
     for x in range(W): tcol[x, :x + 1] = 1.0; tcol[x, W + x + 1:] = 1.0
@@ -412,10 +472,12 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
             _lines['v'] = {k: np.concatenate([ld.get(k, np.zeros(NL)), td.get(k, np.zeros(len(sol)))]) for k in set(ld) | set(td)}
         st = st or dict(mvx=0.0, mvy=0.0, pz=eye - ct.VIEW, pvz=0.0, pfz=eye - ct.VIEW,
                         psf=float(lv.sector_at(*P)['f']), psc=float(lv.sector_at(*P)['c']), pth=0)
-        for k, val in list(st.items()) + list(ct.button_inputs(*btn).items()): vals[k][:] = val
+        for k, val in list(st.items()) + list(ct.button_inputs(*btn).items()): vals[k][pl] = val
         cp = slice(lay['copies'], lay['copies'] + NW)
-        for k, val in _lines['v'].items(): vals[k][:NW] = val; vals[k][cp] = val
+        for k, val in _lines["v"].items():
+            if k in vals: vals[k][w0:w0 + NW] = val; vals[k][cp] = val            # (heights come from the sectors)
         vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
+        if tex: put_sec(cp, secs, secs2)
         for i in range(ct.NA): vals['qa%d' % i][lay['qa'] + i] = 1.0
         for i in range(ct.NB): vals['qb%d' % i][lay['qb'] + i] = 1.0
         vals['qcs'][lay['final']] = 1.0; vals['rdhit'][lay['final']] = 1.0

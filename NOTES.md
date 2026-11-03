@@ -35,7 +35,24 @@ execution over precision.
 One stock `Qwen3_5TextModel`. Weights are written by `compiler.py`, with no training. Inputs are tokens and the output is
 the last hidden state.
 
-Token sequence, in order:
+**World state as tokens (2026-11-04, MVP; textured mode):** the sequence now starts with **sector tokens** (floor,
+ceiling, light level = Doom's light >> 4, floor and ceiling flat ids; id as two base-16 one-hots) and **one player
+token** (camera, movement state, buttons). Every later token reads the player once (a broadcast attention:
+`c.shared`, which `control.inp` prefers over inputs); walls, sprites and movement's line copies read their right and
+left sector by id (two attention reads) and compute every sector-dependent field in the network: opening (max floor,
+min ceiling), texture pegging, missing-texture floor/ceiling edges, masked-middle top and bottom, light (with Doom's
+clamp and fake contrast), sky, flats, and movement's `ltop lbot lff lfc lbf lbc`. `texdata` now records *how* each
+field depends on the sectors (`side['dep']`: constants and 0/1 coefficients). **All state is meant to be mutable**
+(owner, 2026-11-04): an edit is a write to a state token. `exp/edit_demo.py` lowers a ceiling and floods and darkens a
+room by editing three numbers in two sector tokens (`exp/edit_demo.png`). Known gaps, accepted for now: the player's
+own sector stays in its state (`psf`, `psc`), not derived from position, so a teleport must set it too; a ceiling
+"both sides sky" choice is still decided at build time from the flats; walls are not yet split into static and
+per-frame parts (needed for prefix caching). Cost: 2 more attention reads, no extra layers (67), +~50 units.
+Check: `exp/snap.py W H K save|cmp` (before/after renders of 3 views; ~1 min at 160x100): 0.6-1.2% of pixels moved,
+all texel-edge ties (values now arrive through attention); `play_net.py 40 25 16 60`: moves match the reference to
+0.0002, ViZDoom within 0.054 closed loop.
+
+Token sequence, in order (before the world-state tokens above):
 1. **Walls:** one per linedef, carrying map data (endpoints, normal, heights, texture alignment per side, id).
 2. **Screen columns:** each carries a thermometer code of its x, like a positional embedding.
 3. **Period tokens** `n = -80..79` (textured mode only).
@@ -182,8 +199,8 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 3. **Engine speed pass last** (standalone): launch overhead and fusion, multi-head layers. Do it before measuring
    for the post.
 
-**Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens + one
-mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->
+**Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP
+DONE 2026-11-04, see Architecture) + one mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->
 monsters + column-and-span sprites -> speed pass (multi-head, fusion, prefix caching). Not yet in movement: running
 (moves over 15 units split into two), view bob, doors (come free with sector tokens).
 
@@ -397,6 +414,7 @@ decisions near their threshold become ties (reported as blur, not error).
 - `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3). Drivers: `exp/control_test.py N seed stock
   prec [engine]`, `exp/render_prec.py`; `exp/row_probe.py` prints debug outputs along a pixel row (fp32 and fp64);
   `exp/engine_vs_stock.py` compares the two runtimes along a walk.
+- `exp/snap.py`: before/after renders for big changes; `exp/edit_demo.py`: edit sector tokens, render.
 - `ranges.py`: compile-time ranges and worst-case fp32 error per op (see Compile-time precision); `exp/ranges_test.py`.
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
   `attend` (full attention); the ballast B.

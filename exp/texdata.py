@@ -71,8 +71,14 @@ def build(lv, mp, ml, monsters=False):
     S, D = mp['S'], mp['D']
     NL = ml.NL
     side = {}; seen = set()                                 # seen: textures drawn see-through (get their own tokens)
+    # The fields that depend on the sectors (heights, light, flats) are computed in the network from the sector tokens;
+    # dep holds, per side, how: constants and 0/1 coefficients on own floor / ceiling (f, c), the other side's (bf, bc),
+    # max of the floors (mf) and min of the ceilings (mc). See attn_full's wall program.
+    DEP = ['k1', 'a1', 'b1', 'd1', 'k5', 'a5', 'b5', 'e5', 'm15', 'm16', 'k18', 'af18', 'ac18', 'amf18', 'amc18', 'k19',
+           'fake', 'g12', 'g13']
+    side['dep'] = {}
     for s_i, col in ((0, 5), (1, 6)):                       # 0: right (front sidedef), 1: left
-        a = np.zeros((NL, NF))
+        a = np.zeros((NL, NF)); dep = {k: np.zeros(NL) for k in DEP}
         for j, L in enumerate(ml.LD):
             sd_i = L[col] if L[col] != -1 else L[5 if col == 6 else 6]
             other = L[11 - col] if L[11 - col] != -1 else sd_i
@@ -80,34 +86,42 @@ def build(lv, mp, ml, monsters=False):
             flags = L[2]; upper_unpeg, lower_unpeg = bool(flags & 8), bool(flags & 16)
             ffe, fce = fr['f'], fr['c']                    # heights where this side's floor / ceiling stop
             see = [0.0] * 6                                 # see-through middle: tid, top, bottom, sx, sy, present
+            d = {k: 0.0 for k in DEP}; d['g12'] = d['g13'] = 1.0
             if ml.os[j]:
                 lt = tid(sd['mid'], 'wall'); hgt = sizes[lt][1]
                 lv_ = fr['f'] + hgt if lower_unpeg else fr['c']
                 ut, uv_ = lt, lv_
+                for n in '15': d['k' + n] = sd['y'] + (hgt if lower_unpeg else 0.0); d['a' + n] = float(lower_unpeg); d['b' + n] = float(not lower_unpeg)
             else:
                 lt = tid(sd['lo'], 'wall'); lv_ = fr['c'] if lower_unpeg else bk['f']
                 ut = tid(sd['up'], 'wall'); uv_ = fr['c'] if upper_unpeg else bk['c'] + sizes[ut][1]
+                d['k1'] = sd['y']; d['b1'] = float(lower_unpeg); d['d1'] = float(not lower_unpeg)
+                d['k5'] = sd['y'] + (0.0 if upper_unpeg else sizes[ut][1]); d['b5'] = float(upper_unpeg); d['e5'] = float(not upper_unpeg)
                 # Doom draws nothing for a missing lower/upper texture (or an upper wall between two skies); the
                 # front sector's floor / ceiling simply carries on over it, up to the edge of the opening.
-                if sd['lo'] == '-': ffe = max(fr['f'], bk['f'])
-                if sd['up'] == '-' or (fr['ct'] == 'F_SKY1' and bk['ct'] == 'F_SKY1'): fce = min(fr['c'], bk['c'])
+                if sd['lo'] == '-': ffe = max(fr['f'], bk['f']); d['m15'] = 1.0
+                # (two skies: decided here from the flats; a flat changed at run time keeps this choice)
+                if sd['up'] == '-' or (fr['ct'] == 'F_SKY1' and bk['ct'] == 'F_SKY1'): fce = min(fr['c'], bk['c']); d['m16'] = 1.0
                 if sd['mid'] != '-':
                     # a masked middle texture is drawn once, not tiled vertically: hung from the lower ceiling, or
                     # standing on the higher floor when lower-unpegged; the opening clips it
                     mt = tid(sd['mid'], 'wall'); mw, mh = sizes[mt]
                     top = (max(fr['f'], bk['f']) + mh if lower_unpeg else min(fr['c'], bk['c'])) + sd['y']
                     seen.add(mt); see = [mt, top / 4096.0, (top - mh) / 4096.0, TS / mw, TS / mh, 1.0]
+                    d['k18'] = sd['y'] + (mh if lower_unpeg else 0.0); d['amf18'] = float(lower_unpeg)
+                    d['amc18'] = float(not lower_unpeg); d['k19'] = -mh
             E_ = ml.B[j] - ml.A[j]; ln = np.hypot(*E_)
             # Walls get the fake contrast: one level darker running east-west, one brighter running north-south.
             ln_ = fr['light'] >> 4
-            fake = -1 if E_[1] == 0 else (1 if E_[0] == 0 else 0)
+            fake = -1 if E_[1] == 0 else (1 if E_[0] == 0 else 0); d['fake'] = fake
             sky = fr['ct'] == 'F_SKY1'
             a[j] = [lt, lv_ + sd['y'], TS / sizes[lt][0], TS / sizes[lt][1],
                     ut, uv_ + sd['y'], TS / sizes[ut][0], TS / sizes[ut][1],
                     sd['x'] + (ln if s_i == 1 else 0.0), -1.0 if s_i == 1 else 1.0,   # u = base + sign * along
                     tid(fr['ft'], 'flat'), tid(fr['ct'], 'flat'),
                     sm(ln_ + fake), sm(ln_), 0.0 if sky else sm(ln_), ffe / 4096.0, fce / 4096.0] + see   # sky: fullbright
-        side[s_i] = a
+            for k in DEP: dep[k][j] = d[k]
+        side[s_i] = a; side['dep'][s_i] = dep
 
     # things: a sprite is a wall that always faces the camera, from its left edge A to its right edge B
     spr = []
@@ -118,11 +132,16 @@ def build(lv, mp, ml, monsters=False):
         except KeyError: continue
         st = tid(lump, 'sprite'); seen.add(st)
         z = sec['c'] - hang if hang else sec['f']
+        dep = {k: 0.0 for k in DEP}; dep['g12'] = 0.0 if bright else 1.0
+        dep['k18'] = to - hang if hang else to; dep['ac18' if hang else 'af18'] = 1.0; dep['k19'] = -sh
         top = z + to
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 1.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
               0.0 if bright else sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0,
               st, top / 4096.0, (top - sh) / 4096.0, TS / sw, TS / sh, 1.0]
-        spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_))
+        sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
+        spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid))
+    secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
+    sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
     assert len(tex) < 256, 'texture ids are two base-16 digits'
-    return tex, side, names, spr, sorted(seen)
+    return tex, side, names, spr, sorted(seen), secflat, sky

@@ -39,6 +39,8 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
 
 
 def inp(c, name):
+    """An input, or what the circuit has in its place (c.shared: the player token's values, read by every token)."""
+    if name in getattr(c, 'shared', {}): return c.shared[name]
     return E({c.inputs[name]: 1.0}) if name in c.inputs else c.input(name, RANGES.get(name, FLAG))
 
 
