@@ -274,6 +274,20 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
    static part (prompt) and its per-frame part. The stock model already supports this (`past_key_values`), so the
    cached prompt is a real LLM mechanism, not an engine trick.
 
+### Open question: how Qwen edits the world (discussed 2026-11-03, decide later)
+Once textures, map and state are all prompt tokens, "make the monsters purple" or "flood this room" is an edit to
+tokens. Options so far, none chosen:
+- **Rewrite the tokens themselves** (texture rows, sector heights): fully general, "Qwen can change everything". Costs:
+  an edit early in the prompt invalidates the cache from there on (one recompute, then cached again), and an LLM is
+  bad at emitting thousands of exact values; it needs a compact way to say "every pixel of these sprites, shifted to
+  purple" that still lands on the raw tokens.
+- **An overrides tier** right after the static data (tints, sector height overrides): cheap to apply and undo, keeps
+  the cache, but only covers what was anticipated as mutable. The owner's objection: not as cool as editing anything.
+- **Words to state:** the host parses Qwen's output (honest if disclosed, but a host step), or after the qwenGPU-style
+  merge the compiled layers read Qwen's generated tokens from the context (fully in the weights; a built-in word table
+  again limits it to anticipated edits).
+The goal is the general version: Qwen can change anything in the world, not a menu of knobs.
+
 ## Ideas worth keeping
 - **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
   texture column per surface per screen column, just stretched) and floors/ceilings as horizontal spans (distance is
