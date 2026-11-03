@@ -19,6 +19,10 @@ execution over precision.
   - Torchwright Doom: a renderer compiled into a Phi-3 transformer, 42 minutes per frame, criticised as a "transformer-hosted
     renderer" with no gameplay and no language.
   - GameNGen: learned.
+  - qwenGPU / qwenFS (same author as Qwenputer) **merge** compiled layers in front of a real Qwen3.5-2B: widen the
+    residual (2048 -> 3072), zero-pad Qwen's matrices, scale norm gains by sqrt(2048/3072); Qwen still chats (KL ~1e-3)
+    and forced output tokens win via an output code read by the tied lm_head. qwenFS pages data in from a disk image
+    only when the model asks for it. This is the route to "Qwen chats and runs Doom".
   - Qwenputer and nesformer are cool because they are real, exact, general, run in a stock model, the LLM uses its new
     organ, and they are honest about their cheats.
 - **Working style:** the owner brings ideas (the last layer as display, MoE streaming, attention for ray hits). Explain the
@@ -58,7 +62,15 @@ Program stages:
      `-(x-n-.5)^2 + const(query)`, so no squaring is needed.
    - It fetches the texture column by attention, matching the texture id as two base-16 one-hots plus the nearest column.
    - It picks the row as a running sum of `step(v >= r) * (row r - row r-1)`.
-5. **Light (Doom's own rule):** colormap level = `startmap - 1280/distance`, clamped to 0..31, where
+5. **See-through layer (masked middles and sprites):** sprites are extra tokens after the walls: walls whose ends
+   turn with the camera (`A = T + offset * (sin, -cos)`, normal = -view), so the same peel lists them in depth order.
+   They never block (`lo = -BIG`). Per pixel, a slot is a candidate when the ray got through every slot up to it, it
+   carries a see-through texture (sprite, or a two-sided wall's middle texture: drawn once, not tiled vertically) and v
+   is within its rows. `NSEE` layers (default 2: grate in front of a bottle) are fetched with alpha from a second, smaller
+   set of texture tokens (see-through textures only, own key channels); the nearest opaque texel wins. Things come from
+   `texdata.SPRITES` (type -> lump), skill bit 2; monsters optional (`MONSTERS`, frame A front). Real Doom has no layer
+   limit: a third layer is needed only where two transparent margins overlap.
+6. **Light (Doom's own rule):** colormap level = `startmap - 1280/distance`, clamped to 0..31, where
    `startmap = (15 - light/16)*4`; walls get fake contrast (±1 for east-west/north-south walls) and a cap of 23.5
    levels; sky ceilings are fullbright. Brightness is about `1 - level/32` (measured from Freedoom's COLORMAP). Walls use
    `0.3125 * invdepth`; flats use `|v| / |plane height - eye|`, with the reciprocal computed per wall token. Ours
@@ -81,6 +93,8 @@ Further:
   outputs, it keeps per group only the MLP units that can reach them, and caches the open queries and candidate keys.
 - `verify(x)` re-derives the roles and checks them against the plan. It assumes roles are static; moving sprites keep
   their role.
+- Sharp softmax rows are summed over their non-zero weights only; the work buffer is reused across frames and the
+  squares are summed over non-zero inputs (a fresh 1 GB copy per frame cost ~165 ms; `exp/layer_prof.py` times layers).
 - The only convention it relies on: channel 0 is the ballast.
 
 **Faithfulness checks** (`exp/engine_test.py W H K stock plan [tex]`): flat-colour outputs match stock to about 1e-5.
@@ -91,6 +105,7 @@ Textured outputs differ from stock on about 0.5% of pixels (texel-edge ties).
 |---|---|---|
 | Flat colour, K=16 | 10.6 fps | 3.8 fps |
 | Textured, K=16 | ~155 ms per frame (6.4 fps) | ~700 ms per frame |
+| + sprites and 2 see-through layers | ~190 ms per frame | (not measured) |
 | Stock module (flat, 160×100) | 45 s per frame | — |
 
 - **List depth K:** cost is linear, about 5 ms per slot at 160×100 and 37 units per pixel per slot. In E1M1, K=24 fixes
@@ -123,11 +138,12 @@ Textured outputs differ from stock on about 0.5% of pixels (texel-edge ties).
 - **`mul(a, b)`:** `a` must stay above about −10. Put the bounded operand first.
 - **ViZDoom:** `TURN_LEFT_RIGHT_DELTA` had no effect, so comparisons face 0°. `warp x y` works. At (3120, 2240) the
   real game stands at z=224 where every nearby floor is 184: unexplained, so do not use that view.
+- **Odd heights:** the middle pixel row sits on the horizon (`v = 0`, `1/v` infinite, NaN). Use even H.
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
 
 ## Open threads (rough priority)
-1. **See-through layer:** masked middle textures (grates, bars) and sprites, as one overlay pass. After the solid hit,
-   find the nearest see-through layer in front of it and fetch its texel; opaque replaces, transparent keeps the solid.
+1. **Many sprite layers (monster crowds):** cost is ~20 ms per layer per 160x100 frame, mostly the per-pixel row pick.
+   Idea: fetch sprite texture columns per *screen column* (as Doom draws sprites), so pixels only pick rows.
 2. **HUD and weapon:** pixels under the status bar can be dropped entirely (16% fewer at 320×200).
 3. **Movement and collision in-network:** the old `scene.control_stage` did this with baked geometry. Redo it with map
    tokens and use the `floor_under` rule.
