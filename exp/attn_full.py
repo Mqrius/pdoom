@@ -18,10 +18,12 @@ from wad import Wad
 from world import Level
 from scene import camera_inputs
 from truth25 import MapLines, BIG
+from texdata import NF
 
 SC = 4096.0
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 LAM = 20.0
+NSEE = int(__import__('os').environ.get('NSEE', 2))                                                   # see-through layers per pixel (grate in front of a sprite...)
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
@@ -37,19 +39,27 @@ def compile_vis(tex=False):
     # ---- wall data (the map, as a prompt)
     ax, ay, bx, by, nx, ny, cw = I('ax'), I('ay'), I('bx'), I('by'), I('nx'), I('ny'), I('cw')
     lo, hi, fR, cR, fL, cL, os = I('lo'), I('hi'), I('fR'), I('cR'), I('fL'), I('cL'), I('os')
+    NW = nwalls(tex)                                           # walls, then sprites (walls that face the camera)
     dig = [I('dig%d' % i) for i in range(3)]
     tb = I('tb')                                               # tiny per-wall tie-breaker
     if tex:
         ex, ey = I('ex'), I('ey')                              # unit direction A -> B
-        sR = [I('sR%d' % i) for i in range(17)]; sL = [I('sL%d' % i) for i in range(17)]   # texture alignment per side
+        sR = [I('sR%d' % i) for i in range(NF)]; sL = [I('sL%d' % i) for i in range(NF)]   # texture alignment per side
+        # A sprite turns with the camera: its ends are T + offset * (screen right), screen right = (sin, -cos), and
+        # its normal points back at the camera. Walls have all of these coefficients zero.
+        spr, aoff, boff, cwx, cwy = I('spr'), I('aoff'), I('boff'), I('cwx'), I('cwy')
+        ax, ay = ax + c.mul(sa, aoff), ay - c.mul(ca, aoff); bx, by = bx + c.mul(sa, boff), by - c.mul(ca, boff)
+        nx, ny = nx - c.mul(ca, spr), ny - c.mul(sa, spr)
+        cw = cw + c.mul(ca, cwx) + c.mul(sa, cwy)
+        ex, ey = ex + c.mul(sa, spr), ey - c.mul(ca, spr)
     else:
         colR = [I('cR%d' % i) for i in range(12)]; colL = [I('cL%d' % i) for i in range(12)]  # lower, upper, floor, ceiling
-    wone = [I('w%d' % j) for j in range(NL)]
+    wone = [I('w%d' % j) for j in range(NW)]
     # ---- column and pixel positions
     therm = [I('t%d' % i) for i in range(2 * W)]
     u = I('u'); v = I('v')
     xone = [I('x%d' % i) for i in range(W)]
-    check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
+    check = [I('chk%d' % j) for j in range(NW)]                 # starts at zero; peels tick walls off
 
     # ================= wall program (per frame)
     rAx, rAy, rBx, rBy = ax - px, ay - py, bx - px, by - py
@@ -77,14 +87,16 @@ def compile_vis(tex=False):
         fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0))
     key = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)] + [lit(0.0)] * W + [w * -LAM for w in wone]
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
-    def th(h, solid):
+    def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
-        if solid: a, b = c.sel(1.0 - os, a) + os * BIG, c.sel(1.0 - os, b)
+        if solid and tex:                                      # sprites never stop the ray: open from -BIG to BIG
+            a, b = c.sel(1.0 - os - spr, a) + os * BIG + spr * (-BIG if low else BIG), c.sel(1.0 - os - spr, b)
+        elif solid: a, b = c.sel(1.0 - os, a) + os * BIG, c.sel(1.0 - os, b)
         return [a, b]
     if tex:
         sfx = [c.sel(left, b_) + c.sel(1.0 - left, a_) for a_, b_ in zip(sR, sL)]  # the side facing the camera
         # floor / ceiling tests stop where this side's floor and ceiling visibly stop (missing textures: see texdata)
-        payload = dig + th(lo, True) + th(hi, True) + th(sfx[15], False) + th(sfx[16], False) + [ia, ib]
+        payload = dig + th(lo, True, low=True) + th(hi, True) + th(sfx[15], False) + th(sfx[16], False) + [ia, ib]
         a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
         e0 = c.mul(ex, ca) + c.mul(ey, sa); e1 = c.mul(ey, ca) - c.mul(ex, sa)   # ray direction along the wall
         payload += [a0, e0, e1] + sfx + [ff, fc]
@@ -94,6 +106,7 @@ def compile_vis(tex=False):
             kh = np.geomspace(1 / SC, 2.0, 48); rh = c.pwl(ah, kh, 1 / kh)
             for _ in range(2): rh = c.mul(rh, 2.0 - c.mul(ah, rh))
             payload.append(rh)
+        payload += th(sfx[18], False) + th(sfx[19], False)    # see-through layer: top and bottom
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
@@ -103,12 +116,12 @@ def compile_vis(tex=False):
     slots = []
     for k in range(K):
         out = c.attend(query, key, wone + payload, iscol * 50.0 - 25.0, beta=3e6, into=check + [None] * len(payload))
-        p = out[NL:]
+        p = out[NW:]
         thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
         inv = p[11] + c.mul(u, p[12])                                        # inverse depth here (map units / 4096)
         shade = c.pwl(inv, [0.0, 2.0, 5.0, 10.0, 20.0, 40.0], [0.35, 0.5, 0.68, 0.85, 1.0, 1.0])  # light fades with distance
         if tex:
-            f_ = p[16:33]
+            f_ = p[16:16 + NF]; q = p[16 + NF:]                             # q: ff, fc, 1/dh x2, see-through thr x4
             # depth = 1 / inverse depth. Clamp first: unused slots carry garbage (even negative) inverse depths, and an
             # unbounded Newton step on those grows to ~1e7 and swamps the ballast that fixes RMSNorm's scale.
             invc = c.pwl(inv, [0.2, 65536.0], [0.2, 65536.0])          # down to 1/16 map unit away
@@ -118,8 +131,11 @@ def compile_vis(tex=False):
             uw = f_[8] + c.mul(f_[9], along * SC)                           # Doom texture u (map units, both sides)
             # Doom's wall light: 1280 / distance is 0.3125 * inv, at most 23.5 levels (its light scale tops out at 47)
             dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
-            slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [p[33], p[34], doom_light(f_[12], dl)] +
-                         [p[35], p[36], f_[13], f_[14]])
+            sthr = [q[4 + 2 * h] + c.mul(u, q[5 + 2 * h]) for h in range(2)]  # see-through top / bottom on v
+            slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
+                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
+            # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
+            # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present
         else:
             lit_walls = [c.mul(shade, z) for z in p[13:19]]
             slots.append(p[:3] + thr + lit_walls + p[19:25])
@@ -181,35 +197,63 @@ def compile_vis(tex=False):
     # 2 (t/64) (n + .5) - (n + .5)^2 is -(t/64 - n - .5)^2 plus a term that is the same for every key.
     pk1, pk2, pn, pkp = I('pk1'), I('pk2'), I('pn'), I('pkpad')   # pkpad: every period key the same length
     QC = 100.0                                                 # a constant query part keeps |q| steady
-    wrapped = []
-    for t_ in (ut, vt):
+    def wrap(t_):
         nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], ispix * 50.0 - 25.0, beta=1e5)[0]
-        wrapped.append(t_ - nn * 64.0)
-    u_t, v_t = wrapped
+        return t_ - nn * 64.0
+    u_t, v_t = wrap(ut), wrap(vt)
     for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
-    # texture id as two base-16 one-hots
-    T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-    hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
-    Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-    oh_hi = [T[k] - T[k + 1] for k in range(16)]; oh_lo = [Lt[k] - Lt[k + 1] for k in range(16)]
-    # fetch the texture column: texture match (both digits) plus nearest column centre
-    th_ = [I('th%d' % i) for i in range(16)]; tl_ = [I('tl%d' % i) for i in range(16)]
-    tk1, tk2, tkp = I('tk1'), I('tk2'), I('tkpad')                    # tkpad: equal key lengths
-    txl = [I('tx%d' % i) for i in range(3 * 64)]
-    colv = c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
-                    txl, ispix * 50.0 - 25.0, beta=1e5)
-    # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel exactly
-    # on a row boundary (step = 0.5, which sel() maps to 0) then simply keeps the row below instead of turning black.
-    texel = [colv[ch] for ch in range(3)]
-    for r in range(1, 64):
-        R = c.cstep(v_t - r, S=1000)
-        for ch in range(3): texel[ch] = texel[ch] + c.sel(R, colv[3 * r + ch] - colv[3 * (r - 1) + ch])
+    # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
+    # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
+    tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
+                 I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
+    txl = [I('tx%d' % i) for i in range(3 * 64)]; tal = [I('ta%d' % i) for i in range(64)]
+
+    def fetch(tid, u_t, v_t, alpha=False):
+        # texture id as two base-16 one-hots
+        T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+        hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
+        Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+        oh_hi = [T[k] - T[k + 1] for k in range(16)]; oh_lo = [Lt[k] - Lt[k + 1] for k in range(16)]
+        # fetch the texture column: texture match (both digits) plus nearest column centre
+        th_, tl_, tk1, tk2, tkp = tkeys[alpha]                # tkpad: equal key lengths
+        colv = c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
+                        txl + (tal if alpha else []), ispix * 50.0 - 25.0, beta=1e5)
+        rows = [colv[3 * r:3 * r + 3] + ([colv[192 + r]] if alpha else []) for r in range(64)]
+        # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
+        # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
+        texel = list(rows[0])
+        for r in range(1, 64):
+            R = c.cstep(v_t - r, S=1000)
+            for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
+        return texel
+    texel = fetch(tid, u_t, v_t)
     # flats: inverse depth = |v| / |height above the eye|, at most 80 levels brighter (Doom's zlight table)
     inv_f = c.mul(c.relu(v) + c.relu(-v), both(isF, isC, 22, 23))
     dl_f = 0.3125 * inv_f - c.relu(0.3125 * inv_f - 80.0)
     shade_f = doom_light(both(isF, isC, 24, 25), dl_f)
     shade = c.sel(isW, shade_w) + c.sel(isFC, shade_f)
-    for i, nm in enumerate('rgb'): c.output(nm, c.mul(shade, texel[i]))
+
+    # ================= see-through layer: masked middle textures and sprites in front of the hit
+    # A slot is a candidate when the ray gets through every slot up to and including it, it carries a see-through
+    # texture, and v lies within that texture's rows. The nearest candidate wins (the same raw-sum priority as the hit).
+    cand = []
+    for k in range(K):
+        inside = c.cstep(sl[k][26] - v) + c.cstep(v - sl[k][27])
+        cand.append(c.cstep(inside + sl[k][32] - sum(blocked[:k + 1], lit(0.0)) - 2.5, S=100))
+    # Layer m is the candidate with exactly m candidates in front of it; nearer opaque texels cover farther ones.
+    colour = [c.mul(shade, texel[i]) for i in range(3)]
+    for m in reversed(range(NSEE)):
+        before = [sum(cand[:k], lit(0.0)) for k in range(K)]
+        sfirst = [c.cstep(cand[k] + c.cstep(before[k] - m + 0.5, S=100) - c.cstep(before[k] - m - 0.5, S=100) - 1.5, S=100)
+                  if k >= m else lit(0.0) for k in range(K)]
+        sp = lambda idx: pick(sfirst, idx)
+        t_s, u_s, tid_s, top_s, sx_s, sy_s, shade_s = (sp(i) for i in (7, 8, 28, 29, 30, 31, 21))
+        ut_s = wrap(c.mul(sx_s, u_s) + 0.01)                   # masked middles tile sideways, never up and down
+        vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
+        tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
+        opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)
+        colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
+    for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     return c.finish()
 
 
@@ -255,12 +299,17 @@ def tex_data():
     return _tex['v']
 
 
+def nwalls(tex):
+    return NL + (len(tex_data()[3]) if tex else 0)
+
+
 def layout(c):
     """Token blocks in sequence order: walls, columns, [periods, texture columns], pixels."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
-    ntex = len(tex_data()[0]) * 64 if tex else 0
-    o = dict(walls=0, cols=NL, per=NL + W, tex=NL + W + nper, pix=NL + W + nper + ntex)
+    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 if tex else 0     # all textures, then see-through ones again
+    NW = nwalls(tex)
+    o = dict(walls=0, cols=NW, per=NW + W, tex=NW + W + nper, pix=NW + W + nper + ntex)
     o['n'] = o['pix'] + HT * W
     return o
 
@@ -272,7 +321,8 @@ def embed(c, P, eye, ang):
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
         vals[k][:] = val
-    w = slice(0, NL); cs = slice(NL, NL + W); ps = slice(lay['pix'], n)
+    NW = nwalls(tex)
+    w = slice(0, NL); cs = slice(NW, NW + W); ps = slice(lay['pix'], n)
     E_ = ml.B - ml.A; ln = np.hypot(E_[:, 0], E_[:, 1]); nrm = np.stack([E_[:, 1], -E_[:, 0]], 1) / ln[:, None]
     vals['ax'][w], vals['ay'][w] = ml.A[:, 0] / SC, ml.A[:, 1] / SC
     vals['bx'][w], vals['by'][w] = ml.B[:, 0] / SC, ml.B[:, 1] / SC
@@ -282,30 +332,44 @@ def embed(c, P, eye, ang):
     for nm, side, fld in (('fR', ml.R, 'f'), ('cR', ml.R, 'c'), ('fL', ml.Lf, 'f'), ('cL', ml.Lf, 'c')):
         vals[nm][w] = [(sd if sd is not None else ml.R[j])[fld] / SC for j, sd in enumerate(side)]
     vals['os'][w] = ml.os
-    vals['tb'][w] = (np.arange(NL) + 1) / NL
+    vals['tb'][w] = (np.arange(NL) + 1) / NW
     if tex:
-        txs, side, _ = tex_data()
+        txs, side, _, spr, see = tex_data()
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln
-        for i in range(17): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
+        for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
+        sp = slice(NL, NW)                                   # sprites: walls whose ends turn with the camera
+        TP = np.array([[o['x'], o['y']] for o in spr], float) / SC
+        vals['ax'][sp], vals['ay'][sp] = TP[:, 0], TP[:, 1]; vals['bx'][sp], vals['by'][sp] = TP[:, 0], TP[:, 1]
+        vals['aoff'][sp] = [o['aoff'] / SC for o in spr]; vals['boff'][sp] = [o['boff'] / SC for o in spr]
+        vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
+        for nm, fld in (('fR', 'f'), ('cR', 'c'), ('fL', 'f'), ('cL', 'c')): vals[nm][sp] = [o[fld] / SC for o in spr]
+        fs = np.array([o['fields'] for o in spr])
+        for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]
+        vals['tb'][sp] = (np.arange(NL, NW) + 1) / NW
         pr = slice(lay['per'], lay['tex']); nn = np.arange(*NPER)
         vals['pn'][pr] = nn; vals['pk1'][pr] = 2 * (nn + 0.5); vals['pk2'][pr] = 1.0 - (nn + 0.5) ** 2      # + 1: the winner scores >= x^2 + 3/4, above the 0 every other token scores
-        tr = slice(lay['tex'], lay['pix']); T_ = len(txs)
-        ti = np.repeat(np.arange(T_), 64); cc = np.tile(np.arange(64), T_)
-        for i in range(16):
-            vals['th%d' % i][tr] = (ti // 16 == i); vals['tl%d' % i][tr] = (ti % 16 == i)
-        vals['tk1'][tr] = 2 * (cc + 0.5); vals['tk2'][tr] = -(cc + 0.5) ** 2
-        # attention normalises each key's length; keep them all equal, or keys with big entries score differently
-        pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)
-        vals['tkpad'][tr] = pad(2 * 100.0 ** 2 + vals['tk1'][tr].astype(float) ** 2 + vals['tk2'][tr].astype(float) ** 2)
+        pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)     # attention normalises each key's length: keep them equal
         vals['pkpad'][pr] = pad(vals['pk1'][pr].astype(float) ** 2 + vals['pk2'][pr].astype(float) ** 2)
-        colsv = txs.transpose(0, 2, 1, 3).reshape(T_ * 64, 64 * 3)     # per (texture, column): 64 rows of rgb
-        for i in range(192): vals['tx%d' % i][tr] = colsv[:, i]
+        T_ = len(txs); ids_ = {'t': np.arange(T_), 's': np.array(see)}
+        start = lay['tex']
+        for pf in 'ts':
+            tr = slice(start, start + len(ids_[pf]) * 64); start = tr.stop
+            ti = np.repeat(ids_[pf], 64); cc = np.tile(np.arange(64), len(ids_[pf]))
+            for i in range(16):
+                vals['%sh%d' % (pf, i)][tr] = (ti // 16 == i); vals['%sl%d' % (pf, i)][tr] = (ti % 16 == i)
+            vals[pf + 'k1'][tr] = 2 * (cc + 0.5); vals[pf + 'k2'][tr] = -(cc + 0.5) ** 2
+            vals[pf + 'kpad'][tr] = pad(2 * 100.0 ** 2 + vals[pf + 'k1'][tr].astype(float) ** 2 + vals[pf + 'k2'][tr].astype(float) ** 2)
+            sub = txs[ids_[pf]]
+            colsv = sub[..., :3].transpose(0, 2, 1, 3).reshape(-1, 64 * 3)     # per (texture, column): 64 rows of rgb
+            for i in range(192): vals['tx%d' % i][tr] = colsv[:, i]
+            alpha = sub[..., 3].transpose(0, 2, 1).reshape(-1, 64)
+            for i in range(64): vals['ta%d' % i][tr] = alpha[:, i]
     else:
         cR, cL = wall_colours()
         for i in range(12): vals['cR%d' % i][w] = cR[:, i]; vals['cL%d' % i][w] = cL[:, i]
-    ids = np.arange(NL) + 1
-    for i, dg in enumerate((ids // 256, ids // 16 % 16, ids % 16)): vals['dig%d' % i][w] = dg
-    for j in range(NL): vals['w%d' % j][j] = 1.0
+    ids = np.arange(NW) + 1
+    for i, dg in enumerate((ids // 256, ids // 16 % 16, ids % 16)): vals['dig%d' % i][:NW] = dg
+    for j in range(NW): vals['w%d' % j][j] = 1.0
     vals['iscol'][cs] = 1.0; vals['u'][cs] = u
     tcol = np.zeros((W, 2 * W))
     for x in range(W): tcol[x, :x + 1] = 1.0; tcol[x, W + x + 1:] = 1.0

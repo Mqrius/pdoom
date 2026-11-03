@@ -1,67 +1,128 @@
-"""Texture data for the map-as-tokens renderer: every wall texture and flat resampled to 64x64, and per wall and side
-the Doom alignment of its lower (or middle) and upper texture. All of it is static map data, fed in as tokens."""
+"""Texture data for the map-as-tokens renderer: every wall texture, flat and sprite resampled to 64x64 (with an alpha
+channel), per wall and side the Doom alignment of its lower (or middle), upper and see-through middle texture, and the
+map's things as sprite tokens. All of it is static map data, fed in as tokens."""
 import numpy as np
 
 TS = 64
+NF = 23            # fields per wall side (see the end of build)
+
+# Doom thing type -> (sprite lump, hangs from the ceiling with this height, fullbright). Monsters stand still, frame A
+# seen from the front, until gameplay moves them.
+SPRITES = {
+    5: ('BKEYA0',), 6: ('YKEYA0',), 13: ('RKEYA0',), 38: ('RSKUA0',), 39: ('YSKUA0',), 40: ('BSKUA0',),
+    8: ('BPAKA0',), 17: ('CELPA0',), 2001: ('SHOTA0',), 2002: ('MGUNA0',), 2003: ('LAUNA0',), 2004: ('PLASA0',),
+    2005: ('CSAWA0',), 2006: ('BFUGA0',), 2007: ('CLIPA0',), 2008: ('SHELA0',), 2010: ('ROCKA0',),
+    2011: ('STIMA0',), 2012: ('MEDIA0',), 2013: ('SOULA0', 0, True), 2014: ('BON1A0',), 2015: ('BON2A0',),
+    2018: ('ARM1A0',), 2019: ('ARM2A0',), 2022: ('PINVA0', 0, True), 2023: ('PSTRA0', 0, True),
+    2024: ('PINSA0', 0, True), 2025: ('SUITA0', 0, True), 2026: ('PMAPA0', 0, True), 2045: ('PVISA0', 0, True),
+    2046: ('BROKA0',), 2047: ('CELLA0',), 2048: ('AMMOA0',), 2049: ('SBOXA0',),
+    2028: ('COLUA0', 0, True), 2035: ('BAR1A0',), 48: ('ELECA0',), 43: ('TRE1A0',), 47: ('SMITA0',),
+    54: ('TRE2A0',), 34: ('CANDA0', 0, True), 35: ('CBRAA0', 0, True), 44: ('TBLUA0', 0, True),
+    45: ('TGRNA0', 0, True), 46: ('TREDA0', 0, True), 85: ('TLMPA0', 0, True), 86: ('TLP2A0', 0, True),
+    10: ('PLAYW0',), 12: ('PLAYW0',), 15: ('PLAYN0',), 18: ('POSSL0',), 19: ('SPOSL0',), 20: ('TROOM0',),
+    21: ('SARGN0',), 22: ('HEADL0',), 24: ('POL5A0',), 25: ('POL1A0',), 26: ('POL6A0',), 27: ('POL4A0',),
+    28: ('POL2A0',), 29: ('POL3A0', 0, True), 49: ('GOR1A0', 68), 50: ('GOR2A0', 84), 51: ('GOR3A0', 84),
+    52: ('GOR4A0', 68), 53: ('GOR5A0', 52), 59: ('GOR2A0', 84), 60: ('GOR4A0', 68), 61: ('GOR3A0', 52),
+    62: ('GOR5A0', 52), 63: ('GOR1A0', 68),
+}
+MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
+            3005: 'HEADA1', 3003: 'BOSSA1'}
+SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 
 
-def build(lv, mp, ml):
+def things(mp, monsters=False):
+    out = []
+    for (x, y, a, t, f) in mp['T']:
+        if not f & SKILL or f & 16: continue                 # other skills, multiplayer only
+        if t in SPRITES: out.append((x, y, t) + tuple(SPRITES[t]))
+        elif monsters and t in MONSTERS: out.append((x, y, t, MONSTERS[t]))
+    return out
+
+
+def build(lv, mp, ml, monsters=False):
     w = lv.w; pal = w.palette() / 255.0; tx = w.textures()
     names, imgs, sizes = [], [], []
     index = {}
 
-    def tid(name, flat):
-        key = (name, flat)
+    def resample(raw):
+        hh, ww = raw.shape
+        yy = np.arange(TS) * hh // TS; xx = np.arange(TS) * ww // TS
+        r = raw[yy][:, xx]
+        return np.concatenate([pal[np.clip(r, 0, 255)], (r >= 0)[..., None] * 1.0], 2), ww, hh
+
+    def tid(name, kind):                                    # kind: 'wall', 'flat' or 'sprite'
+        key = (name, kind)
         if key in index: return index[key]
         if name == 'F_SKY1':
             yy = np.linspace(0, 1, TS)[:, None, None]
-            im = np.broadcast_to(np.array([0.30, 0.42, 0.75]) * (0.75 + 0.25 * yy), (TS, TS, 3)); ww = hh = TS
+            rgb = np.broadcast_to(np.array([0.30, 0.42, 0.75]) * (0.75 + 0.25 * yy), (TS, TS, 3))
+            im = np.concatenate([rgb, np.ones((TS, TS, 1))], 2); ww = hh = TS
         else:
             try:
-                raw = w.flat(name) if flat else w.texture(tx, name)
-                hh, ww = raw.shape
-                yy = np.arange(TS) * hh // TS; xx = np.arange(TS) * ww // TS
-                im = pal[np.clip(raw[yy][:, xx], 0, 255)]
+                raw = w.flat(name).astype(int) if kind == 'flat' else w.patch(name) if kind == 'sprite' else w.texture(tx, name)
+                im, ww, hh = resample(raw)
             except Exception:
-                im = np.full((TS, TS, 3), 0.45); ww = hh = TS
+                im = np.concatenate([np.full((TS, TS, 3), 0.45), np.ones((TS, TS, 1))], 2); ww = hh = TS
         index[key] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
         return index[key]
 
+    # Doom's light: colormap level = startmap - 1280 / distance (clamped to 0..31), startmap = (15 - light/16) * 4.
+    sm = lambda n: (15 - min(15, max(0, n))) * 4.0
     S, D = mp['S'], mp['D']
     NL = ml.NL
-    side = {}
+    side = {}; seen = set()                                 # seen: textures drawn see-through (get their own tokens)
     for s_i, col in ((0, 5), (1, 6)):                       # 0: right (front sidedef), 1: left
-        a = np.zeros((NL, 17))
+        a = np.zeros((NL, NF))
         for j, L in enumerate(ml.LD):
             sd_i = L[col] if L[col] != -1 else L[5 if col == 6 else 6]
             other = L[11 - col] if L[11 - col] != -1 else sd_i
             sd = D[sd_i]; fr = S[sd['sec']]; bk = S[D[other]['sec']]
             flags = L[2]; upper_unpeg, lower_unpeg = bool(flags & 8), bool(flags & 16)
             ffe, fce = fr['f'], fr['c']                    # heights where this side's floor / ceiling stop
+            see = [0.0] * 6                                 # see-through middle: tid, top, bottom, sx, sy, present
             if ml.os[j]:
-                lt = tid(sd['mid'], False); hgt = sizes[lt][1]
+                lt = tid(sd['mid'], 'wall'); hgt = sizes[lt][1]
                 lv_ = fr['f'] + hgt if lower_unpeg else fr['c']
                 ut, uv_ = lt, lv_
             else:
-                lt = tid(sd['lo'], False); lv_ = fr['c'] if lower_unpeg else bk['f']
-                ut = tid(sd['up'], False); uv_ = fr['c'] if upper_unpeg else bk['c'] + sizes[ut][1]
+                lt = tid(sd['lo'], 'wall'); lv_ = fr['c'] if lower_unpeg else bk['f']
+                ut = tid(sd['up'], 'wall'); uv_ = fr['c'] if upper_unpeg else bk['c'] + sizes[ut][1]
                 # Doom draws nothing for a missing lower/upper texture (or an upper wall between two skies); the
                 # front sector's floor / ceiling simply carries on over it, up to the edge of the opening.
                 if sd['lo'] == '-': ffe = max(fr['f'], bk['f'])
                 if sd['up'] == '-' or (fr['ct'] == 'F_SKY1' and bk['ct'] == 'F_SKY1'): fce = min(fr['c'], bk['c'])
+                if sd['mid'] != '-':
+                    # a masked middle texture is drawn once, not tiled vertically: hung from the lower ceiling, or
+                    # standing on the higher floor when lower-unpegged; the opening clips it
+                    mt = tid(sd['mid'], 'wall'); mw, mh = sizes[mt]
+                    top = (max(fr['f'], bk['f']) + mh if lower_unpeg else min(fr['c'], bk['c'])) + sd['y']
+                    seen.add(mt); see = [mt, top / 4096.0, (top - mh) / 4096.0, TS / mw, TS / mh, 1.0]
             E_ = ml.B[j] - ml.A[j]; ln = np.hypot(*E_)
-            # Doom's light: colormap level = startmap - 1280 / distance (clamped to 0..31), startmap = (15 - light/16) * 4.
             # Walls get the fake contrast: one level darker running east-west, one brighter running north-south.
             ln_ = fr['light'] >> 4
-            sm = lambda n: (15 - min(15, max(0, n))) * 4.0
             fake = -1 if E_[1] == 0 else (1 if E_[0] == 0 else 0)
             sky = fr['ct'] == 'F_SKY1'
             a[j] = [lt, lv_ + sd['y'], TS / sizes[lt][0], TS / sizes[lt][1],
                     ut, uv_ + sd['y'], TS / sizes[ut][0], TS / sizes[ut][1],
                     sd['x'] + (ln if s_i == 1 else 0.0), -1.0 if s_i == 1 else 1.0,   # u = base + sign * along
-                    tid(fr['ft'], True), tid(fr['ct'], True),
-                    sm(ln_ + fake), sm(ln_), 0.0 if sky else sm(ln_), ffe / 4096.0, fce / 4096.0]   # the sky is fullbright
+                    tid(fr['ft'], 'flat'), tid(fr['ct'], 'flat'),
+                    sm(ln_ + fake), sm(ln_), 0.0 if sky else sm(ln_), ffe / 4096.0, fce / 4096.0] + see   # sky: fullbright
         side[s_i] = a
-    tex = np.stack(imgs)                                    # T, rows, cols, 3
+
+    # things: a sprite is a wall that always faces the camera, from its left edge A to its right edge B
+    spr = []
+    for th in things(mp, monsters):
+        x, y, t, lump = th[:4]; hang = th[4] if len(th) > 4 else 0; bright = len(th) > 5 and th[5]
+        sec = lv.sector_at(x, y)
+        try: sw, sh, lo, to = w.patch_offsets(lump)
+        except KeyError: continue
+        st = tid(lump, 'sprite'); seen.add(st)
+        z = sec['c'] - hang if hang else sec['f']
+        top = z + to
+        f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 1.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
+              0.0 if bright else sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0,
+              st, top / 4096.0, (top - sh) / 4096.0, TS / sw, TS / sh, 1.0]
+        spr.append(dict(x=x, y=y, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_))
+    tex = np.stack(imgs)                                    # T, rows, cols, rgba
     assert len(tex) < 256, 'texture ids are two base-16 digits'
-    return tex, side, names
+    return tex, side, names, spr, sorted(seen)

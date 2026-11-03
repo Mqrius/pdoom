@@ -22,7 +22,7 @@ def real_frame(P, ang):
     g.set_screen_resolution(vzd.ScreenResolution.RES_320X200); g.set_screen_format(vzd.ScreenFormat.RGB24)
     g.set_render_hud(False); g.set_render_crosshair(False); g.set_render_weapon(False)
     g.set_render_particles(False); g.set_render_effects_sprites(False); g.set_render_messages(False)
-    g.set_window_visible(False); g.set_mode(vzd.Mode.PLAYER)
+    g.set_window_visible(False); g.set_mode(vzd.Mode.PLAYER); g.set_doom_skill(3)   # things: texdata.SKILL
     g.add_game_args('-nomonsters +sv_cheats 1 +freelook 0 +movebob 0')
     g.set_available_buttons([vzd.Button.TURN_LEFT_RIGHT_DELTA])
     g.set_available_game_variables([vzd.GameVariable.POSITION_X, vzd.GameVariable.POSITION_Y, vzd.GameVariable.ANGLE, vzd.GameVariable.POSITION_Z])

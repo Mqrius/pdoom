@@ -31,6 +31,7 @@ class Wad:
             while b[p]!=255:
                 t,n=b[p],b[p+1]; im[t:t+n,x]=list(b[p+3:p+3+n]); p+=n+4
         return im
+    def patch_offsets(s,nm): return struct.unpack('<4h',s.lump(nm)[:8])   # width, height, left offset, top offset
     def textures(s):
         pn=s.lump('PNAMES'); n=struct.unpack('<I',pn[:4])[0]; names=[pn[4+8*i:12+8*i].rstrip(b'\0').decode('latin1').upper() for i in range(n)]
         tx={}
@@ -42,7 +43,7 @@ class Wad:
                 tx[nm]=(w,h,[struct.unpack('<3h',b[of+22+10*i:of+28+10*i]) for i in range(pc)])
         s._pn=names; return tx
     def texture(s,tx,nm):
-        w,h,ps=tx[nm]; im=np.zeros((h,w),int)
+        w,h,ps=tx[nm]; im=-np.ones((h,w),int)   # -1: no patch covers it (see-through)
         for ox,oy,pi in ps:
             try: p=s.patch(s._pn[pi])
             except Exception: continue

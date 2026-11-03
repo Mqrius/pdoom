@@ -125,7 +125,12 @@ class Engine:
     @torch.no_grad()
     def __call__(s, x, out_chans=None):
         """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns."""
-        x = x.to(s.dt).clone(); ss = (x.double() ** 2).sum(1)
+        # reuse one work buffer (a fresh ~1 GB copy per frame costs more than the copy itself), and sum squares over
+        # the non-zero inputs only
+        if getattr(s, '_buf', None) is None or s._buf.shape != x.shape: s._buf = torch.empty_like(x, dtype=s.dt)
+        x = s._buf.copy_(x)
+        r_, c_ = x.nonzero(as_tuple=True); v_ = x[r_, c_].double()
+        ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
         for li, L in enumerate(s.layers):
             if L['kind'] == 'attn': s._attn(x, ss, L, li)
             sc = s._scale(ss)
@@ -180,7 +185,12 @@ class Engine:
             sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
             mm = torch.clamp(sco.max(1).values, min=0.0)
             p = torch.exp(sco - mm[:, None])
-            nums.append(p @ vv); dens.append(p.sum(1)); ms.append(mm)
+            nz = p.nonzero(as_tuple=True)                              # sharp softmax: almost every weight is exactly 0
+            if len(nz[0]) < 8 * p.shape[0]:
+                nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
+                nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
+            else: nums.append(p @ vv)
+            dens.append(p.sum(1)); ms.append(mm)
         num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
         if float(m.min()) < 104.0:                                     # invisible keys still carry some weight
             invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
