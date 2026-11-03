@@ -1,6 +1,6 @@
 # p(Doom) — working notes
 
-State as of 2026-11-03. `HANDOFF.md` describes the first design, where the map is baked into the weights. These notes cover
+State as of 2026-11-03 (movement added the same day). `HANDOFF.md` describes the first design, where the map is baked into the weights. These notes cover
 what was built since and why. Read this first.
 
 ## The goal (owner's words, paraphrased)
@@ -149,6 +149,17 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
   the first-stop rule, or such a slot becomes a second "first" and the ids add up.
 - **Odd heights:** the middle pixel row sits on the horizon (`v = 0`, `1/v` infinite, NaN). Use even H.
 - **Paths:** keep the project out of paths with spaces (ROCm's offload-arch breaks).
+- **fp32 flags are 1 only to ~ulp(gate):** `step(a, S=1e5)` on values near 1 is off by up to 0.8% (silu(g+7) -
+  silu(g+6) rounds at g ~ 1e5). For sharp tests amplify, `clamp1`, then step with gates below ~1e3 (`control.py`
+  `gt`/`ge`). Even then a "true" flag is 1 +- 6e-5, so **never multiply a flag into a large value** (16 * flag was
+  0.002 units off); compute the variants without flags and mask instead.
+- **Products with map coordinates:** `mul(a, b)` costs ~ulp(K * |b|); for `dx * (Py - Ay)` split the large factor
+  by sign (`pmul`: relu(u), relu(-u) as the first operand) so the error is ulp(|u|).
+- **Reciprocals over wide ranges:** `pwl` of 1/x as a sum of relu(a - k) cancels huge terms (garbage over a 64000x
+  range); use ramps relu(k - a) that switch off above their knot (`control.recip`), then Newton.
+- **Exact zeros:** `c.on(flag, a)` is exactly 0 where an input flag is 0. Keys built with it keep other token kinds
+  out of an attention's candidates; the engine now computes keys only for groups some query can see.
+- **ViZDoom ignores the first 7 actions** of an episode.
 
 ## Plan (agreed 2026-11-03)
 1. **Make it a game:** movement and collision, then the status bar (HUD) and weapon.
@@ -157,19 +168,41 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 3. **Engine speed pass last** (standalone): launch overhead and fusion, multi-head layers. Do it before measuring
    for the post.
 
-### Movement and collision: starting design (step 1)
-- The old baked-map `scene.control_stage` did a point-in-leaf test per BSP leaf (no radius, no sliding). Redo it with the
-  map tokens. Inputs per frame are only the camera plus the buttons (forward/back, strafe, turn); outputs are the next
-  camera state (px, py, eye, cos, sin), copied by the host into the next frame's camera channels. The host computes
-  nothing.
-- Doom's rules: player radius 16 (a 32x32 box), max step-up 24, head clearance 56 (eye at floor + 41). A line
-  blocks if it is one-sided, flagged blocking (linedef flag 1), or two-sided with too high a step or too small a gap.
-  Doom slides along the blocking wall (P_SlideMove; a simpler try-x-then-y fallback is close enough to start).
-  Floor = the highest floor under the box (`Level.floor_under`).
-- Idea: one player token (or every token, like `control_stage`) attends over wall tokens. Each wall token computes,
-  per frame, "does the move box cross me, and do I block". Aggregate with attention (any blocker, nearest blocker
-  normal for sliding, max floor touched). Walls are already tokens with endpoints, heights and sides.
-- Test against ViZDoom: replay the same button sequence in both and compare positions frame by frame.
+### Movement and collision (step 1, done: `exp/control.py`)
+One forward pass renders the frame **and** computes the next player state; the host copies the final token's outputs
+into the next frame's state channels (it computes nothing). `exp/play_net.py W H K tics [seed]` plays a button sequence
+closed-loop beside ViZDoom (`exp/play_net_side.gif`).
+- **Rules: ZDoom's, as ViZDoom runs them** (`exp/move_ref.py`, the Python reference, checked by `exp/move_cmp.py`
+  against ViZDoom traces; ViZDoom's own source is the authority, `src/vizdoom/src/p_map.cpp` and `p_mobj.cpp`):
+  - turn 640/65536 of a circle per tic, the first 5 tics held at half speed; thrust on the ground, forward 25 and
+    strafe 24 times 2048/65536, with the new angle; friction 0.90625 (none in the air), stop below 1/16 with no move;
+  - P_TryMove: the 32x32 box at the destination; a line blocks if one-sided or flagged blocking; floor = max of the
+    centre's sector and the touched lines' openings; ceiling - floor >= 56, ceiling - z >= 56, step <= 24;
+  - otherwise P_SlideMove: traces from the 3 leading corners. **Short traces count a line in their blockmap cells when
+    they cross its infinite line** (so walls catch a little past their ends); ZDoom also stops at two-sided lines flagged
+    blocking. Move up to the nearest hit minus 1/32, then the rest projected exactly onto the wall (ZDoom; vanilla uses
+    P_AproxDistance), momentum = the projected part; if that fails, stairstep (y only, then x only).
+    **One slide iteration fits ViZDoom better than ZDoom's two** (measured).
+  - gravity: the first tic off a ledge falls 2, then 1 more each tic.
+- **Accuracy:** one tic from each real ViZDoom state, median ~5e-4 map units, 99% under 0.008, over 3600 tics.
+  The compiled stage and the reference agree to 0.004 per tic, from either's states. The few larger misses
+  (0.1–0.5) are corners pushed into, decided by fixed-point rounding 0.016 units from a wall. Closed loops drift
+  slowly (fp32 vs fixed point) and eventually take a different side at a corner; that is chaos, not a bug.
+- **How it is compiled** (tokens after the pixels):
+  1. Round A on the wall tokens: each tests the full move, y only and x only against itself (box touches me? do I
+     block? does the centre's path cross me, and into which sector?), and traces the 3 corner rays against itself.
+  2. 7 query tokens, one attention layer: "max floor among touched lines (blockers score higher)", "crossed line",
+     per candidate, and "nearest hit". Each query's own key (score 1) is the default when nothing answers.
+  3. A copy of the lines (NL tokens) reads the hit, then tests: up to the wall, along it, and the two stairsteps.
+  4. 8 query tokens for round B; then the final token reads all 15 answers with equal weights (each query writes its
+     answer into private channels, so the average is exact) and picks ZDoom's outcome.
+  The centre's sector is state (floor, ceiling), changed only by the crossed-line answer: no point-in-sector test.
+- **Cost:** 4 attention layers; 52 -> 66 layers, ~205 -> ~280 ms a frame at 160x100. The peel holds layers 13-28,
+  so movement's first attention waits until 29 and its tail runs past the renderer. Multi-head layers (speed pass)
+  would hide it.
+- **Not yet:** solid things (barrels, lamps, columns: box against box, ZDoom slides against actors by y-then-x),
+  running (moves over 15 units are split into 2 steps: a second pass), view height smoothing on steps and view bob,
+  doors and use.
 
 ### HUD and weapon (step 1, after movement)
 - Drop the pixel tokens under the status bar (16% at 320x200): Doom shrinks its 3D view the same way.
@@ -223,6 +256,9 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
   - `texdata.py`: textures and flats;
   - `truth25.py`: the brute-force reference;
   - `real.py`: the ViZDoom comparison;
+  - `control.py`: movement and collision; `control_test.py` (the stage alone against move_ref or ViZDoom);
+  - `move_ref.py`: movement in Python (the reference); `move_probe.py`, `move_cmp.py`: against ViZDoom;
+  - `play_net.py`: closed-loop play beside ViZDoom;
   - `tex_test.py`, `fps.py`, `engine_test.py`, `engine_prof.py`, `bf16_test.py`, `seams.py`, `show.py`.
 - History, in `exp/`:
   - `attn_walls.py`: the first attention wall-pick test;
