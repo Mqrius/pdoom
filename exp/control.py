@@ -17,6 +17,7 @@ R, HT_, STEP, FRIC, STOP = 16.0, 56.0, 24.0, 0.90625, 1 / 16
 FWD, SIDE = 25 * 2048 / 65536, 24 * 2048 / 65536
 TURN = 640 / 65536 * 2 * np.pi
 FUDGE = 1 / 32
+EH = 0.01                         # heights (floors, ceilings, z) are whole numbers
 EPS = 1e-4                        # strict tests (fp32 holds map coordinates to ~6e-5 near the origin, 2e-4 at 3000)
 VIEW = 41.0
 
@@ -72,7 +73,7 @@ def control_stage(c):
     n2 = c.mul(ca1, ca1) + c.mul(sa1, sa1)
     ca2, sa2 = c.mul(1.5 - 0.5 * n2, ca1), c.mul(1.5 - 0.5 * n2, sa1)  # keep unit length
     fw, sd = bt['bfw'] - bt['bbk'], bt['bsr'] - bt['bsl']
-    ground = ge(st['pfz'] - pz)
+    ground = ge(st['pfz'] - pz, EH)
     tx = FWD * (c.sel(bt['bfw'], ca2) - c.sel(bt['bbk'], ca2)) + SIDE * (c.sel(bt['bsr'], sa2) - c.sel(bt['bsl'], sa2))
     ty = FWD * (c.sel(bt['bfw'], sa2) - c.sel(bt['bbk'], sa2)) - SIDE * (c.sel(bt['bsr'], ca2) - c.sel(bt['bsl'], ca2))
     mx = st['mvx'] + c.sel(ground, tx); my = st['mvy'] + c.sel(ground, ty)
@@ -83,7 +84,7 @@ def control_stage(c):
     bkP = ge(sP)
     top, bot = L['ltop'], L['lbot']
     # a two-sided line blocks if flagged, or its opening is too low, or the head or a step does not fit
-    cond2 = OR(L['lblk'], gt(HT_ - (top - bot)), gt(HT_ - (top - pz)), gt(bot - pz - STEP))
+    cond2 = OR(L['lblk'], gt(HT_ - (top - bot), EH), gt(HT_ - (top - pz), EH), gt(bot - pz - STEP, EH))
     blk_line = OR(1.0 - L['l2s'], cond2)
 
     def test(ddx, ddy):
@@ -111,30 +112,32 @@ def control_stage(c):
     # P_SlideMove's traces from the three leading corners: short traces count a line in their blockmap cells when they
     # cross its infinite line; the line blocks if one-sided and seen from the front, or (two-sided) as above
     fx, fy = gt(mx, 1e-6), gt(my, 1e-6)                                 # lead = +radius when moving that way
-    ax_, by_ = c.sel(fy, 2 * dx) - dx, c.sel(fx, 2 * dy) - dy           # dx * sign(my), dy * sign(mx)
     nm = c.mul(dx, my) - c.mul(dy, mx)                                  # change of signed distance along the trace
     anm = c.relu(nm) + c.relu(-nm)
     inv = recip(anm, 1e-3, 64.0)
-    sgx, sgy = 2 * fx - 1.0, 2 * fy - 1.0
     def incell(px_, py_):
         return AND(ge(px_ - L['lcx0']), gt(L['lcx1'] - px_), ge(py_ - L['lcy0']), gt(L['lcy1'] - py_))
+    # all four box corners, computed without sign flags (a flag is 1 only to ~1e-5, and times 16 that is too coarse);
+    # the trailing corner on both axes is not traced, so it is masked out of the minimum instead
     fr = []; crs = []
-    for ox, oy in ((1, 1), (-1, 1), (1, -1)):                           # lead-lead, trail-lead, lead-trail
-        sC = sP + R * (oy * ax_ - ox * by_)
-        cx_, cy_ = X + R * ox * sgx, Y + R * oy * sgy
+    for ox, oy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+        sC = sP + R * (oy * dx - ox * dy)
+        cx_, cy_ = X + R * ox, Y + R * oy
         near = OR(incell(cx_, cy_), incell(cx_ + mx, cy_ + my))
         b0, b1 = ge(sC), ge(sC + nm)
-        cr = AND(OR(AND(b0, 1.0 - b1), AND(b1, 1.0 - b0)), near)
+        trail = AND(fx if ox < 0 else 1.0 - fx, fy if oy < 0 else 1.0 - fy)
+        cr = AND(OR(AND(b0, 1.0 - b1), AND(b1, 1.0 - b0)), near, 1.0 - trail)
         frac = c.pwl(c.mul(c.relu(sC) + c.relu(-sC), inv), [0.0, 2.0], [0.0, 2.0])
         fr.append(frac + 2.0 * (1.0 - cr)); crs.append(cr)
-    m01 = fr[0] - c.relu(fr[0] - fr[1]); fmin = m01 - c.relu(m01 - fr[2])
-    c._lines_dbg = dict(inv=inv, anm=anm, fr0=fr[0], fr1=fr[1], fr2=fr[2], cr0=crs[0], cr1=crs[1], cr2=crs[2], fmin=fmin, sP=sP)
+    m01 = fr[0] - c.relu(fr[0] - fr[1]); m23 = fr[2] - c.relu(fr[2] - fr[3]); fmin = m01 - c.relu(m01 - m23)
+    c._lines_dbg = dict(inv=inv, anm=anm, fr0=fr[0], fr1=fr[1], fr2=fr[2], fr3=fr[3], fmin=fmin, sP=sP)
     tblk = OR(AND(1.0 - L['l2s'], 1.0 - bkP), AND(L['l2s'], cond2))
     hit = AND(tblk, OR(*crs), L['lw'])
     c._lines_dbg['hit'] = hit
     keysA.append(c.sel(hit, 3.0 - fmin + L['ltb'] * 1e-5))
     valsA.append([c.sel(L['lw'], fmin), dx, dy, L['lhor'], L['lver'], hit])
     flatA = [v for vs in valsA for v in vs]
+    keysA = [c.on(L['lw'], k) for k in keysA]                         # exactly 0 on every other token
     outA = c.attend(qa, [k + q for k, q in zip(keysA, qa)], flatA, (qa[0] + sum(qa[1:], lit(0.0))) * 50.0 - 25.0, beta=3e6)
 
     # ---- the slide (copies and the final token read the hit; the same expressions serve both)
@@ -151,7 +154,7 @@ def control_stage(c):
     keysB, valsB = [], []
     for ddx, ddy in ((d1x, d1y), (d1x + stx, d1y + sty), (d1x, d1y + sty), (d1x + stx, d1y)):
         kF, vF, kX, vX = test(ddx, ddy)
-        keysB += [c.sel(L['lcopy'], kF), c.sel(L['lcopy'], kX)]; valsB += [vF, vX]
+        keysB += [c.on(L['lcopy'], kF), c.on(L['lcopy'], kX)]; valsB += [vF, vX]
     flatB = [v for vs in valsB for v in vs]
     outB = c.attend(qb, [k + q for k, q in zip(keysB, qb)], flatB, (qb[0] + sum(qb[1:], lit(0.0))) * 50.0 - 25.0, beta=3e6)
 
@@ -173,7 +176,7 @@ def control_stage(c):
         bot_, blk_, tch_ = F; fl_, cl_, cr_ = X_
         sf = st['psf'] + c.sel(cr_, fl_ - st['psf']); sc = st['psc'] + c.sel(cr_, cl_ - st['psc'])
         flo = sf + c.sel(tch_, c.relu(bot_ - sf))
-        ok = AND(1.0 - blk_, ge(sc - flo - HT_), ge(sc - pz - HT_), ge(STEP - (flo - pz)))
+        ok = AND(1.0 - blk_, ge(sc - flo - HT_, EH), ge(sc - pz - HT_, EH), ge(STEP - (flo - pz), EH))
         return ok, flo, sf, sc
     cands = [outcome(ans[2 * i], ans[2 * i + 1]) for i in range(3)] + \
             [outcome(ans[7 + 2 * i], ans[7 + 2 * i + 1]) for i in range(4)]
@@ -204,14 +207,14 @@ def control_stage(c):
     t_on = AND(slide, rpos)
     nmx = mx + c.sel(t_on, stx - mx); nmy = my + c.sel(t_on, sty - my)
     # friction on the ground (after the move: old z against the new floor), or a stop when slow and no move pressed
-    g2 = ge(nfz - pz)
+    g2 = ge(nfz - pz, EH)
     still = AND(gt(STOP - nmx), gt(STOP + nmx), gt(STOP - nmy), gt(STOP + nmy), 1.0 - bt['bfw'], 1.0 - bt['bbk'],
                 1.0 - bt['bsr'], 1.0 - bt['bsl'])
     keep = c.sel(g2, FRIC - 1.0) + 1.0                                  # 0.90625 on the ground, 1 in the air
     nmx = c.sel(1.0 - AND(g2, still), c.mul(keep, nmx)); nmy = c.sel(1.0 - AND(g2, still), c.mul(keep, nmy))
     # P_ZMovement: fall 2 the first tic off a ledge, then 1 more each tic; land on the floor
     z1 = pz + st['pvz']
-    land = ge(nfz - z1)
+    land = ge(nfz - z1, EH)
     nz = z1 + c.sel(land, nfz - z1)
     nvz = c.sel(1.0 - land, st['pvz'] - 1.0 - c.sel(gt(st['pvz'] + 0.5), lit(1.0)))
     outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + VIEW) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,

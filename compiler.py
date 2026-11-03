@@ -93,6 +93,13 @@ class Circuit:
         s._unit((flag - 0.5) * G, a * (2.0 / G), {c: 1.0}, layer)
         return E({c: 1.0})
 
+    def on(s, flag, a, G=30.0):
+        """flag * a for an input flag that is exactly 0 or 1: silu(G flag) a / (G sigma(G)). Exactly 0 where the flag
+        is 0, whatever a is, so tokens of other kinds leave an attention key exactly zero (and are never key candidates)."""
+        flag, a = lit(flag), lit(a); layer = s.lvl(flag, a) + 1; c = s.new(layer)
+        s._unit(flag * G, a, {c: 1.0 / (G / (1.0 + math.exp(-G)))}, layer)
+        return E({c: 1.0})
+
     def buf(s, a):
         """Copy an expression into one fresh channel, ending any large cancellation inside it."""
         a = lit(a); layer = s.lvl(a) + 1; c = s.new(layer)

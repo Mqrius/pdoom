@@ -238,9 +238,8 @@ class Engine:
             if L['kind'] == 'attn':
                 j = att.index(li); o = L['o']
                 live[:, L['g'].cols] = True                                 # every token: is my gate open
-                last = rec[li].get('last', 0)                               # tokens after the last open query
-                for gi in range(G):                                         # are never keys (causal)
-                    if int(members[gi][0]) < last: live[gi, L['kvar'].cols] = True
+                for gi in range(G):                                         # keys only where a query can see one
+                    if uniq[gi, 2 * j + 1]: live[gi, L['kvar'].cols] = True
                 vdims = torch.zeros(L['D'], dtype=torch.bool, device=dev)
                 for gi in range(G):
                     if not uniq[gi, 2 * j]: continue

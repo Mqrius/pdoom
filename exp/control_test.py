@@ -98,7 +98,7 @@ if __name__ == '__main__':
         for sd in range(seed, seed + 6): vs_vizdoom(step, n, sd)
         sys.exit()
     bts = buttons(n, seed)
-    ref = with_sector(mr.start(m, lv, -416, 256)); net = dict(ref); errs = []; ferr = []; t1 = time.time()
+    ref = with_sector(mr.start(m, lv, -416, 256)); net = dict(ref); errs = []; ferr = []; oerr = []; t1 = time.time()
     for t, b in enumerate(bts):
         f = step(ref, b)                                   # one tic from the reference state
         ref = with_sector(mr.tic(m, lv, ref, *b))
@@ -107,11 +107,15 @@ if __name__ == '__main__':
             print('   net', {k[4:]: round(float(v), 4) for k, v in f['dbg'].items()})
             print(f'  tic {t} {b}: ref {ref["x"]:.4f} {ref["y"]:.4f} z {ref["z"]:.1f} m ({ref["mx"]:.4f} {ref["my"]:.4f}) | '
                   f'net {f["x"]:.4f} {f["y"]:.4f} z {f["z"]:.1f} m ({f["mx"]:.4f} {f["my"]:.4f}) floor {f["floorz"]:.1f} sector {f["sf"]:.0f}/{f["sc"]:.0f}', flush=True)
+        own = mr.tic(m, lv, {k: (round(v) if k in ('z', 'mz', 'floorz', 'sf', 'sc') else v) for k, v in net.items()}, *b)                # the reference, one tic from the network's own state
         net = step(net, b)
         errs.append(np.hypot(net['x'] - ref['x'], net['y'] - ref['y']))
+        oerr.append(max(np.hypot(net['x'] - own['x'], net['y'] - own['y']), abs(net['z'] - own['z'])))
+        if oerr[-1] > 0.05 and sum(e > 0.05 for e in oerr) <= 3:
+            print('  own-state tic', t, b, 'ref', round(own['x'], 4), round(own['y'], 4), own['z'], 'net', round(net['x'], 4), round(net['y'], 4), net['z'], net['floorz'], own['floorz'])
     dt = (time.time() - t1) / (2 * n)
     ferr = np.array(ferr)
     print(f'{n} tics, {dt * 1000:.1f} ms per tic: one tic from the reference state: median {np.median(ferr):.5f}, '
           f'max {ferr.max():.4f}, over 0.01 on {(ferr > 0.01).sum()} tics; closed loop: max drift {max(errs):.4f}, '
-          f'end {errs[-1]:.4f}')
+          f'end {errs[-1]:.4f}; each closed-loop tic against the reference from the same state: max {max(oerr):.4f}')
 
