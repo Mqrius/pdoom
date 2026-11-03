@@ -24,7 +24,8 @@ VIEW = 41.0
 STATE = ['mvx', 'mvy', 'pz', 'pvz', 'pfz', 'psf', 'psc', 'pth']       # besides px, py, e, ca, sa
 BUTTONS = ['bfw', 'bbk', 'bsr', 'bsl', 'btl', 'btr']
 LINE = ['lax', 'lay', 'lbx', 'lby', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'lcx0', 'lcx1', 'lcy0', 'lcy1',
-        'l2s', 'lblk', 'ltop', 'lbot', 'lff', 'lfc', 'lbf', 'lbc', 'lhor', 'lver', 'lw', 'ltb', 'lcopy', 'rdhit']
+        'l2s', 'lblk', 'ltop', 'lbot', 'lff', 'lfc', 'lbf', 'lbc', 'lhor', 'lver', 'lw', 'ltb', 'lcopy', 'rdhit',
+        'lthing', 'ltr']                # solid things: position in lax, lay; ltr = radius + 16
 NA, NB = 7, 8                     # query tokens per round
 
 
@@ -94,8 +95,12 @@ def control_stage(c):
         bb = [gt(qx + R - L['lx0']), gt(L['lx1'] - qx + R), gt(qy + R - L['ly0']), gt(L['ly1'] - qy + R)]
         tch = AND(*bb, ge(sQ + L['lr']), gt(L['lr'] - sQ), L['lw'])
         blk = AND(tch, blk_line)
-        kF = c.sel(tch, 2.0 + bot / 8192.0) + 2.0 * blk
-        vF = [c.sel(tch, bot), blk, tch]
+        # a solid thing blocks when the boxes overlap; things are checked first, so they outrank blocking lines
+        tT = L['ltr']
+        hitT = AND(gt(tT - (qx - L['lax'])), gt(tT + (qx - L['lax'])), gt(tT - (qy - L['lay'])), gt(tT + (qy - L['lay'])),
+                   L['lthing'])
+        kF = c.sel(tch, 2.0 + bot / 8192.0) + 2.0 * blk + 5.0 * hitT
+        vF = [c.sel(tch, bot), blk + hitT, tch + hitT, hitT]
         bkQ = ge(sQ)
         sA = ge(pmul(L['lay'] - Y, ddx) - pmul(L['lax'] - X, ddy))  # line ends on either side of the path
         sB = ge(pmul(L['lby'] - Y, ddx) - pmul(L['lbx'] - X, ddy))
@@ -137,7 +142,7 @@ def control_stage(c):
     keysA.append(c.sel(hit, 3.0 - fmin + L['ltb'] * 1e-5))
     valsA.append([c.sel(L['lw'], fmin), dx, dy, L['lhor'], L['lver'], hit])
     flatA = [v for vs in valsA for v in vs]
-    keysA = [c.on(L['lw'], k) for k in keysA]                         # exactly 0 on every other token
+    keysA = [c.on(L['lw'] + L['lthing'], k) for k in keysA]           # exactly 0 on every other token
     outA = c.attend(qa, [k + q for k, q in zip(keysA, qa)], flatA, (qa[0] + sum(qa[1:], lit(0.0))) * 50.0 - 25.0, beta=3e6)
 
     # ---- the slide (copies and the final token read the hit; the same expressions serve both)
@@ -160,9 +165,13 @@ def control_stage(c):
 
     # ---- final: every query token copies its own answer into private channels; one equal-weight read collects them
     priv = []
-    oA = [outA[0:3], outA[3:6], outA[6:9], outA[9:12], outA[12:15], outA[15:18], outA[18:24]]
+    def split(out, vals):
+        res, k = [], 0
+        for vs in vals: res.append(out[k:k + len(vs)]); k += len(vs)
+        return res
+    oA = split(outA, valsA)
     for i, o in enumerate(oA): priv += [c.sel(qa[i], v) for v in o]
-    oB = [outB[3 * i:3 * i + 3] for i in range(NB)]
+    oB = split(outB, valsB)
     for i, o in enumerate(oB): priv += [c.sel(qb[i], v) for v in o]
     isq = qa[0] + sum(qa[1:] + qb, lit(0.0))
     got = c.attend([qcs], [isq], priv, qcs * 50.0 - 25.0, beta=1e3)
@@ -173,7 +182,7 @@ def control_stage(c):
 
     def outcome(F, X_):
         """Is the move allowed, its floor and the centre's sector (P_CheckPosition + P_TryMove's height rules)."""
-        bot_, blk_, tch_ = F; fl_, cl_, cr_ = X_
+        bot_, blk_, tch_, _ = F; fl_, cl_, cr_ = X_
         sf = st['psf'] + c.sel(cr_, fl_ - st['psf']); sc = st['psc'] + c.sel(cr_, cl_ - st['psc'])
         flo = sf + c.sel(tch_, c.relu(bot_ - sf))
         ok = AND(1.0 - blk_, ge(sc - flo - HT_, EH), ge(sc - pz - HT_, EH), ge(STEP - (flo - pz), EH))
@@ -184,10 +193,15 @@ def control_stage(c):
     moved = gt(hf - FUDGE)                                              # the approach move was made (and tested)
     q1ok = OR(1.0 - moved, okQ1)
     rpos = gt(1.0 - hf)
-    stair = AND(1.0 - okF, OR(1.0 - hhit, 1.0 - q1ok))
-    slide = AND(1.0 - okF, hhit, q1ok)
+    byT = ans[0][3]                                                     # the full move was stopped by a thing
+    wall = AND(1.0 - okF, 1.0 - byT)
+    stair = AND(wall, OR(1.0 - hhit, 1.0 - q1ok))
+    slide = AND(wall, hhit, q1ok)
     w = {}                                                              # outcome weights (exactly one is 1)
     w['F'] = okF
+    # ZDoom against an actor: y alone (x speed dropped), else x alone (y speed dropped), else stop
+    actor = AND(1.0 - okF, byT)
+    w['TY'] = AND(actor, okY); w['TX'] = AND(actor, 1.0 - okY, okX); w['TP'] = AND(actor, 1.0 - okY, 1.0 - okX)
     w['Y'] = AND(stair, okY); w['X'] = AND(stair, 1.0 - okY, okX); w['P'] = AND(stair, 1.0 - okY, 1.0 - okX)
     s_on = AND(slide, rpos)
     w['Q1'] = AND(slide, 1.0 - rpos)
@@ -195,17 +209,19 @@ def control_stage(c):
     w['Q1t'] = AND(s_on, 1.0 - okS, 1.0 - okSy, 1.0 - okSx)
     delta = {'F': (mx, my), 'Y': (lit(0.0), my), 'X': (mx, lit(0.0)), 'P': (lit(0.0), lit(0.0)),
              'Q1': (d1x, d1y), 'S': (d1x + stx, d1y + sty), 'Sy': (d1x, d1y + sty), 'Sx': (d1x + stx, d1y),
-             'Q1t': (d1x, d1y)}
+             'Q1t': (d1x, d1y), 'TY': (lit(0.0), my), 'TX': (mx, lit(0.0)), 'TP': (lit(0.0), lit(0.0))}
     # floor and sector where it ends up: staying put keeps the old ones; Q1 counts as moved only if the approach ran
     q1F = [c.sel(moved, a - b) + b for a, b in zip(cands[3][1:], (st['pfz'], st['psf'], st['psc']))]
     where = {'F': cands[0][1:], 'Y': cands[1][1:], 'X': cands[2][1:], 'P': (st['pfz'], st['psf'], st['psc']),
-             'Q1': q1F, 'Q1t': q1F, 'S': cands[4][1:], 'Sy': cands[5][1:], 'Sx': cands[6][1:]}
+             'Q1': q1F, 'Q1t': q1F, 'S': cands[4][1:], 'Sy': cands[5][1:], 'Sx': cands[6][1:], 'TY': cands[1][1:],
+             'TX': cands[2][1:], 'TP': (st['pfz'], st['psf'], st['psc'])}
     nx_ = X + sum((c.sel(w[k], delta[k][0]) for k in w), lit(0.0))
     ny_ = Y + sum((c.sel(w[k], delta[k][1]) for k in w), lit(0.0))
     nfz, nsf, nsc = [sum((c.sel(w[k], where[k][i]) for k in w), lit(0.0)) for i in range(3)]
     # momentum: the slide keeps only the part along the wall (unless nothing was left to slide)
     t_on = AND(slide, rpos)
     nmx = mx + c.sel(t_on, stx - mx); nmy = my + c.sel(t_on, sty - my)
+    nmx = c.sel(1.0 - OR(w['TY'], w['TP']), nmx); nmy = c.sel(1.0 - OR(w['TX'], w['TP']), nmy)
     # friction on the ground (after the move: old z against the new floor), or a stop when slow and no move pressed
     g2 = ge(nfz - pz, EH)
     still = AND(gt(STOP - nmx), gt(STOP + nmx), gt(STOP - nmy), gt(STOP + nmy), 1.0 - bt['bfw'], 1.0 - bt['bbk'],
@@ -242,6 +258,12 @@ def line_data(mp, ml, bmap_w=None, mapname='E1M1'):
              lff=m.ff, lfc=m.fc, lbf=np.where(two, m.bf, m.ff), lbc=np.where(two, m.bc, m.fc),
              lhor=(m.E[:, 1] == 0) * 1.0, lver=(m.E[:, 0] == 0) * 1.0, lw=np.ones(m.NL), ltb=np.arange(m.NL) % 8 * 1.0)
     return v
+
+
+def thing_data(things):
+    """Static inputs for solid things: rows of (x, y, radius)."""
+    t = np.asarray(things, float).reshape(-1, 3)
+    return dict(lax=t[:, 0], lay=t[:, 1], lthing=np.ones(len(t)), ltr=t[:, 2] + R)
 
 
 def state_inputs(s):

@@ -324,7 +324,7 @@ def layout(c):
     o = dict(walls=0, cols=NW, per=NW + W, tex=NW + W + nper, pix=NW + W + nper + ntex)
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
-        o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NL; o['final'] = o['qb'] + ct.NB
+        o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
         o['n'] = o['final'] + 1
     return o
 
@@ -397,12 +397,17 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
     if tex: vals['invv'][ps] = 1.0 / v[yy.ravel()]; vals['pu'][ps] = u[xx.ravel()]
     for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
     if 'qcs' in c.inputs:
-        if 'v' not in _lines: _lines['v'] = ct.line_data(mp, ml, Wad(wad))
+        if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
+            import move_ref as mr
+            ld = ct.line_data(mp, ml, Wad(wad)); spr = tex_data()[3] if tex else []
+            sol = [(o['x'], o['y'], mr.SOLID.get(o['t'], 0)) for o in spr]
+            td = ct.thing_data(sol); td['lthing'] = np.array([float(r > 0) for _, _, r in sol])
+            _lines['v'] = {k: np.concatenate([ld.get(k, np.zeros(NL)), td.get(k, np.zeros(len(sol)))]) for k in set(ld) | set(td)}
         st = st or dict(mvx=0.0, mvy=0.0, pz=eye - ct.VIEW, pvz=0.0, pfz=eye - ct.VIEW,
                         psf=float(lv.sector_at(*P)['f']), psc=float(lv.sector_at(*P)['c']), pth=0)
         for k, val in list(st.items()) + list(ct.button_inputs(*btn).items()): vals[k][:] = val
-        cp = slice(lay['copies'], lay['copies'] + NL)
-        for k, val in _lines['v'].items(): vals[k][:NL] = val; vals[k][cp] = val
+        cp = slice(lay['copies'], lay['copies'] + NW)
+        for k, val in _lines['v'].items(): vals[k][:NW] = val; vals[k][cp] = val
         vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
         for i in range(ct.NA): vals['qa%d' % i][lay['qa'] + i] = 1.0
         for i in range(ct.NB): vals['qb%d' % i][lay['qb'] + i] = 1.0

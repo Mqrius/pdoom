@@ -20,9 +20,11 @@ OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.ou
 rows = list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']]
 
 m = mr.Map(af.mp, af.ml).blockmap(af.Wad(af.wad)); m.cellbox = True; mr.ITERS = 1
-P, ang = np.array([-416.0, 256.0]), 0.0
+import os
+P, ang = np.array([float(v) for v in os.environ.get('START', '-416,256').split(',')]), 0.0
+P0 = P.copy()
 eye = af.lv.floor_under(*P) + ct.VIEW; st = None
-bts = buttons(n, seed)
+bts = buttons(n, seed) if 'BARREL' not in os.environ else ([(1, 0, 0)] * 14 + [(1, 1, 0)] * 8 + [(1, -1, 1)] * 10)[:n]
 frames, track, legal = [], [], []
 for t, b in enumerate(bts):
     x, _, _ = af.embed(c, P, eye, ang, st, b); x = x.cuda()
@@ -59,11 +61,14 @@ g.set_available_buttons([vzd.Button.MOVE_FORWARD, vzd.Button.MOVE_BACKWARD, vzd.
 g.set_available_game_variables([vzd.GameVariable.POSITION_X, vzd.GameVariable.POSITION_Y])
 g.init(); g.new_episode()
 for _ in range(7): g.make_action([0] * 7)
+if 'START' in os.environ: g.send_game_command('warp %d %d' % tuple(P0)); g.make_action([0] * 7)
 side, gap = [], []
 for t, b in enumerate(bts):
     real = Image.fromarray(g.get_state().screen_buffer).resize(big[t].size, 0)   # before this tic, like ours
     g.make_action(list(vz_seq(b)))
-    gap.append(np.hypot(g.get_game_variable(vzd.GameVariable.POSITION_X) - track[t][0], g.get_game_variable(vzd.GameVariable.POSITION_Y) - track[t][1]))
+    gx, gy = g.get_game_variable(vzd.GameVariable.POSITION_X), g.get_game_variable(vzd.GameVariable.POSITION_Y)
+    gap.append(np.hypot(gx - track[t][0], gy - track[t][1]))
+    if gap[-1] > 0.1 and sum(e > 0.1 for e in gap) <= 3: print(f'  tic {t} {b}: ours {np.round(track[t][:2], 3)}, ViZDoom {gx:.3f} {gy:.3f}')
     im = Image.new('RGB', (big[t].size[0] * 2 + 8, big[t].size[1]), 'white'); im.paste(big[t], (0, 0)); im.paste(real, (big[t].size[0] + 8, 0))
     side.append(im)
 g.close()

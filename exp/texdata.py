@@ -122,7 +122,7 @@ def build(lv, mp, ml, monsters=False):
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 1.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
               0.0 if bright else sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0,
               st, top / 4096.0, (top - sh) / 4096.0, TS / sw, TS / sh, 1.0]
-        spr.append(dict(x=x, y=y, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_))
+        spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_))
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
     assert len(tex) < 256, 'texture ids are two base-16 digits'
     return tex, side, names, spr, sorted(seen)

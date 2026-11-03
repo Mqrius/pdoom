@@ -9,6 +9,10 @@ R, H, STEP, FRIC, STOP = 16.0, 56.0, 24.0, 0.90625, 1 / 16
 FWD, SIDE = 25 * 2048 / 65536, 24 * 2048 / 65536
 TURN = 640 / 65536 * 2 * np.pi
 FUDGE = 0x800 / 65536
+# solid things (MF_SOLID) by type -> radius; ZDoom's Doom actors are infinitely tall, so they block at any height
+SOLID = {2035: 10, 70: 16, 2028: 16, 85: 16, 86: 16, 30: 16, 31: 16, 32: 16, 33: 16, 36: 16, 37: 16, 35: 16, 41: 16,
+         42: 16, 43: 16, 44: 16, 45: 16, 46: 16, 55: 16, 56: 16, 57: 16, 47: 16, 48: 16, 54: 32, 25: 16, 26: 16,
+         27: 16, 28: 16, 29: 16, 49: 16, 50: 16, 51: 16, 52: 16, 53: 16}
 
 
 class Map:
@@ -26,6 +30,8 @@ class Map:
         s.bf = np.array([f(x, 'f') for x in s.back], float); s.bc = np.array([f(x, 'c') for x in s.back], float)
         s.lo = np.minimum(s.A, s.B); s.hi = np.maximum(s.A, s.B)
         s.bmap = None
+        th = [(x, y, SOLID[t]) for x, y, a, t, f in mp['T'] if t in SOLID and f & 2 and not f & 16]
+        s.things = np.array(th, float).reshape(-1, 3)
 
     def blockmap(s, w, mapname='E1M1'):
         """The BLOCKMAP lump: 128x128 cells, each listing the lines that pass through it."""
@@ -82,9 +88,17 @@ def opening(m):
     return top, bot
 
 
+def thing_hit(m, x, y):
+    """PIT_CheckThing: a solid thing's box overlaps ours (strictly)."""
+    d = m.things[:, 2] + R
+    return bool(((np.abs(m.things[:, 0] - x) < d) & (np.abs(m.things[:, 1] - y) < d)).any())
+
+
 def check(m, lv, x, y, z):
-    """P_CheckPosition + P_TryMove's height rules: (ok, floorz, ceilingz)."""
+    """P_CheckPosition + P_TryMove's height rules: (ok, floorz, ceilingz). Things are checked first."""
     sec = lv.sector_at(x, y); fz, cz = float(sec['f']), float(sec['c'])
+    m.by_thing = thing_hit(m, x, y)
+    if m.by_thing: return False, fz, cz
     tl = touching(m, x, y)
     if (tl & (~m.twosided | (m.flags & 1).astype(bool))).any(): return False, fz, cz
     top, bot = opening(m)
@@ -169,7 +183,12 @@ def tic(m, lv, st, fwd=0, side=0, turn=0):
     if st['z'] <= st['floorz']:
         st['mx'] += fwd * FWD * ca + side * SIDE * sa; st['my'] += fwd * FWD * sa - side * SIDE * ca
     if st['mx'] or st['my']:
-        if not try_move(m, lv, st, st['x'] + st['mx'], st['y'] + st['my']): slide_move(m, lv, st)
+        if not try_move(m, lv, st, st['x'] + st['mx'], st['y'] + st['my']):
+            if m.by_thing:                    # ZDoom slides against an actor: y alone, else x alone, else stop
+                if try_move(m, lv, st, st['x'], st['y'] + st['my']): st['mx'] = 0.0
+                elif try_move(m, lv, st, st['x'] + st['mx'], st['y']): st['my'] = 0.0
+                else: st['mx'] = st['my'] = 0.0
+            else: slide_move(m, lv, st)
         if st['z'] <= st['floorz']:
             if abs(st['mx']) < STOP and abs(st['my']) < STOP and not fwd and not side: st['mx'] = st['my'] = 0.0
             else: st['mx'] *= FRIC; st['my'] *= FRIC

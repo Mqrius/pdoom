@@ -21,6 +21,7 @@ def build():
 
 
 def layout(NL):
+    """NL: lines and solid things (the things follow the lines)."""
     o = dict(lines=0, qa=NL, copies=NL + ct.NA, qb=2 * NL + ct.NA, final=2 * NL + ct.NA + ct.NB)
     o['n'] = o['final'] + 1
     return o
@@ -44,12 +45,12 @@ def with_sector(s):
     sec = lv.sector_at(s['x'], s['y']); return dict(s, sf=float(sec['f']), sc=float(sec['c']))
 
 
-def vs_vizdoom(step, n, seed):
+def vs_vizdoom(step, n, seed, warp=None, bts=None):
     """One tic of the compiled stage from each real ViZDoom state, against the real next state."""
     from move_probe import run
     from move_cmp import vz_seq
-    bts = buttons(n, seed)
-    real = run([(0,) * 7] * 7 + [vz_seq(b) for b in bts])[7:]
+    bts = bts or buttons(n, seed); n = len(bts)
+    real = run([(0,) * 7] * 7 + [vz_seq(b) for b in bts], warp=warp)[7:]
     th = 0; fe = []
     for t, b in enumerate(bts):
         th = th + 1 if b[2] else 0
@@ -71,11 +72,12 @@ if __name__ == '__main__':
     use = sys.argv[3] if len(sys.argv) > 3 else 'engine'
     t0 = time.time(); c = build(); print('compiled', round(time.time() - t0, 1), 's', c.stats(), 'attention layers', [a['layer'] for a in c.attns], flush=True)
     model = build_attn(c).cuda()
-    lines = ct.line_data(mp, ml, w)
+    lines = ct.line_data(mp, ml, w); td = ct.thing_data(m.things)
+    lines = {k: np.concatenate([lines.get(k, np.zeros(ml.NL)), td.get(k, np.zeros(len(m.things)))]) for k in set(lines) | set(td)}
     OUT = ['npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsf', 'npsc', 'npth']
     DBG = [k for k in c.outputs if k.startswith('dbg_')]; OUT += DBG
     OC = [0] + [next(iter(c.outputs[k])) for k in OUT]
-    lay = layout(ml.NL)
+    lay = layout(len(lines['lax']))
     if use == 'engine':
         from engine import Engine
         eng = Engine(model); del model; torch.cuda.empty_cache()
@@ -94,6 +96,12 @@ if __name__ == '__main__':
                     my=r['nmvy'], mz=r['npvz'], floorz=r['npfz'], sf=r['npsf'], sc=r['npsc'], th=int(round(r['npth'])),
                     e=r['ne'] * ct.SC, dbg={k: r[k] for k in DBG})
 
+    if len(sys.argv) > 4 and sys.argv[4] == 'things':          # walk into solid things (barrels, lamps, trees)
+        rng = np.random.default_rng(1)
+        for k, (tx, ty, r) in enumerate(m.things[::6][:8]):
+            sx, sy = tx - 50 + rng.uniform(-8, 8), ty + rng.uniform(-20, 20)
+            vs_vizdoom(step, 0, k, warp=(int(sx), int(sy)), bts=[(1, 0, 0)] * 14 + [(1, 1, 0)] * 8 + [(1, -1, 1)] * 10)
+        sys.exit()
     if len(sys.argv) > 4 and sys.argv[4] == 'vz':
         for sd in range(seed, seed + 6): vs_vizdoom(step, n, sd)
         sys.exit()

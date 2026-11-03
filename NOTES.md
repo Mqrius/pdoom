@@ -200,8 +200,11 @@ closed-loop beside ViZDoom (`exp/play_net_side.gif`).
 - **Cost:** 4 attention layers; 52 -> 66 layers, ~205 -> ~280 ms a frame at 160x100. The peel holds layers 13-28,
   so movement's first attention waits until 29 and its tail runs past the renderer. Multi-head layers (speed pass)
   would hide it.
-- **Not yet:** solid things (barrels, lamps, columns: box against box, ZDoom slides against actors by y-then-x),
-  running (moves over 15 units are split into 2 steps: a second pass), view height smoothing on steps and view bob,
+- **Solid things** (`move_ref.SOLID`: type -> radius; infinitely tall, as in ZDoom's Doom): the sprite tokens carry
+  position and radius + 16; boxes overlapping strictly block, and outrank lines (P_CheckPosition checks things first).
+  Blocked by a thing, ZDoom does not wall-slide: y alone (x speed dropped), else x alone (y speed dropped), else stop.
+  Walking into 8 different things matches ViZDoom to 0.0065 per tic (`control_test.py 0 0 engine things`).
+- **Not yet:** running (moves over 15 units are split into 2 steps: a second pass), view height smoothing on steps and view bob,
   doors and use.
 
 ### HUD and weapon (step 1, after movement)
