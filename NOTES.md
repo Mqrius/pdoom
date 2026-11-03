@@ -272,6 +272,11 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
      pixels differ by more than 8/255, all ties (texel edges, two rows exactly on a texture boundary). Saturated
      `clamp1`s on huge inputs show large local errors but the next sharp step flattens them: harmless.
    - Read the report from the outputs down: a large local error only matters if it reaches an output.
+   - It also exposed a black line under the ceiling (in play too, see the first play_net frame): with whole-number
+     heights and distances an edge projected exactly onto a row of pixel centres; both surfaces' cover `cstep`s read
+     0.5, which `sel` maps to 0, so no surface took the pixel. Fixed with a tie rule: `embed` samples a tenth of a
+     row off centre. Mismatching pixels 349 -> 129, no full rows left. (The structural alternative, neighbouring
+     surfaces sharing one step as s and 1 - s, stays open if ties show up elsewhere.)
 4. **Fewer layers.** At our sizes a layer costs a few ms whatever it holds, so depth is frame time. The compiler gives
    every op its own layer (mul -> clamp -> step -> AND); fuse chains and schedule the critical path. Same family as
    multi-head layers.

@@ -334,6 +334,11 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
     """st: the movement state (control.STATE, map units), btn: (forward, strafe right, turn left), each -1, 0 or 1."""
     cam = camera_inputs(P[0], P[1], eye, ang, W, HT)
     u = cam['u'].reshape(HT, W)[0]; v = cam['v'].reshape(HT, W)[:, 0]
+    # sample a tenth of a row off the pixel centre: with whole-number heights and distances an edge can project exactly
+    # onto a centre, where both surfaces' cover steps read 0.5 and neither takes the pixel (a black line). The shift is
+    # the tie rule, like Doom's pixel-centre convention; the picture moves by a tenth of a pixel.
+    dv = abs(v[1] - v[0]) if HT > 1 else 0.0
+    v = v + 0.1 * dv
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
@@ -394,8 +399,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0)):
     vals['ispix'][ps] = 1.0
     yy, xx = np.mgrid[0:HT, 0:W]
     vals['v'][ps] = v[yy.ravel()]
-    if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0
-        vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=vy != 0)
+    if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0 there
+        vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=np.abs(vy) > 0.25 * dv)
         vals['pu'][ps] = u[xx.ravel()]
     for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
     if 'qcs' in c.inputs:
