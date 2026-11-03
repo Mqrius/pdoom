@@ -5,7 +5,7 @@ RMSNorm scale and doubles as the source of constants. Every op becomes SwiGLU un
     unit = silu(gate . x) * (up . x),  output = sum(unit * coef) added to the residual.
 No per-pixel Python: the host only supplies inputs_embeds and reads last_hidden_state.
 """
-import math
+import math, os, sys
 import numpy as np, torch
 import torch.nn.functional as F
 
@@ -32,13 +32,24 @@ class E(dict):
 def lit(x): return x if isinstance(x, E) else E({0: float(x) * CONST})
 
 
+def _origin(depth=3):
+    """(op name, the first few call sites outside this file) for the channel being made."""
+    f = sys._getframe(2); kind = f.f_code.co_name; here = os.path.abspath(__file__); where = []
+    while f is not None and len(where) < depth:
+        if os.path.abspath(f.f_code.co_filename) != here:
+            where.append(f'{os.path.basename(f.f_code.co_filename)}:{f.f_lineno} {f.f_code.co_name}')
+        f = f.f_back
+    return kind, ' < '.join(where)
+
+
 class Circuit:
     def __init__(s):
         s.n = 1; s.level = {0: 0}; s.units = {}; s.names = {}; s.inputs = {}; s.outputs = {}
         s.reads = []; s.attns = []; s.cse = {}; s.kinds = {}
+        s.op = {0: ('ballast', '')}   # channel -> (the op that made it, where in the caller's code), for precision.py
 
     def input(s, name):
-        c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; return E({c: 1.0})
+        c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; s.op[c] = ('input ' + name, ''); return E({c: 1.0})
 
     def lvl(s, *es):
         return max((s.level[k] for e in es for k in e), default=0)
@@ -47,7 +58,7 @@ class Circuit:
         s.units.setdefault(layer, []).append((gate, up, out))
 
     def new(s, layer):
-        c = s.n; s.n += 1; s.level[c] = layer; return c
+        c = s.n; s.n += 1; s.level[c] = layer; s.op[c] = _origin(); return c
 
     def mul(s, a, b):
         a, b = lit(a), lit(b)

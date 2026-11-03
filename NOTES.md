@@ -248,9 +248,16 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
    state, copied back by the host (the player is one such token). Do this before doors and monsters.
 2. **One mover stage.** Player, monsters and projectiles run the same collision test (`control.test()`); make the
    player mover 0 and monsters more movers with their own rules after the test (see "Monsters").
-3. **Precision checker in the compiler:** run the circuit in float64 beside fp32, compare every channel, report the
-   first op where they part. Every movement bug was fp32 (steps at 1 +- 0.8%, flags times large values, a cancelling
-   reciprocal); this finds them at once.
+3. **Precision checker** (DONE, `precision.py`): `check(c, model, x, rows)` runs the stock model in fp32 and fp64 and
+   lists, per channel, the end-to-end error and the error the channel's own layer adds (fp32 layer on the exact fp64
+   input), with the op and call site that made it (`Circuit.op`, recorded at compile time), in layer order. Run it
+   with `control_test.py N seed stock prec` (along the network's own walk; fp64 is slow, ~3 s a tic). First finds:
+   - recip's Newton step had the large factor on the multiplier's up side (`mul(a, r)`: terms ~K r cancel to ~1,
+     error 2e-3); `mul(r, a)` fixed it. **Rule: put the large factor on the gate side of `mul`.**
+   - the closed loop drifted up to 63 units on seed 0 (engine and stock alike, so not the engine): flags read back
+     through the final averaging attention (`cr_`, `tch_`) are 1 only to ~3e-5, and `sel` scaled them into heights,
+     ~0.004 a tic, carried by the kept sector heights. Sharpened with `cstep` first: drift 63 -> 0.1, worst
+     own-state tic 1.08 -> 0.009. `exp/engine_vs_stock.py` compares the engine and the stock model on one walk.
 4. **Fewer layers.** At our sizes a layer costs a few ms whatever it holds, so depth is frame time. The compiler gives
    every op its own layer (mul -> clamp -> step -> AND); fuse chains and schedule the critical path. Same family as
    multi-head layers.
@@ -320,6 +327,7 @@ The goal is the general version: Qwen can change anything in the world, not a me
   ViZDoom (flickering sector?).
 
 ## File map
+- `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3).
 - `compiler.py`: Circuit ops `mul`, `step`, `cstep`, `sel`, `relu`, `pwl`, `clamp1`, `buf`, `read` (DeltaNet) and
   `attend` (full attention); the ballast B.
 - `stock.py`:

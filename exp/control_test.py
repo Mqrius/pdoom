@@ -1,6 +1,6 @@
 """The compiled movement stage alone (lines, queries, copies, final token) against move_ref, on random button sequences.
 control_test.py [tics] [seed] [engine|stock]"""
-import sys, time; sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
+import os, sys, time; sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import numpy as np, torch
 from wad import Wad
 from world import Level
@@ -102,8 +102,20 @@ if __name__ == '__main__':
             sx, sy = tx - 50 + rng.uniform(-8, 8), ty + rng.uniform(-20, 20)
             vs_vizdoom(step, 0, k, warp=(int(sx), int(sy)), bts=[(1, 0, 0)] * 14 + [(1, 1, 0)] * 8 + [(1, -1, 1)] * 10)
         sys.exit()
+    if len(sys.argv) > 4 and sys.argv[4] == 'prec':            # fp32 against fp64 along the network's own walk
+        from precision import check, report
+        assert use == 'stock'
+        net = with_sector(mr.start(m, lv, -416, 256)); worst = None; outs = [next(iter(c.outputs[k])) for k in OUT]
+        for t, b in enumerate(buttons(n, seed)):
+            x = embed(c, net, b, lines).cuda()
+            g, l, s = check(c, model, x, rows=[lay['final']], quiet=True)
+            e = max(g[ch] * s[ch] for ch in outs[:13])
+            if worst is None or e > worst[0]: worst = (e, t, g, l, s)
+            net = step(net, b)
+        print(f'{n} tics of its own walk; worst at tic {worst[1]}, output error {worst[0]:.3g}:'); report(c, *worst[2:])
+        sys.exit()
     if len(sys.argv) > 4 and sys.argv[4] == 'vz':
-        for sd in range(seed, seed + 6): vs_vizdoom(step, n, sd)
+        for sd in range(seed, seed + int(os.environ.get('SEEDS', 6))): vs_vizdoom(step, n, sd)
         sys.exit()
     bts = buttons(n, seed)
     ref = with_sector(mr.start(m, lv, -416, 256)); net = dict(ref); errs = []; ferr = []; oerr = []; t1 = time.time()

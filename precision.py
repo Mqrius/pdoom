@@ -1,0 +1,84 @@
+"""Precision checker: run a stock model built from a circuit in float32 and in float64, and say which op makes them part.
+
+Two errors per channel (every channel is written once, or added to by its own attention reads, so the final residual
+holds every value the circuit computed):
+  * global: fp32 run against fp64 run, end to end. What the frame or the move actually gets wrong.
+  * local: each decoder layer run in fp32 on the fp64 layer's exact input, against the fp64 layer. The error that
+    layer's own ops add. A channel with a large local error is a culprit; one with only a large global error inherited
+    it from upstream.
+Errors are scaled by the channel's size, max(|value|, 1) over the checked tokens, and listed in layer order, so the
+first line is where fp32 starts to drift.
+
+    from precision import check;  check(c, model, x, rows)
+"""
+import copy, collections, numpy as np, torch
+
+
+def _cast(v, dt):
+    if torch.is_tensor(v): return v.to(dt) if v.is_floating_point() else v
+    if isinstance(v, (tuple, list)): return type(v)(_cast(u, dt) for u in v)
+    if isinstance(v, dict): return {k: _cast(u, dt) for k, u in v.items()}
+    return v
+
+
+def run(model, x, rows=None, layer_check=None):
+    """The residual before the final norm (rows only). layer_check(i, args, kwargs, out): a hook on every layer."""
+    got = {}
+    hs = [model.norm.register_forward_pre_hook(lambda m, a: got.__setitem__('h', a[0][0] if rows is None else a[0][0, rows]))]
+    if layer_check:
+        for i, lay in enumerate(model.layers):
+            hs.append(lay.register_forward_hook(lambda m, a, k, o, i=i: layer_check(i, a, k, o), with_kwargs=True))
+    try:
+        with torch.no_grad(): model(inputs_embeds=x[None], use_cache=False)
+    finally:
+        for h in hs: h.remove()
+    return got['h']
+
+
+def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False):
+    """model: the fp32 stock model of circuit c (left as it is); x: inputs_embeds (fp32, on the model's device).
+    rows: tokens to check (default all). Returns per-channel (global, local, scale) as numpy arrays."""
+    dev = x.device; rows = None if rows is None else torch.as_tensor(rows, device=dev)
+    h32 = run(model, x, rows).double()
+    m64 = copy.deepcopy(model).double()
+    loc = torch.zeros(c.H, dtype=torch.float64, device=dev)
+
+    def layer_check(i, a, k, o64):
+        lay = model.layers[i]
+        in64 = a[0][0] if rows is None else a[0][0, rows]
+        o32 = lay(a[0].float(), **_cast(k, torch.float32))
+        o32, i32 = (o32[0], a[0][0].float()) if rows is None else (o32[0, rows], a[0][0, rows].float())
+        o64 = o64[0] if rows is None else o64[0, rows]
+        d = (o32.double() - i32.double()) - (o64 - in64)       # the increment this layer adds, fp32 against fp64
+        loc.copy_(torch.maximum(loc, d.abs().amax(0)))
+
+    h64 = run(m64, x.double(), rows, layer_check)
+    del m64; torch.cuda.empty_cache()
+    scale = h64.abs().amax(0).clamp(min=1.0)
+    glob = ((h32 - h64).abs().amax(0) / scale).cpu().numpy(); loc = (loc / scale).cpu().numpy(); scale = scale.cpu().numpy()
+    if not quiet: report(c, glob, loc, scale, tol, show)
+    return glob, loc, scale
+
+
+def report(c, glob, loc, scale, tol=1e-5, show=25):
+    outs = sorted(((glob[next(iter(e))] * scale[next(iter(e))], k) for k, e in c.outputs.items()), reverse=True)
+    print('outputs, worst absolute error:', ', '.join(f'{k} {v:.2g}' for v, k in outs[:show]))
+    lvl = np.array([c.level.get(ch, 0) for ch in range(c.H)])
+    op = [c.op.get(ch, ('?', '')) for ch in range(c.H)]
+    bad = [ch for ch in np.argsort(lvl, kind='stable') if glob[ch] > tol and ch != 0]
+    print(f'precision: {len(bad)} of {c.H} channels off by more than {tol:g} (relative to max(|value|, 1)); '
+          f'worst {glob.max():.3g} global, {loc.max():.3g} local')
+    if bad:
+        print('  first in layer order (layer, channel, global, local, size, op, where):')
+        for ch in bad[:show]:
+            print(f'  L{lvl[ch]:<3} ch{ch:<6} {glob[ch]:9.3g} {loc[ch]:9.3g} {scale[ch]:9.3g}  {op[ch][0]:<7} {op[ch][1]}')
+    # culprits: local error by call site (one line can make many channels)
+    by = collections.defaultdict(lambda: [0.0, 0.0, 0, 99999])
+    for ch in range(1, c.H):
+        if loc[ch] > tol:
+            k = (op[ch][0], op[ch][1].split(' < ')[0]); b = by[k]
+            b[0] = max(b[0], loc[ch]); b[1] = max(b[1], glob[ch]); b[2] += 1; b[3] = min(b[3], lvl[ch])
+    if by:
+        print('  where fp32 adds error itself (worst local, worst global, channels, first layer, op, call site):')
+        for (kind, where), (l, g, n, L) in sorted(by.items(), key=lambda kv: -kv[1][0])[:show]:
+            print(f'  {l:9.3g} {g:9.3g} {n:5d}  L{L:<3} {kind:<7} {where}')

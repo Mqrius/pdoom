@@ -50,7 +50,7 @@ def control_stage(c):
         nxt = 0.0
         for i in range(n - 1, 0, -1):                  # on [k_{i-1}, k_i] the slope is sl[i-1]
             r = r + c.relu(kn[i] - a) * float(nxt - sl[i - 1]); nxt = sl[i - 1]
-        for _ in range(2): r = c.mul(r, 2.0 - c.mul(a, r))
+        for _ in range(2): r = c.mul(r, 2.0 - c.mul(r, a))      # r on the gate side: a large up factor would cancel (K b)
         return r
 
     def pmul(u, b):                                                    # u (any size, any sign) * b, exact to fp32
@@ -183,6 +183,9 @@ def control_stage(c):
     def outcome(F, X_):
         """Is the move allowed, its floor and the centre's sector (P_CheckPosition + P_TryMove's height rules)."""
         bot_, blk_, tch_, _ = F; fl_, cl_, cr_ = X_
+        # flags read back through the averaging attention are 1 only to ~3e-5; sharpen them before they scale a height
+        # (times 128 that was ~0.004 a tic, and the kept heights carried it from tic to tic)
+        cr_, tch_ = c.cstep(cr_ - 0.5, S=100), c.cstep(tch_ - 0.5, S=100)
         sf = st['psf'] + c.sel(cr_, fl_ - st['psf']); sc = st['psc'] + c.sel(cr_, cl_ - st['psc'])
         flo = sf + c.sel(tch_, c.relu(bot_ - sf))
         ok = AND(1.0 - blk_, ge(sc - flo - HT_, EH), ge(sc - pz - HT_, EH), ge(STEP - (flo - pz), EH))
