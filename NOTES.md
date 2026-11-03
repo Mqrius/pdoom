@@ -261,6 +261,18 @@ The player's stage (`control.py`) is most of it. What carries over and what is n
    the whole present is in the current token set (with item 1, the world state too). Causality sets the order:
    static data first, then dynamic state (sectors, things, player), then walls (which read the state), columns,
    pixels, movers. Saves the static tokens' work; the camera-dependent wall work stays per frame.
+   **Order = tiers by how often they change, within causality** (a cached token is only as static as the most
+   dynamic thing it reads; a change in one tier invalidates that tier and everything after it, like popping a stack):
+   - static prompt: map geometry, wall texture alignment (grates are wall middles: static), textures, sprite images,
+     status bar background and digit font, state tables, Doom's random table;
+   - rarely: sectors (doors, lifts, lights), which items and keys still exist;
+   - every tic: player, monsters, projectiles, the camera;
+   - derived per frame: everything that depends on the camera (wall coverage and depth, columns, pixels, status bar
+     digits), whatever its data tier.
+   **Prerequisite:** the camera is in every token today, which makes nothing cacheable. Give it its own token (in the
+   every-tic tier) and let per-frame tokens read it; static tokens must not take camera inputs. Split a wall into its
+   static part (prompt) and its per-frame part. The stock model already supports this (`past_key_values`), so the
+   cached prompt is a real LLM mechanism, not an engine trick.
 
 ## Ideas worth keeping
 - **Column-and-span rendering (the high-level redesign):** Doom draws walls and sprites as vertical columns (one
