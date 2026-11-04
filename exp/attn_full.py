@@ -18,7 +18,7 @@ from wad import Wad
 from world import Level
 from scene import camera_inputs
 from truth25 import MapLines, BIG
-from texdata import NF, MAXP, TS
+from texdata import NF, MAXP, TS                           # TS: stored texture size (texels a side)
 import control as ct
 
 SC = 4096.0
@@ -27,11 +27,11 @@ SC = 4096.0
 # 8-row block, the row) has its boundary there: with this shift those values sit mid-texel, half a texel from any
 # boundary (fp32 errors are ~0.02). The cost: textures shift by half a texel. (It was + 1/100: within fp32's error,
 # so seam ties still fetched a column from mid-texture: "panel gaps".)
-HALF = 0.5
+from texdata import HALF                                    # (posts are built with the same shift)
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
-NBLK = 64 // RB
+NBLK = TS // RB
 LAM = 20.0
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
@@ -155,19 +155,15 @@ def _compile_vis(tex=False, control=False):
     ad = c.relu(dist) + c.relu(-dist)
     # A line through the eye (a step's edge the player stands on: |dist| ~ 0) is seen edge-on and draws nothing, as in
     # Doom; here its side test is a coin flip and its 1/dist garbage, so it claimed columns as the nearest wall (black
-    # bands, warped textures beside them). Lines within 8 map units cover no column: solid walls stay >= 16 away (the
-    # player's radius), and the lines you can stand that close to are step edges (<= 24 high), far below the view's
-    # bottom from eye height at that distance (and door frames far above its top). It also bounds a wall's peel score
-    # (1 + 1.41 * 4096 / (8 * 64) ~ 12) below the "taken" penalty LAM = 20: a step edge 2 units away scored ~31 and was
-    # picked again after it was taken (one wall twice in a list, and the list ran out early: a far black spot).
+    # bands, warped textures beside them). Lines within 1 map unit cover no column.
     if tex:
-        # ... but only beside the segment: within 8 units of its line *and* level with it (between its ends, +- 8). The
+        # ... but only beside the segment: within 1 unit of its line *and* level with it (between its ends, +- 8). The
         # line's distance alone also dropped far walls seen nearly edge-on (their line passes close to the eye).
         a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
         wlen = I('wlen') + boff - aoff                         # its length (sprites: their width, per rotation frame)
         beside = c.step(a0 + 8.0 / SC) - c.step(a0 - wlen - 8.0 / SC)
-        seen = 1.0 - c.sel(1.0 - c.step(ad - 8.0 / SC), beside)
-    else: seen = c.step(ad - 8.0 / SC)
+        seen = 1.0 - c.sel(1.0 - c.step(ad - 1.0 / SC), beside)
+    else: seen = c.step(ad - 1.0 / SC)
     # Back faces: a one-sided line seen from its left (its missing side: Doom's front is the right) is never drawn, as in
     # Doom. Behind the walls in front of it this did not matter, except in the column through a corner where it meets
     # a front-facing wall at the same depth: it could win there and draw its missing side (a full-height dotted column).
@@ -192,7 +188,11 @@ def _compile_vis(tex=False, control=False):
         cA, cB = pA + ucol[x] * qA, pB + ucol[x] * qB
         cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
               c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
-        fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0 + sbias))
+        # the score is capped below the "taken" penalty LAM = 20 (inverse depth 1152: closer than ~3.6 map units all score
+        # the same): a step edge 2 units away scored ~31, was picked again after it was taken (one wall twice in a list,
+        # and the list ran out early: a far black spot). Dropping such close lines instead hid walls you stand next to.
+        inv_x = ia + ucol[x] * ib
+        fx.append(c.sel(cov, 1.0 + (inv_x - c.relu(inv_x - 1152.0)) / 64.0 + sbias))
     kx = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)]
     # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
     # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel). Walls and sprites
@@ -242,8 +242,8 @@ def _compile_vis(tex=False, control=False):
             # beta: at a seam (t a multiple of 64) two periods tie; at 1e5 the blend reached ~0.2 texels either side
             # and gave a column from mid-texture ("panel gaps"); 3e6 narrows it to ~0.01. The result is kept in its own
             # channel (small, 0..64): sharp steps on it stay exact in fp32.
-            nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], who * 50.0 - 25.0, beta=3e6)[0]
-            return c.buf(t_ - nn * 64.0)
+            nn = c.attend([t_ / TS, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], who * 50.0 - 25.0, beta=3e6)[0]
+            return c.buf(t_ - nn * TS)
         # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
         # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
         tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
@@ -427,7 +427,8 @@ def _compile_vis(tex=False, control=False):
     tf = c.mul(h_f - e, invv)                                  # distance to the floor or ceiling plane
     dxp, dyp = ca - c.mul(pu, sa), sa + c.mul(pu, ca)
     X, Y = px + c.mul(dxp, tf), py + c.mul(dyp, tf)
-    ut = c.sel(isW, ut_w) + c.sel(isFC, X * SC) + HALF; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + HALF
+    # (flats: map units are their native 64x64 texels; stored at TS)
+    ut = c.sel(isW, ut_w) + c.sel(isFC, X * (SC * TS / 64)) + HALF; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * (-SC * TS / 64)) + HALF
     tid = c.sel(isW, tid_w) + c.sel(isFC, tid_f)
     u_t, v_t = wrap(ut), wrap(vt)
     for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
@@ -640,7 +641,7 @@ def layout(c):
     static data comes first: columns fetch see-through posts from the texture tokens (and it is the cacheable prefix)."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
-    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 * NBLK if tex else 0   # all textures, then see-through ones
+    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * TS * NBLK if tex else 0   # all textures, then see-through ones
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
     o = dict(per=0, tex=nper, sec=nper + ntex)
     o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW; o['pix'] = o['cols'] + W
@@ -674,15 +675,15 @@ def prefix_inputs(c):
     put(rp, 'pn', nn); put(rp, 'pk1', pk1); put(rp, 'pk2', pk2); put(rp, 'pkpad', pad(pk1 ** 2 + pk2 ** 2))
     start = len(nn); ids_ = {'t': np.arange(len(txs)), 's': np.array(see)}
     for pf in 'ts':
-        nt = len(ids_[pf]); rows = start + np.arange(nt * 64 * NBLK); start = rows[-1] + 1
-        ti = np.repeat(ids_[pf], 64 * NBLK); cc = np.tile(np.repeat(np.arange(64), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * 64)
+        nt = len(ids_[pf]); rows = start + np.arange(nt * TS * NBLK); start = rows[-1] + 1
+        ti = np.repeat(ids_[pf], TS * NBLK); cc = np.tile(np.repeat(np.arange(TS), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * TS)
         for i in range(16): put(rows, '%sh%d' % (pf, i), ti // 16 == i); put(rows, '%sl%d' % (pf, i), ti % 16 == i)
         for i in range(NBLK): put(rows, '%sb%d' % (pf, i), bb == i)
         put(rows, 'tbn', bb)                                       # the block's number (fetch returns it)
         k1, k2 = 2 * (cc + 0.5), -(cc + 0.5) ** 2
         put(rows, pf + 'k1', k1); put(rows, pf + 'k2', k2); put(rows, pf + 'kpad', pad(3 * 100.0 ** 2 + k1 ** 2 + k2 ** 2))
         sub_ = txs[ids_[pf]]                                       # T, rows, cols, rgba
-        blk = sub_.transpose(0, 2, 1, 3).reshape(nt, 64, NBLK, RB, 4).reshape(-1, RB, 4)   # per (texture, column, block)
+        blk = sub_.transpose(0, 2, 1, 3).reshape(nt, TS, NBLK, RB, 4).reshape(-1, RB, 4)   # per (texture, column, block)
         for r in range(RB):
             for ch in range(3): put(rows, 'tx%d' % (3 * r + ch), blk[:, r, ch])
             put(rows, 'ta%d' % r, blk[:, r, 3])
@@ -702,7 +703,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE')        # (the imp: its position is part of the key)
+ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -851,18 +852,18 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
-        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, X - 64 * tile); pix('bv', inb, Yb * 2)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64)); pix('bv', inb, Yb * 2 * (TS / 64))   # (64-pixel tiles, stored at TS)
         dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
         for n_, right in enumerate(td.UI_NUM):
             for p_ in range(3):
                 x0 = right - (p_ + 1) * td.UI_DW
                 m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
-                dsum['du'] += m_ * (X - x0) * 64 / td.UI_DW; dsum['dv'] += m_ * (Yb - td.UI_NUMY) * 64 / td.UI_DH
+                dsum['du'] += m_ * (X - x0) * TS / td.UI_DW; dsum['dv'] += m_ * (Yb - td.UI_NUMY) * TS / td.UI_DH
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
         sw_, sh_, lo_, to_ = ui['woff']; x1 = 1 - lo_; ytop = 84.0 - (100.5 - (32 - to_))   # Doom's psprite placement
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * 64 / sw_); pix('wv', m_, (Y - ytop) * 64 / sh_)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_); pix('wv', m_, (Y - ytop) * TS / sh_)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
