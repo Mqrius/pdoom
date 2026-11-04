@@ -978,6 +978,43 @@ dies on its health reaching 0 (death rows I-M, then a corpse), and ignores shots
 - Checked: `shoot_test.py 160 100 16 80`: all 80 tics match the reference; frames show the gun frames, the flash and
   the brighter room; face crops show it looking around, then the rampage face.
 
+### Imps fight back, player damage (2026-11-04)
+- **Movers:** imps and one fireball slot per imp share `monster_stage` (proposals, line-copy tests, one decision
+  token each; `nmovers('imp'|'ball')`). The sprite table holds every type (`spr_base`: each type's first row; `msb`
+  per token) and a last "no picture" frame (present 0: a fireball not in flight). Fireballs are fullbright sprites
+  whose height is their own (`mz`).
+- **Imp brain:** A_Chase steps, or with `mcnt` (Doom's movecount, rerolled P_Random % 16) out, attacks: always in melee
+  range (60), else when P_Random() >= min(200, P_AproxDistance - 64) (P_CheckMissileRange minus sight). The attack
+  rows face the player exactly (unit vector: control.recip_ of the approximate distance, two Newton steps to length 1).
+  A_TroopAttack: scratch (P_Random % 8 + 1) * 3 in melee range, else the fireball (P_SpawnMissile: 32 up, half a step
+  out, speed 10 along the aim; the fireball's decision token reads its owner's throw).
+- **Fireball:** flies while in its flying rows; Doom's missile line rule (blocking flags don't stop it; a one-sided
+  line, too low an opening, a ceiling under its top or a floor over 24 above it do); explodes there, or on touching the
+  player (boxes 6 + 16, heights overlap), dealing (P_Random % 8 + 1) * 3.
+- **Player's last token (`player_stage`):** `sum_read` of every scratch and fireball hit (with the sum of where they
+  came from), health (clamped at 0), and the face (moved here from the shot token): hurt -> ouch over 20, else
+  head-on (within 45 degrees: the rampage face) or turned left / right, for 35 tics. Dead: the gun stops.
+- **Host copy-back in one place:** `af.FEED` / `af.Feedback` (copies and rounds, computes nothing); play_live,
+  shoot_test, attack_test use it.
+- **Engine soundness fix, `attend(keyon=[input flags])`:** the probe frame decided which tokens can supply keys from
+  their values, so a key that is exactly 0 on the probe frame (no fireball touching the player yet; no line blocking an
+  imp yet!) was dropped for good. Heads now declare their key tokens; the engine takes candidates from those flags.
+  Used for the damage sums and the movers' "blocked" reads. (Before this, an imp could in principle walk through a
+  wall that blocked no mover on the probe frame.) keyon channel ids must be remapped by compiler.finish (they were
+  not at first: the engine gathered out of range and the GPU hung).
+- **Constant-norm hazard:** squared map distances on every token (walls included) reached 1e8 and broke the constant
+  norm ("prefix: its norm differs"); a wide piecewise-linear 1/sqrt ladder cancelled 3e13-sized terms. Use
+  control.recip_ (ramps that switch off) and keep per-token values far below 3e7. `exp/norm_diag.py` finds the token
+  and channel.
+- **Runs:** `exp/run.py SECONDS script args` (hard deadline, kills the process tree, dumps the Python stack 15 s
+  before; also kills scripts that finished but hang on GPU teardown). Owner: every run gets a timeout.
+- Checked: `attack_test.py 40 25 16 120` (attacks, fireballs at 10 a tic, hits 3 and 12, face reactions),
+  `shoot_test.py 40 25 16 120` all match, `imp_test.py` 48 tics match (reference now knows the attack rule),
+  `play_live.py 160 100 16 imp` headless 60 frames. One uncached 160x100 play_live hung in capture's warm-up once
+  (not reproduced; cached runs fine).
+- Not yet: sight (imps attack through walls when awake; their fireballs hit the wall), imps blocking each other or the
+  player, fireballs hitting other monsters (infighting), the player's death view, sounds, the fireball's vertical aim.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
