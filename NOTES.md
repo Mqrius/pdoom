@@ -525,8 +525,13 @@ of the first P tokens opens a head or runs a unit (pure data), the engine stores
 them (from their input embedding) and planned frames hold only the tokens after them: 18,208 period and texture
 tokens leave the per-frame work (35k -> 17k rows). Callers still pass the full input and get full-size outputs
 (prefix rows zero). Editing a prefix token (a texture) needs a new `plan()` (an LLM's KV cache works the same way).
-Snap vs `p2`: 0-5 pixels; movement state bit-identical; live play fine. Next: fill the cache in chunks from compact
-inputs (the prefix never dense), then texel-block tokens to replace the 63-step row ladders.
+Snap vs `p2`: 0-5 pixels; movement state bit-identical; live play fine.
+**Prefix bank (DONE):** the engine's world is now only the tokens after the prefix; the prefix is a per-head bank of
+keys and values at negative positions (-P..-1), used by the probe frame and planned frames alike, plus each head's
+sum of all prefix values (the zero-score share). `set_prefix(P, rows, cols, vals)` builds it in chunks from the
+prefix's non-zero inputs (never a dense matrix), checking that no prefix token opens a head; `plan()` checks that
+the prefix needs no unit (it is a pseudo-token in the dependency analysis) and that its norm equals the frame's.
+`plan(x, prefix=P)` does this from a dense input. Same speed (115 ms), same picture (2-4 pixels vs `p2`).
 
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
