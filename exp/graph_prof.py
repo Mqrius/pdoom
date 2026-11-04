@@ -5,10 +5,10 @@ sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import attn_full as af
 from engine import Engine
 top = int(sys.argv[4]) if len(sys.argv) > 4 else 20
-c = af.compile_vis(tex=True, control=True); eng = Engine(af.build_attn(c, lazy='cuda')); lay = af.layout(c)
+c = af.compile_vis(tex=True, control=True); eng = af.engine(c); lay = af.layout(c)
 npix = af.HT * af.W; OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']], OC, prefix=lay['sec']); eng.capture(x); print('prefix:', eng.prefix_info)
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']], OC); eng.capture(x)
 for k_, v_ in sorted(eng.lookups.items()): print('lookup', k_, v_)
 for _ in range(2): eng(x, OC)
 T = np.zeros(len(eng._graph))

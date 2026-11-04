@@ -18,7 +18,7 @@ if os.environ.get('IMP'):                                   # IMP=1: an imp stan
     spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
 print('compiling (about a minute)...', flush=True)
 c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
@@ -29,7 +29,7 @@ P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC, prefix=lay['sec'])
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
 if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)

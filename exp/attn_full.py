@@ -24,6 +24,8 @@ import control as ct
 SC = 4096.0
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
+RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
+NBLK = 64 // RB
 LAM = 20.0
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
@@ -212,7 +214,8 @@ def compile_vis(tex=False, control=False):
         # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
         tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
                      I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
-        txl = [I('tx%d' % i) for i in range(3 * 64)]; tal = [I('ta%d' % i) for i in range(64)]
+        txl = [I('tx%d' % i) for i in range(3 * RB)]; tal = [I('ta%d' % i) for i in range(RB)]   # one block's rows
+        tblk = {a: [I('%sb%d' % (pf, i)) for i in range(NBLK)] for a, pf in ((False, 't'), (True, 's'))}
         tpo = [I('tp%d' % i) for i in range(2 * MAXP)]           # see-through columns: posts (start, end) x MAXP
 
         def onehots(tid):
@@ -222,22 +225,32 @@ def compile_vis(tex=False, control=False):
             Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
             return [T[k] - T[k + 1] for k in range(16)], [Lt[k] - Lt[k + 1] for k in range(16)]
 
-        def column_of(tid, u_t, vals, alpha, who):
-            """The texture column token nearest u_t of texture tid: its values vals (alpha: see-through textures only)."""
+        def column_of(tid, u_t, vals, alpha, who, oh_blk=None):
+            """The texture token nearest u_t of texture tid (and block oh_blk, a one-hot; None: any block, all of a
+            column's blocks carry the same per-column values): its values vals (alpha: see-through textures only)."""
             oh_hi, oh_lo = onehots(tid)
-            # fetch the texture column: texture match (both digits) plus nearest column centre
+            oh_blk = oh_blk or [lit(0.0)] * NBLK
+            # fetch: texture match (both digits) and block, plus nearest column centre
             th_, tl_, tk1, tk2, tkp = tkeys[alpha]                # tkpad: equal key lengths
-            return c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
+            return c.attend(oh_hi + oh_lo + oh_blk + [u_t, lit(1.0), lit(QC), lit(0.0)],
+                            [z * 100.0 for z in th_ + tl_ + tblk[alpha]] + [tk1, tk2, lit(0.0), tkp],
                             vals, who * 50.0 - 25.0, beta=1e5)
 
         def fetch(tid, u_t, v_t, alpha=False, who=None):
-            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix if who is None else who)
-            rows = [colv[3 * r:3 * r + 3] + ([colv[192 + r]] if alpha else []) for r in range(64)]
+            # the block of RB rows holding row v_t is part of the lookup (a token per block), so only the row within
+            # the block is picked here: RB - 1 steps instead of 63
+            # (a block starts just after its boundary: v exactly on it, as whole-number status-bar coordinates are, keeps
+            # the block below, whose last row is the row the step convention below keeps; never half of two blocks)
+            Bs = [lit(1.0)] + [c.cstep(v_t - RB * k - 0.005, S=1000) for k in range(1, NBLK)] + [lit(0.0)]
+            oh_blk = [Bs[k] - Bs[k + 1] for k in range(NBLK)]
+            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix if who is None else who, oh_blk)
+            rows = [colv[3 * r:3 * r + 3] + ([colv[3 * RB + r]] if alpha else []) for r in range(RB)]
+            rr = v_t - RB * sum(Bs[1:NBLK], lit(0.0))             # the row within the block
             # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
             # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
             texel = list(rows[0])
-            for r in range(1, 64):
-                R = c.cstep(v_t - r, S=1000)
+            for r in range(1, RB):
+                R = c.cstep(rr - r, S=1000)
                 for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
             return texel
 
@@ -578,7 +591,7 @@ def layout(c):
     static data comes first: columns fetch see-through posts from the texture tokens (and it is the cacheable prefix)."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
-    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 if tex else 0     # all textures, then see-through ones again
+    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 * NBLK if tex else 0   # all textures, then see-through ones
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
     o = dict(per=0, tex=nper, sec=nper + ntex)
     o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW; o['pix'] = o['cols'] + W
@@ -588,7 +601,61 @@ def layout(c):
         o['n'] = o['final'] + 1
         if 'mdq0' in c.inputs:                                # monsters' decision tokens
             o['mdec'] = o['n']; o['n'] += sum('mon' in t for t in tex_data()[3])
+    # the prefix (periods, texture tokens) is cached by the engine (prefix_inputs, engine()): positions count from the
+    # first frame token, the prefix's are negative, and embed() returns the frame tokens only
+    P = o['sec']; o['N'] = o['n']; o = {k: (v - P if k != 'N' else v) for k, v in o.items()}; o['P'] = P
     return o
+
+
+_pre_in = {}
+def prefix_inputs(c):
+    """The prefix tokens' non-zero inputs (row, channel, value), never a dense matrix: periods, then the texture
+    tokens (per set: every texture, then the see-through ones; per texture column NBLK blocks of RB rows)."""
+    if 'v' in _pre_in: return _pre_in['v']
+    import torch
+    from compiler import B as BALL
+    txs, _, _, _, see = tex_data()[:5]
+    R, C, V = [], [], []
+    def put(rows, name, vals_):
+        vals_ = np.broadcast_to(np.asarray(vals_, np.float64), rows.shape); m_ = vals_ != 0
+        R.append(rows[m_]); C.append(np.full(int(m_.sum()), c.inputs[name])); V.append(vals_[m_])
+    pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)         # attention normalises each key's length: keep them equal
+    nn = np.arange(*NPER); rp = np.arange(len(nn))
+    pk1, pk2 = 2 * (nn + 0.5), 1.0 - (nn + 0.5) ** 2          # + 1: the winner scores >= x^2 + 3/4, above 0
+    put(rp, 'pn', nn); put(rp, 'pk1', pk1); put(rp, 'pk2', pk2); put(rp, 'pkpad', pad(pk1 ** 2 + pk2 ** 2))
+    start = len(nn); ids_ = {'t': np.arange(len(txs)), 's': np.array(see)}
+    for pf in 'ts':
+        nt = len(ids_[pf]); rows = start + np.arange(nt * 64 * NBLK); start = rows[-1] + 1
+        ti = np.repeat(ids_[pf], 64 * NBLK); cc = np.tile(np.repeat(np.arange(64), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * 64)
+        for i in range(16): put(rows, '%sh%d' % (pf, i), ti // 16 == i); put(rows, '%sl%d' % (pf, i), ti % 16 == i)
+        for i in range(NBLK): put(rows, '%sb%d' % (pf, i), bb == i)
+        k1, k2 = 2 * (cc + 0.5), -(cc + 0.5) ** 2
+        put(rows, pf + 'k1', k1); put(rows, pf + 'k2', k2); put(rows, pf + 'kpad', pad(3 * 100.0 ** 2 + k1 ** 2 + k2 ** 2))
+        sub_ = txs[ids_[pf]]                                       # T, rows, cols, rgba
+        blk = sub_.transpose(0, 2, 1, 3).reshape(nt, 64, NBLK, RB, 4).reshape(-1, RB, 4)   # per (texture, column, block)
+        for r in range(RB):
+            for ch in range(3): put(rows, 'tx%d' % (3 * r + ch), blk[:, r, ch])
+            put(rows, 'ta%d' % r, blk[:, r, 3])
+        if pf == 's':                                          # posts: (start, end) x MAXP per (texture, column)
+            po_ = np.repeat(tex_data()[8][ids_[pf]].reshape(-1, 2 * MAXP), NBLK, axis=0)
+            for i in range(2 * MAXP): put(rows, 'tp%d' % i, po_[:, i])
+    P = start
+    rows, cols, vals_ = np.concatenate(R), np.concatenate(C), np.concatenate(V)
+    bal = np.arange(P); extra = [c.n + i for i in range(c.NBAL - 1)]  # the ballast, on every token
+    rows = np.concatenate([rows, bal] + [bal] * len(extra)); cols = np.concatenate([cols, np.zeros(P, int)] + [np.full(P, e) for e in extra])
+    vals_ = np.concatenate([vals_, np.full(P, BALL)] + [np.full(P, BALL)] * len(extra))
+    t_ = lambda a, d: torch.as_tensor(a, dtype=d, device='cuda')
+    _pre_in['v'] = (int(P), t_(rows, torch.long), t_(cols, torch.long), t_(vals_, torch.float32))
+    return _pre_in['v']
+
+
+def engine(c, dtype=None):
+    """The engine for circuit c, its prefix (the textures) cached."""
+    import torch
+    from engine import Engine
+    eng = Engine(build_attn(c, lazy='cuda'), dtype or torch.float32)
+    if 'pk1' in c.inputs: eng.set_prefix(*prefix_inputs(c))
+    return eng
 
 
 _lines = {}
@@ -605,7 +672,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     # the tie rule, like Doom's pixel-centre convention; the picture moves by a tenth of a pixel.
     dv = abs(v[1] - v[0]) if HT > 1 else 0.0
     v = v + 0.1 * dv
-    lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
+    lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs   # the frame tokens (prefix_inputs: the rest)
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
     pl = lay['player']; vals['isply'][pl] = 1.0; vals['rdply'][pl:lay['pix']] = 1.0; vals['rdply'][lay['pix']:] = 1.0
     vals['isw'][lay['walls']:lay['walls'] + nwalls(tex)] = 1.0
@@ -661,27 +728,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             vals['issq'][rows] = 1.0
         put_sec(slice(w0, w0 + NW), secs, secs2)
         vals['tb'][sp] = (np.arange(NL, NW) + 1) / NW
-        pr = slice(lay['per'], lay['tex']); nn = np.arange(*NPER)
-        vals['pn'][pr] = nn; vals['pk1'][pr] = 2 * (nn + 0.5); vals['pk2'][pr] = 1.0 - (nn + 0.5) ** 2      # + 1: the winner scores >= x^2 + 3/4, above the 0 every other token scores
-        pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)     # attention normalises each key's length: keep them equal
-        vals['pkpad'][pr] = pad(vals['pk1'][pr].astype(float) ** 2 + vals['pk2'][pr].astype(float) ** 2)
-        T_ = len(txs); ids_ = {'t': np.arange(T_), 's': np.array(see)}
-        start = lay['tex']
-        for pf in 'ts':
-            tr = slice(start, start + len(ids_[pf]) * 64); start = tr.stop
-            ti = np.repeat(ids_[pf], 64); cc = np.tile(np.arange(64), len(ids_[pf]))
-            for i in range(16):
-                vals['%sh%d' % (pf, i)][tr] = (ti // 16 == i); vals['%sl%d' % (pf, i)][tr] = (ti % 16 == i)
-            vals[pf + 'k1'][tr] = 2 * (cc + 0.5); vals[pf + 'k2'][tr] = -(cc + 0.5) ** 2
-            vals[pf + 'kpad'][tr] = pad(2 * 100.0 ** 2 + vals[pf + 'k1'][tr].astype(float) ** 2 + vals[pf + 'k2'][tr].astype(float) ** 2)
-            sub = txs[ids_[pf]]
-            colsv = sub[..., :3].transpose(0, 2, 1, 3).reshape(-1, 64 * 3)     # per (texture, column): 64 rows of rgb
-            for i in range(192): vals['tx%d' % i][tr] = colsv[:, i]
-            alpha = sub[..., 3].transpose(0, 2, 1).reshape(-1, 64)
-            for i in range(64): vals['ta%d' % i][tr] = alpha[:, i]
-            if pf == 's':                                     # posts: (start, end) x MAXP per (texture, column)
-                po_ = tex_data()[8][ids_[pf]].reshape(-1, 2 * MAXP)
-                for i in range(2 * MAXP): vals['tp%d' % i][tr] = po_[:, i]
+        # (periods and texture tokens: the prefix, prefix_inputs())
     else:
         cR, cL = wall_colours()
         for i in range(12): vals['cR%d' % i][w] = cR[:, i]; vals['cL%d' % i][w] = cL[:, i]

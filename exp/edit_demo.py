@@ -8,7 +8,7 @@ from compiler import B as BALL
 from PIL import Image
 
 c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
 P, ang = np.array([-416., 256.]), 0.0; eye = af.lv.floor_under(*P) + 41

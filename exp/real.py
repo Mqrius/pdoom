@@ -38,7 +38,7 @@ def real_frame(P, ang):
     return img, got
 
 
-c = af.compile_vis(tex=True); model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+c = af.compile_vis(tex=True); eng = af.engine(c)
 lay = af.layout(c)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('d0', 'd1', 'd2', 'floor', 'ceil', 'r', 'g', 'b')]
 for vi in pick:

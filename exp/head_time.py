@@ -7,7 +7,7 @@ from engine import Engine
 
 top = int(sys.argv[4]) if len(sys.argv) > 4 else 25
 c = af.compile_vis(tex=True, control=True)
-eng = Engine(af.build_attn(c, lazy='cuda'))
+eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
 import numpy as np

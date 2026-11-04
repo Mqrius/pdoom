@@ -15,7 +15,7 @@ i = next(j for j, o in enumerate(spr) if 'mon' in o)
 sec = af.lv.sector_at(x0, y0); spr[i]['x'], spr[i]['y'] = x0, y0
 spr[i]['sec'] = next(j for j, S_ in enumerate(S) if S_ is sec)
 c = af.compile_vis(tex=True, control=True); print(c.stats(), flush=True)
-eng = Engine(af.build_attn(c, lazy='cuda')); lay = af.layout(c); npix = af.HT * af.W
+eng = af.engine(c); lay = af.layout(c); npix = af.HT * af.W
 NM = sum('mon' in o for o in spr)
 OUT = ['r', 'g', 'b', 'nmtic', 'nmx', 'nmy', 'nmca', 'nmsa', 'dbg_mb0', 'dbg_mb1', 'dbg_mb2']
 OC = [0] + [next(iter(c.outputs[k])) for k in OUT]

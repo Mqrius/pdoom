@@ -532,6 +532,22 @@ sum of all prefix values (the zero-score share). `set_prefix(P, rows, cols, vals
 prefix's non-zero inputs (never a dense matrix), checking that no prefix token opens a head; `plan()` checks that
 the prefix needs no unit (it is a pseudo-token in the dependency analysis) and that its norm equals the frame's.
 `plan(x, prefix=P)` does this from a dense input. Same speed (115 ms), same picture (2-4 pixels vs `p2`).
+**Texel-block tokens (DONE, 2026-11-04):** a texture token is now one block of `RB` = 8 rows of a column (`NBLK` = 8
+per column): 144k prefix tokens (114,688 for every texture, 29,696 for the see-through set), built compactly by
+`af.prefix_inputs(c)` and cached by `af.engine(c)` (every script now builds its engine that way); `layout()` gives
+positions from the first frame token (the prefix negative, `lay['P']` its size, `lay['N']` the total) and `embed()`
+returns only the frame tokens. Fetch keys gain a block one-hot (bucketed by texture and block: 1,792 buckets of
+64); the query adds its row's block (7 steps), the row within the block takes 7 more, instead of 63.
+- A block starts just after its boundary (`v - 8k - 0.005`): the status bar's whole-number coordinates sat exactly
+  on boundaries and asked for half of two blocks (no bucket can answer that; it was rejected, 557 ms a frame).
+- Bucket verification bug found on the way: with "a query matches when one pattern scores best", the peels (whose
+  fake id patterns all tie) had no matching queries and passed vacuously, got bucketed, and planned frames lost
+  every wall (a uniform muddy picture). Now a head must have >= 99% uniquely matched queries.
+- Result: pixel work 3,318 -> 2,408 units per pixel (the ladders are gone), picture vs `p2` 44-64 tie pixels,
+  movement state bit-identical, **but frame time unchanged (115 -> 117 ms)**: the layers that held the ladders
+  were already at the ~2.5 ms per-layer floor. As predicted for units vs kernels: what this bought (a prefix of
+  any size, a third less pixel work) pays off with fused kernels; the frame is now ~40 layers x ~2.5 ms of
+  overhead plus the post-test layer (12 ms).
 
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a

@@ -4,7 +4,7 @@ sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import attn_full as af
 from engine import Engine
 from compiler import B as BALL
-c = af.compile_vis(); model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+c = af.compile_vis(); eng = af.engine(c)
 P = np.array([float(sys.argv[4]), float(sys.argv[5])]); ang = np.deg2rad(float(sys.argv[6]))
 eye = af.lv.leaf_at(*P)['sec']['f'] + 41
 x, u, v = af.embed(c, P, eye, ang); x = x.cuda()

@@ -13,7 +13,7 @@ from PIL import Image
 n = int(sys.argv[4]) if len(sys.argv) > 4 else 60; seed = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 t0 = time.time(); c = af.compile_vis(tex=True, control=True)
 print('compiled', round(time.time() - t0, 1), 's', c.stats(), 'attention layers', [a['layer'] for a in c.attns], flush=True)
-model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W
 SOUT = ['npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsf', 'npsc', 'npth']
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[k])) for k in SOUT]

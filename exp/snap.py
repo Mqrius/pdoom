@@ -11,7 +11,7 @@ from PIL import Image
 
 mode = sys.argv[4]; name = sys.argv[5] if len(sys.argv) > 5 else 'before'
 t0 = time.time(); c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+eng = af.engine(c)
 print('compiled and built', round(time.time() - t0, 1), 's', c.stats(), flush=True)
 lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
@@ -23,7 +23,7 @@ for vi, (P, ang) in enumerate(VIEWS):
     P = np.array(P); eye = af.lv.floor_under(*P) + 41
     x, _, _ = af.embed(c, P, eye, ang); x = x.cuda()
     if vi == 0:
-        eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC, prefix=lay['sec']); print('prefix:', eng.prefix_info)
+        eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC)
         if os.environ.get('GRAPH'): eng.capture(x)             # GRAPH=1: replay the planned frame as GPU graphs
     o = eng(x, OC)[lay['pix']:lay['pix'] + npix].cpu().numpy()
     imgs.append(np.nan_to_num(o[:, 1:4] * (BALL / o[:, :1])).reshape(af.HT, af.W, 3).clip(0, 1))

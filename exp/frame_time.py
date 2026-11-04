@@ -8,7 +8,7 @@ from engine import Engine
 
 n = int(sys.argv[4]) if len(sys.argv) > 4 else 8
 t0 = time.time(); c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
+eng = af.engine(c)
 print(f'compile + build {time.time() - t0:.0f} s, {c.stats()}', flush=True)
 lay = af.layout(c); npix = af.HT * af.W
 SOUT = ['npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsf', 'npsc', 'npth']
@@ -18,7 +18,7 @@ if 'nobar' in sys.argv:                                    # upper bound: the st
     rows = list(range(lay['pix'], lay['pix'] + int(round(af.HT * 168 / 200)) * af.W)) + [lay['final']]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + 41
 t0 = time.time(); x, _, _ = af.embed(c, P, eye, 0.0); te = time.time() - t0
-x = x.cuda(); eng.plan(x, rows, OC, prefix=lay['sec']); print('prefix:', eng.prefix_info, flush=True)
+x = x.cuda(); eng.plan(x, rows, OC)
 if 'graph' in sys.argv:                                    # record the planned frame as one GPU graph, check it
     rr = torch.tensor(rows, device='cuda'); ref = eng(x, OC)[rr].clone(); t0 = time.time(); eng.capture(x); o = eng(x, OC)[rr]
     print(f'graph captured in {time.time() - t0:.1f} s; replay vs eager on the planned rows: max |diff| {float((o - ref).abs().max()):.3g}', flush=True)

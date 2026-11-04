@@ -16,7 +16,7 @@ for i, (x, y) in zip(MOVED, [(-330.0, 248.0), (-290.0, 268.0), (-250.0, 240.0)])
     sec = af.lv.sector_at(x, y); spr[i]['x'], spr[i]['y'] = x, y
     spr[i]['sec'] = next(j for j, S_ in enumerate(S) if S_ is sec)
 c = af.compile_vis(tex=True, control=True)
-eng = Engine(af.build_attn(c, lazy='cuda'))
+eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
 imgs = []

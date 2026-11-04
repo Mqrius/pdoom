@@ -65,11 +65,17 @@ def _buckets(qq, kq, vv, num, den, mm, scale):
     P = pats.to(kq.dtype) * torch.tensor(cval, dtype=kq.dtype, device=kq.device)
     bk = dict(S=torch.tensor(S, device=kq.device), P=P, bidx=bidx, Bmax=Bmax)
     n2, d2, m2 = _bucketed(qq, kq, vv, bk, scale)
-    hit = mm >= 104.0
+    # a real match: the best score clears the zero-score keys (>= 104) and exactly one id pattern scores best (a tie of
+    # patterns is a query between ids, e.g. a blend at a texel edge: garbage on both paths)
+    ps = (qq[:, bk['S']] @ P.T).topk(2, 1).values
+    hit = (mm >= 104.0) & (ps[:, 0] - ps[:, 1] > 1e-3 * ps[:, 0].abs())
     ref, got = num / den[:, None], n2 / d2[:, None]
     err = float(((ref - got).abs().max(1).values / ref.abs().max(1).values.clamp(min=1e-30))[hit].max()) if hit.any() else 0.0
-    info = f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a match, max rel. diff {err:.2g}'
-    return (bk if err < 1e-5 else None), info
+    info = f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a unique match, max rel. diff {err:.2g}'
+    # a lookup is one where (nearly) every query has a unique match, and all of those reproduce the probe: a head whose
+    # "id" patterns tie for most queries (the peels' one-hot "taken" channels) would otherwise pass vacuously
+    ok = err < 1e-5 and float(hit.float().mean()) >= 0.99
+    return (bk if ok else None), info
 
 
 def _bucketed(qq, kq, vv, bk, scale):
