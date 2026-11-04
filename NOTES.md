@@ -721,7 +721,14 @@ hiprtc-compiled kernels on torch's stream (graphs capture them). Both are generi
   the 4 `inv` heads (zero-score values matter) and over-6144-key non-lookups stay on torch. 58 -> 41 ms.
 - Checked with `exp/fuse_test.py` (torch vs fused, probe view and a turned/moved view): state exact, 0.04-0.07%
   tie pixels. `FUSE=0` turns it off, `FUSE=mlp` fuses the MLP only. fp32 planned frames with constant norm only.
-- Next: per-layer timing of what's left (graph_prof), the inv heads, one launch per layer for all heads.
+- **Crash fixed:** a NaN query in a lookup kept the placeholder pattern index (2^31-1) and read far out of range: a GPU
+  page fault, and Windows reset the driver (graph_prof replayed layers without restarting the frame, so values ran
+  away). The kernel now falls back to pattern 0. Any index a kernel takes from data must be clamped.
+- **Where the 41 ms go now** (`exp/graph_prof.py`, layers each replayed alone): layers 38 ms, the start copy 4 ms
+  (x is 19k tokens x 16384 channels = 1.25 GB, copied every frame), read-back 0.2 ms. By layer: the peel layers 12-27
+  ~1.1 ms each (~18 ms; 160 queries x 1176 keys should take far less: the kernels are untuned, few blocks), the
+  torch `inv` heads add ~1-1.5 ms in layers 22-25 and 28-29, layer 39 3.2 ms (17M token-units of pixel MLP, real
+  work), layer 48 2.4 ms (the texture lookup: every query scores every id pattern), the rest under 1 ms.
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what

@@ -238,7 +238,8 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
                 red[tid] = red[tid + s]; ri[tid] = ri[tid + s]; }
             __syncthreads();
         }
-        kl = bidx + (i64)ri[0] * Bmax; n = Bmax;
+        int b = ri[0]; if (b < 0 || b >= G) b = 0;   // a NaN query matches nothing: never index out of range
+        kl = bidx + (i64)b * Bmax; n = Bmax;
     }
     float mx = NEG;
     for (int k = tid; k < n; k += bd) {
