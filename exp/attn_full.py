@@ -23,6 +23,7 @@ import control as ct
 
 SC = 4096.0
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
 LAM = 20.0
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
@@ -102,7 +103,8 @@ def compile_vis(tex=False, control=False):
     therm = [I('t%d' % i) for i in range(2 * W)]
     u = I('u'); v = I('v')
     xone = [I('x%d' % i) for i in range(W)]
-    check = [I('chk%d' % j) for j in range(NW)]                 # starts at zero; peels tick walls off
+    check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
+    checkS = [I('chks%d' % j) for j in range(NW - NL)]          # the same for the sprite list
 
     # ================= wall program (per frame)
     rAx, rAy, rBx, rBy = ax - px, ay - py, bx - px, by - py
@@ -131,14 +133,18 @@ def compile_vis(tex=False, control=False):
         cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw - 2.5, S=100) + \
               c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) - 2.5, S=100)
         fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0 + sbias))
-    key = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)] + [lit(0.0)] * W + [w * -LAM for w in wone]
+    kx = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)]
     # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
-    # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel)
-    isw = I('isw'); key = [c.on(isw, k) for k in key[:W]] + key[W:]
+    # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel). Walls and sprites
+    # are peeled into two lists, side by side in parallel heads: sprites no longer crowd walls out of theirs.
+    isw = I('isw'); onlyw = isw - spr if tex else isw
+    key = [c.on(onlyw, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[:NL]]
+    keyS = [c.on(spr, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[NL:]] if tex else None
     # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
     # (>= 1). An empty peel then takes it decisively instead of a faint blend of every earlier token (garbage, and
     # slow: the engine adds the zero-score keys' share by a cumsum over all of them).
     key[0] = key[0] + 0.5 * isply
+    if tex: keyS[0] = keyS[0] + 0.5 * isply
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
@@ -207,52 +213,75 @@ def compile_vis(tex=False, control=False):
             return texel
 
     # ================= columns: peel the nearest unlisted wall, K times
-    query = therm + check
-    slots = []
-    for k in range(K):
-        # attention normalises the query, and |therm| = sqrt(W): scale beta up by that, or near ties blend (3e6 / sqrt(W)
-        # left score gaps of ~3e-5 at a few logits)
-        out = c.attend(query, key, wone + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W), into=check + [None] * len(payload))
-        p = out[NW:]
-        thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
+    def peel(n, key_, chk, ones):
+        """n entries, nearest first: each attend takes the nearest unlisted token covering this column."""
+        outs = []
+        for k in range(n):
+            # attention normalises the query, and |therm| = sqrt(W): scale beta up by that, or near ties blend (3e6 /
+            # sqrt(W) left score gaps of ~3e-5 at a few logits)
+            out = c.attend(therm + chk, key_, ones + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W),
+                           into=chk + [None] * len(payload))
+            outs.append(out[len(ones):])
+        return outs
+
+    def hit(p):
+        """Inverse depth (raw and clamped), depth, Doom texture u and distance light of an entry in this column."""
         inv = p[11] + c.mul(u, p[12])                                        # inverse depth here (map units / 4096)
+        # depth = 1 / inverse depth. Clamp first: unused slots carry garbage (even negative) inverse depths, and an
+        # unbounded Newton step on those grows to ~1e7 and swamps the ballast that fixes RMSNorm's scale.
+        invc = c.pwl(inv, [0.2, 65536.0], [0.2, 65536.0])              # down to 1/16 map unit away
+        kt = np.geomspace(0.2, 65536.0, 64); t = c.pwl(invc, kt, 1 / kt)
+        for _ in range(2): t = c.mul(t, 2.0 - c.mul(invc, t))
+        f_ = p[16:16 + NF]
+        along = p[13] + c.mul(p[14] + c.mul(u, p[15]), t)                   # hit point, along the wall from A
+        uw = f_[8] + c.mul(f_[9], along * SC)                               # Doom texture u (map units, both sides)
+        # Doom's wall light: 1280 / distance is 0.3125 * inv, at most 23.5 levels (its light scale tops out at 47)
+        dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
+        return inv, invc, t, uw, dl
+
+    def posts(tid, ut, top, invc, n):
+        """The texture column's first n posts as thresholds on v: a run from h0 to h1 below the top covers v from
+        (top - h1 - e) inv up to (top - h0 - e) inv."""
+        po = column_of(tid, ut, tpo[:2 * n], True, iscol)
+        return [c.mul(invc, top - e - h / SC) for h in po]
+
+    slots = []
+    for p in peel(K, key, check, wone[:NL]):
+        thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
+        inv = p[11] + c.mul(u, p[12])
         shade = c.pwl(inv, [0.0, 2.0, 5.0, 10.0, 20.0, 40.0], [0.35, 0.5, 0.68, 0.85, 1.0, 1.0])  # light fades with distance
         if tex:
             f_ = p[16:16 + NF]; q = p[16 + NF:]                             # q: ff, fc, 1/dh x2, see-through thr x4
-            # depth = 1 / inverse depth. Clamp first: unused slots carry garbage (even negative) inverse depths, and an
-            # unbounded Newton step on those grows to ~1e7 and swamps the ballast that fixes RMSNorm's scale.
-            invc = c.pwl(inv, [0.2, 65536.0], [0.2, 65536.0])          # down to 1/16 map unit away
-            kt = np.geomspace(0.2, 65536.0, 64); t = c.pwl(invc, kt, 1 / kt)
-            for _ in range(2): t = c.mul(t, 2.0 - c.mul(invc, t))
-            along = p[13] + c.mul(p[14] + c.mul(u, p[15]), t)               # hit point, along the wall from A
-            uw = f_[8] + c.mul(f_[9], along * SC)                           # Doom texture u (map units, both sides)
-            # Doom's wall light: 1280 / distance is 0.3125 * inv, at most 23.5 levels (its light scale tops out at 47)
-            dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
+            inv, invc, t, uw, dl = hit(p)
             sthr = [q[4 + 2 * h] + c.mul(u, q[5 + 2 * h]) for h in range(2)]  # see-through top / bottom on v
             slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
-                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23] + [inv])
+                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
+            # masked middles: posts (they tile sideways, never up and down)
+            ut_k = wrap(c.mul(f_[20], uw) + 0.01, iscol)
+            slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP)
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
             # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
-            # 33 inverse depth (turned into posts below)
+            # 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
         else:
             lit_walls = [c.mul(shade, z) for z in p[13:19]]
             slots.append(p[:3] + thr + lit_walls + p[19:25])
 
+    sslots = []
     if tex:
-        # see-through entries (sprites, masked middles): fetch the texture column's posts once per column and slot, as
-        # thresholds on v (a run from h0 to h1 below the top covers v from (top - h1 - e) inv up to (top - h0 - e) inv)
-        for k in range(K):
-            S_ = slots[k]; invc_k = c.pwl(S_[33], [0.2, 65536.0], [0.2, 65536.0])
-            ut_k = wrap(c.mul(S_[30], S_[8]) + 0.01, iscol)            # masked middles tile sideways
-            po = column_of(S_[28], ut_k, tpo, True, iscol)
-            S_[33:] = [ut_k] + [c.mul(invc_k, S_[29] - e - h / SC) for h in po]
-            # slot: 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
+        # ---- the sprite list: only what a sprite needs, and its texture u needs no wrap (one copy, 0..64)
+        for p in peel(KS, keyS, checkS, wone[NL:]):
+            f_ = p[16:16 + NF]; inv, invc, t, uw, dl = hit(p)
+            ut_k = c.mul(f_[20], uw) + 0.01
+            sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
+                          posts(f_[17], ut_k, f_[18], invc, MAXP))
+            # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
     colkey = [therm[x] - therm[x + 1] if x + 1 < W else therm[x] for x in range(W)]
-    got = c.attend(xone, colkey, [z for sl in slots for z in sl], ispix * 50.0 - 25.0, beta=1e3)
-    NS = len(slots[0])
+    got = c.attend(xone, colkey, [z for sl in slots + sslots for z in sl], ispix * 50.0 - 25.0, beta=1e3)
+    NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0
     sl = [got[NS * k:NS * k + NS] for k in range(K)]
+    ssl = [got[NS * K + NSS * k:NS * K + NSS * k + NSS] for k in range(len(sslots))]
     blocked, low, high, fl, ce = [], [], [], [], []
     for k in range(K):
         tlo, thi, tfl, tce = sl[k][3:7]
@@ -330,20 +359,41 @@ def compile_vis(tex=False, control=False):
     shade = c.sel(isW, shade_w) + c.sel(isFC, shade_f)
 
     # ================= see-through: masked middle textures and sprites in front of the hit, by their posts
-    # A slot is a candidate when the ray gets through every slot up to and including it, it carries a see-through
-    # texture, and v lies in one of that texture column's posts. The nearest candidate covers everything behind it, so
-    # any number of them can stack up; only the winner fetches a colour.
-    cand = []
+    # A wall-list entry is opaque here when it blocks the ray, or carries a see-through texture with v in one of that
+    # texture column's posts. The first opaque entry is what the ray really meets (a wall or a grate); a sprite shows
+    # when it is in a post and nearer than that. Any number of see-through things stack; only the winner fetches.
+    gpost, stop = [], []
     for k in range(K):
         po = sl[k][34:34 + 2 * MAXP]
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        cand.append(c.cstep(inpost + sl[k][32] - sum(blocked[:k + 1], lit(0.0)) - 1.5, S=100))
-    sfirst = [c.cstep(cand[k] - 2.0 * sum(cand[:k], lit(0.0)) - 0.5, S=100) for k in range(K)]
-    sp = lambda idx: pick(sfirst, idx)
-    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (sp(i) for i in (7, 33, 28, 29, 31, 21))
+        gpost.append(c.cstep(inpost + sl[k][32] - 1.5, S=100))
+        stop.append(blocked[k] + gpost[-1])
+    firstany = [c.cstep((stop[k] if k < K - 1 else lit(1.0)) - 2.0 * sum(stop[:k], lit(0.0)) - 0.5, S=100) for k in range(K)]
+    t_stop = pick(firstany, 7)                                 # depth of the first opaque wall-list entry
+    gfirst = [c.cstep(firstany[k] + gpost[k] - blocked[k] - 1.5, S=100) for k in range(K)]   # ... when it is a grate
+    gp = lambda idx: pick(gfirst, idx)
+    anyg = sum(gfirst, lit(0.0))
+
+    def nearer_than(t_far, t_near):
+        # a thing standing on a wall line counts as a hair (2e-5) nearer, as in the peel. The step must be sharp, so
+        # clamp the difference first (clamp1: one op): a step fed ~64 * 1e6 rounds to garbage in fp32
+        return c.cstep(c.clamp1((t_far - t_near + 2e-5) * 1e3), S=1e3)
+    # sprites: in a post, and nearer than what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
+    # never by floors)
+    cs = []
+    for k in range(len(ssl)):
+        po = ssl[k][7:]
+        inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
+        cs.append(c.cstep(inpost + ssl[k][5] + nearer_than(t_stop, ssl[k][0]) - 2.5, S=100))
+    sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
+    spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
+    sw_ = sum(sfirst, lit(0.0))                                # a sprite wins
+    gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
+    twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
+    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
     vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
     tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
-    opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)   # and the texel agrees (edges)
+    opaque = c.cstep(gw_ + sw_ + tex_s[3] - 1.5, S=100)              # and the texel agrees (edges)
     colour = [c.mul(shade, texel[i]) for i in range(3)]
     colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
     if hud:

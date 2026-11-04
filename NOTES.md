@@ -256,7 +256,19 @@ two monsters already fails), brains later, possibly after the speed pass. Checkp
      visible keys (no boolean-mask syncs), and products below 2e6 key x value elements use a dense matmul (no
      nonzero() sync; deterministic). Attention 263 -> 159 ms. `exp/head_time.py` times every head.
    - Result: 279 -> 303 ms a frame at 160x100 (411 before the two fixes). Snap: tie noise only; movement unchanged.
-3. **A separate sprite list** in its own head.
+3. **A separate sprite list (DONE):** walls and sprites are peeled into two lists (`K` walls, `KS` = 8 sprites, env
+   `KS`), side by side as parallel heads; sprite slots carry only what a sprite needs (depth, light, texture id, top,
+   scale, present, u, posts; no wrap: a sprite's u is 0..64). Per pixel: the first wall-list entry that is opaque
+   here (blocks, or a grate post) is what the ray meets; a sprite shows when it is in a post and nearer than that
+   (Doom clips sprites by wall silhouettes, not floors); otherwise the grate if that entry was one. One colour fetch.
+   With sprites out of the wall list, the far room seen through the start view's grid now fits in K and draws
+   (black rectangles before). 55 -> 58 layers, 303 -> 351 ms (16 more heads at ~2.5 ms of engine overhead each).
+   - **fp32 lesson, again:** a depth compare needs a sharp step (S = 1e6, a 2e-5 hair decides). With "no grate" as
+     depth 64 it saw 6.4e7 and read 0 (no sprites drawn). Clamping as an *expression* did not help: expressions are
+     lazy, so the step computed 1e6 * d - 1e6 * relu(...) inside its own gate (6e7 - 6e7). The clamp must be its own
+     op (`clamp1`, whose output is a channel) before the sharp step. Rule: **a sharp step's input must be a small
+     materialised value, not a lazy difference of large ones.** ranges.py should be taught this (open).
+   - Decision (for review): sprites need up to 10 posts too (ELECA0, the tall lamp), so both lists use `MAXP`.
 4. Monsters: state tokens, 8 rotations, walking.
 
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP
