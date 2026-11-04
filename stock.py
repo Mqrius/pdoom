@@ -99,6 +99,26 @@ def build_attn(c, kb=1e5, lazy=None):
                     for p_ in lay.parameters(): p_.zero_()
                 fill([(i, lay)])
             model._fill = make
+
+            def sparse(i):
+                """Layer i's weights as non-zeros, never dense: what fill() writes, as {(row, col): value} per matrix
+                (Engine reads these instead of scanning dense matrices: ~30 s at full res). Per head: q, g (its one
+                gate row: every row of the dense gate is the same), k, v, o, and q_norm's value; the MLP as the
+                compiler's sparse matrices; gain: the layer norms' value."""
+                L = i + 1; out = dict(gain=gain, heads=None, mlp=c.mats.get(L))
+                if L in attn_at:
+                    bmax = max(at['beta'] for at in attn_at[L]); heads = []
+                    for at in attn_at[L]:
+                        q = {(R0 + r, ch): co for r, e in enumerate(at['query']) for ch, co in e.items()}
+                        k = {(R0 + r, ch): co for r, e in enumerate(at['key']) for ch, co in e.items()}
+                        k[(D - 1, 0)] = kb * (bmax / at['beta']) / B
+                        v = {(r, ch): co for r, e in enumerate(at['value']) for ch, co in e.items()}
+                        o = {(ch, r): 1.0 for r, ch in enumerate(at['chans'])}
+                        g = {(0, ch): co for ch, co in at['gate'].items()}
+                        heads.append(dict(q=q, k=k, v=v, o=o, g=g, qn=bmax * kb / D ** 0.5 - 1.0))
+                    out['heads'] = heads
+                return out
+            model._sparse = sparse
             return model
         model = m.Qwen3_5TextModel(cfg).float().eval()
         for p in model.parameters(): p.zero_()

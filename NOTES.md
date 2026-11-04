@@ -1063,7 +1063,27 @@ below the best (every other weight is exactly 0 in fp32; the margin record comes
 are not that sharp take the dense path (at full res: 9 rows); (2) score blocks of <= 2^28 entries (a 4 GB block beside
 the residual spilled into system memory: 40 s -> 17 s for the main fetch); and no causal mask where no key comes after
 a query (prefix keys). snap.py cmp at 160x100: 0 of 16,000 pixels differ in 3 views. Sampling pixels in the probe
-was rejected (quiet bugs: keys only unsampled pixels see would be dropped). Next lever: the 37 s engine setup.
+was rejected (quiet bugs: keys only unsampled pixels see would be dropped).
+**Engine setup 42 s -> 13 s** (full res; `exp/setup_prof.py`): 31 s were a dense round trip, the compiler's sparse
+attention specs written into dense D x 16k matrices by stock.fill and scanned back by Engine (nonzero, unique). Now
+`stock.build_attn` also gives a sparse view per layer (`model._sparse(i)`: what fill writes, as {(row, col): value})
+and Engine builds its heads from it (`Sparse.coo`, values rounded to float32, row-major order as nonzero gives them);
+the MLP from the compiler's sparse matrices. `exp/setup_check.py`: identical to the dense read, entry for entry and in
+order; snap.py cmp: 0 pixels differ. The stock model is unchanged (the "runs in plain transformers" check).
+**Planning now:** full res ~13 + 35 + 20 + 7 s (~1.3 min, from ~6); 160x100 plans in ~37 s.
+
+### Open from the owner's playtest (2026-11-04, after imps fight back)
+- **Imps don't collide with solid things** (barrels, pillars, lamps: the player's movement tests them, the movers' line
+  tests do not: `lw` excludes the thing copies), nor with each other. They walk through grates (possibly the same
+  cause, or a grate line not flagged blocking: check) and won't walk onto the "beds" in the start area.
+- **An imp keeps its starting sector's floor** (no sector change on crossing a line): its step / dropoff test uses
+  the wrong floor after it changes sectors. Likely the "beds" (if they are raised floors) and possibly the next item.
+- **Imps sometimes phase through walls.** Not reproduced yet: write a test that walks imps around and flags any
+  move that crosses a one-sided line.
+- **Bullets stop at fireballs.** The shot hits whatever the crosshair pixel shows; Doom's hitscan passes through
+  everything not MF_SHOOTABLE (fireballs, corpses, decorations). Fix: the crosshair pixel picks the nearest shootable
+  sprite behind any non-shootable ones (a shootable flag per sprite: live imps; barrels later). Only the crosshair
+  pixel computes it (per-row planned outputs).
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what

@@ -16,6 +16,7 @@ The one convention it relies on: channel 0 is the same for every token (the comp
 reads nothing else is the same constant for every token.
 """
 import os, time, torch
+import numpy as np
 import torch.nn.functional as F
 from progress import log
 
@@ -517,6 +518,19 @@ class Sparse:
         if norm is not None: s.v = s.v * (1.0 + norm[s.c].to(dtype))
         s._index()
 
+    @staticmethod
+    def coo(d, n_out, n_in, norm=None, dtype=torch.float32, device='cuda'):
+        """From {(row, col): value} (stock.build_attn's sparse view): the same object Sparse(dense) makes, entries in
+        nonzero()'s row-major order, values rounded to float32 as the dense weights hold them."""
+        t = Sparse.__new__(Sparse)
+        items = sorted((rc, v) for rc, v in d.items() if np.float32(v) != 0)
+        r = torch.tensor([rc[0] for rc, _ in items], dtype=torch.long, device=device)
+        c_ = torch.tensor([rc[1] for rc, _ in items], dtype=torch.long, device=device)
+        t.r, t.c, t.n_out = r, c_, n_out
+        t.v = torch.tensor([v for _, v in items], dtype=torch.float32, device=device).to(dtype)
+        if norm is not None: t.v = t.v * (1.0 + norm[t.c].to(dtype))
+        t._index(); return t
+
     def _index(s):
         s.rows, s.rpos = torch.unique(s.r, return_inverse=True)    # output rows in use, and each weight's slot
         s.cols = torch.unique(s.c)
@@ -550,9 +564,16 @@ class Engine:
         s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}; s._rst = None; s._buf = None; s._hard = set()
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
+            sparse = getattr(model, '_sparse', None)              # (and its sparse view: no dense round trip)
             for i, lay in enumerate(model.layers):
+                if sparse is not None:
+                    if i % 10 == 0: log(f'engine: reading layer {i} of {len(model.layers)} (sparse)')
+                    t0 = _pt(); s.layers.append(s._layer_sparse(sparse(i), cfg, lay.block_type, dtype)); _pt(('setup', 'sparse'), t0)
+                    continue
                 if i % 10 == 0: log(f'engine: reading layer {i} of {len(model.layers)}')
+                t0 = _pt()
                 if fill: fill(i)
+                t0 = _pt(('setup', 'fill'), t0)
                 inn, post = lay.input_layernorm.weight.detach().float(), lay.post_attention_layernorm.weight.detach().float()
                 L = dict()
                 if lay.block_type == 'full_attention':
@@ -577,7 +598,7 @@ class Engine:
                         om = torch.isin(os_.c, vs.rows)                              # o weights on dims v can fill
                         Hd['ov'] = (os_.rpos[om], os_.v[om], torch.searchsorted(vs.rows, os_.c[om]))   # masked once, here
                         heads.append(Hd)
-                    L.update(kind='attn', heads=heads)
+                    L.update(kind='attn', heads=heads); t0 = _pt(('setup', 'heads'), t0)
                 else:
                     la = lay.linear_attn
                     used = any(p.any() for p in (la.in_proj_qkv.weight, la.in_proj_z.weight, la.out_proj.weight))
@@ -585,11 +606,47 @@ class Engine:
                     L.update(kind='none')
                 m = lay.mlp
                 L.update(gp=SP(m.gate_proj.weight, post), up=SP(m.up_proj.weight, post), dn=SP(m.down_proj.weight))
+                t0 = _pt(('setup', 'mlp'), t0)
                 s.layers.append(L)
                 if fill:
                     for k_ in ('qn', 'kn'):                           # keep these (views), then free the layer
                         for Hd in L.get('heads', []): Hd[k_] = Hd[k_].clone()
                     lay.to_empty(device='meta')
+
+    def _layer_sparse(s, Lw, cfg, kind, dtype):
+        """One layer from stock.build_attn's sparse view: the same heads and MLP as reading the dense layer."""
+        dev = 'cuda'; H, M = s.H, cfg.intermediate_size
+        norm = torch.full((H,), Lw['gain'], dtype=torch.float32, device=dev)
+        SPc = lambda d, n_out, n_in, nrm=None: Sparse.coo(d, n_out, n_in, nrm, dtype, dev)
+        L = dict()
+        if kind == 'full_attention':
+            D = cfg.head_dim; heads = []
+            for hw in Lw['heads']:
+                if not any(np.float32(v_) != 0 for v_ in hw['v'].values()) or not hw['o']: continue
+                kvar = {rc: v_ for rc, v_ in hw['k'].items() if rc[1] != 0}   # the key minus its constant part
+                Hd = dict(D=D, q=SPc(hw['q'], D, H, norm), g=SPc(hw['g'], 1, H, norm),
+                          ginv=torch.zeros(D, dtype=torch.long, device=dev), k=SPc(hw['k'], D, H, norm),
+                          kvar=SPc(kvar, D, H, norm), v=SPc(hw['v'], D, H, norm), o=SPc(hw['o'], H, D),
+                          qn=torch.full((D,), np.float32(hw['qn']), dtype=torch.float32, device=dev).to(dtype),
+                          kn=torch.zeros(D, dtype=dtype, device=dev))
+                qs, ks, vs, os_ = Hd['q'], Hd['k'], Hd['v'], Hd['o']
+                common = qs.rows[torch.isin(qs.rows, ks.rows)]
+                Hd['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
+                om = torch.isin(os_.c, vs.rows)
+                Hd['ov'] = (os_.rpos[om], os_.v[om], torch.searchsorted(vs.rows, os_.c[om]))
+                heads.append(Hd)
+            L.update(kind='attn', heads=heads)
+        else: L.update(kind='none')
+        def mat(t, n_out, nrm=None):                           # the compiler's sparse matrix (row-major once coalesced)
+            if t is None: return SPc({}, n_out, 0, nrm)
+            t = t.to_sparse_coo().coalesce(); ix = t.indices().to(dev); vv = t.values().to(dev).float()
+            keep = vv != 0; r_ = Sparse.__new__(Sparse)
+            r_.r, r_.c, r_.n_out = ix[0][keep], ix[1][keep], n_out; r_.v = vv[keep].to(dtype)
+            if nrm is not None: r_.v = r_.v * (1.0 + nrm[r_.c].to(dtype))
+            r_._index(); return r_
+        G, U, Dn = Lw['mlp'] if Lw['mlp'] is not None else (None, None, None)
+        L.update(gp=mat(G, M, norm), up=mat(U, M, norm), dn=mat(Dn, H))
+        return L
 
     def _scale(s, ss):
         if s._sc is not None: return s._sc                         # constant norm (see plan)
