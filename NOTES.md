@@ -840,6 +840,25 @@ wall/floor edges (id 114.5: an unrelated third texture).
 - Bigger differences real Doom shows: texture resolution (ours 64x64 downsampled; open thread "native resolution"),
   and a taller vertical scale (partly ViZDoom/ZDoom's aspect correction, which vanilla Doom does not do).
 
+### 128x128 textures, Doom's floor rule, channel budget (2026-11-04)
+- Textures stored at 128x128 (`TS`, texdata; `TS=64` to compare): E1M1 uses 114 wall textures, mostly 64x128 (47) and
+  128x128 (37); at 64x64 most lost half their vertical detail. Next to real Doom ours now looks very close. 160x100:
+  17 -> 19 ms a frame. Flats (native 64x64) and the status bar/weapon coordinates scale by TS/64. One lamp sprite has
+  16 opaque runs in a column at 128: the smallest gaps are closed down to MAXP = 10.
+- Texel shift 0.5 -> 0.001 (owner: with robust tiebreakers, is the half-texel shift still needed?): seams, columns and
+  blocks are hard picks (or derived from one), so only the row step inside a block needs a tie rule, and 0.001 is
+  Doom's own floor rule. See-through runs (posts) now take the shift from texdata.HALF: they had kept the old +0.01
+  and sat half a row off the fetched texels (a dark fringe under grate bars and sprite parts).
+- Peel score capped below the taken penalty (closer than ~3.6 units all score the same) instead of dropping close
+  lines: walls you stand next to render again; only lines through the eye (1 unit, beside the segment) are dropped.
+- **Channel budget:** at 320 wide K = 16 uses 15981 of 16384 channels; K = 17 doubles the width (32768: twice the
+  buffer, 8.8 GB, and planning overflowed: a 33M-GiB allocation, to fix). 160x100 has room up to K = 24 (~265
+  channels and 2 layers per slot). The compiler never reuses a channel: liveness-based reuse (clear a dead value by
+  writing its negative, one unit) is the general fix, and gameplay will need the room too.
+- Open: the far black box through a grate (16 slots run out: needs K > 16, so channel reuse); an edge-on diagonal
+  step edge (line 553) drew a dotted stripe at one pose; a black band at a floor/wall boundary (owner: hunt later);
+  optional texture filtering (owner's idea: the row ladder with a ramp one texel wide is vertical filtering for free).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

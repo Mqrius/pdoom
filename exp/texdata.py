@@ -6,7 +6,9 @@ import numpy as np
 TS = int(__import__('os').environ.get('TS', 128))   # stored texture size: 128 keeps E1M1's walls (mostly 64x128 and
                                                     # 128x128) whole; 64 halved them (TS=64 to compare)
 MAXP = 10          # most opaque runs in one see-through texture column (grates); more: the smallest gaps are closed
-HALF = 0.5         # texture coordinates are sampled half a texel on (attn_full: round, not floor); posts must agree
+HALF = 1e-3        # texture coordinates are sampled this far on, so an exact whole number takes the upper texel (Doom's
+                   # floor); posts must agree. It was 0.5 (round) while seams and blocks were soft decisions; with hard
+                   # picks and decide-once-derive, only the row step inside a block needs a tie rule, and this is it
 NF = 23            # fields per wall side (see the end of build)
 
 # Doom thing type -> (sprite lump, hangs from the ceiling with this height, fullbright). Monsters stand still, frame A

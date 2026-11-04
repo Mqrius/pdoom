@@ -14,7 +14,7 @@ paths = snaps[-1:] if not args or args == ['last'] else snaps if args == ['all']
 D = [dict(np.load(p, allow_pickle=False)) for p in paths]
 d0 = D[0]
 assert all(int(d['W']) == int(d0['W']) and int(d['H']) == int(d0['H']) and bool(d['imp']) == bool(d0['imp']) for d in D)
-sys.argv = [sys.argv[0], str(int(d0['W'])), str(int(d0['H'])), str(int(d0['K']))]
+sys.argv = [sys.argv[0], str(int(d0['W'])), str(int(d0['H'])), os.environ.get('K', str(int(d0['K'])))]   # K=n: another list depth
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import attn_full as af
 from compiler import B as BALL
