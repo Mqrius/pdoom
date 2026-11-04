@@ -628,7 +628,9 @@ class Engine:
         if getattr(s, '_graph', None) is not None and s.roles is not None and shape == s._gshape:
             for g in s._graph: g.replay()
         else:
-            for li in range(len(s.layers)): s.layer(x, ss, li)
+            for li in range(len(s.layers)):
+                if s._rec is not None and li % 5 == 0: log(f'probe: layer {li} of {len(s.layers)}')
+                s.layer(x, ss, li)
         if raw: o = x if out_chans is None else x[:, torch.as_tensor(out_chans, device=x.device)]
         else:
             sc = s._scale(ss)[:, None]
@@ -726,8 +728,12 @@ class Engine:
                 nums.append((p[:, :, None] * vv[ti]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
                 continue
             if s._rec is not None:                                     # probe: each query's margin over the runner-up
-                t2 = sco.topk(min(2, sco.shape[1]), 1).values if sco.shape[1] else None
-                gap = (t2[:, 0] - t2[:, 1]) if t2 is not None and t2.shape[1] == 2 else torch.full((len(oq),), float('inf'), device=sco.device)
+                if sco.shape[1] >= 2:                                  # (a tie between keys with the same value is no
+                    t2 = sco.topk(2, 1)                                # tie for the answer: it counts as clear)
+                    gap = t2.values[:, 0] - t2.values[:, 1]
+                    same = (vv[t2.indices[:, 0]] == vv[t2.indices[:, 1]]).all(1)
+                    gap = torch.where(same, torch.full_like(gap, float('inf')), gap)
+                else: gap = torch.full((len(oq),), float('inf'), device=sco.device)
                 s._rec[key].setdefault('gap', []).append(gap)
             if hard:                                                   # planned hard pick: the one best key (on an exact
                 best = sco.max(1, keepdim=True).values                 # tie the lowest position), no blend
@@ -897,15 +903,17 @@ class Engine:
             b = s.bank[key]; m_ = torch.isin(b['pos'], vi[vi < 0])
             s._pre[key] = (b['k'][m_], b['v'][m_], vi[vi >= 0])
         log('plan: lookups'); s._bucket = {}; s.lookups = {}
-        # Hard picks: heads where >= 99% of the probe's queries have one clear winner (beats the runner-up by > 5 in the
-        # exponent, a weight above 99.3%, and the zero-score keys) return exactly that key's value, on an
+        # Hard picks: heads where >= 99% of the probe's queries have one winner (beats the runner-up at all, > 1e-3 in the
+        # exponent, or ties only with keys of the same value; and beats the zero-score keys) return exactly its value, on an
         # exact tie the lowest position. Same result where the softmax was decisive; where it was not (a query on a
         # boundary: two walls at a corner, two texture periods at a seam) one real answer instead of a blend of two.
         # Heads that average on purpose (tied winners for most queries) stay softmax.
         s._hard = set()
         for key, r in rec.items():
             if 'gap' not in r or r.get('inv', True) or len(r['open']) == 0: continue
-            gap = torch.cat(r['gap']); clear = (gap > 5.0) & (r['m'] >= 104.0); f_ = float(clear.float().mean())
+            # (heads that average on purpose tie exactly, between different values; a nearest-column lookup's runner-up
+            # can be close but is behind: with 128-texel textures a margin of 5 turned the main texture fetch soft)
+            gap = torch.cat(r['gap']); clear = (gap > 1e-3) & (r['m'] >= 104.0); f_ = float(clear.float().mean())
             if f_ >= 0.99: s._hard.add(key)
             elif len(r['open']) > 100: log(f'plan: head {key} stays soft: {100 * f_:.1f}% of {len(r["open"])} queries clear')
         log(f'plan: {len(s._hard)} of {sum(len(r["open"]) > 0 for r in rec.values())} heads pick hard')

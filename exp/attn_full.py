@@ -157,11 +157,12 @@ def _compile_vis(tex=False, control=False):
     # Doom; here its side test is a coin flip and its 1/dist garbage, so it claimed columns as the nearest wall (black
     # bands, warped textures beside them). Lines within 1 map unit cover no column.
     if tex:
-        # ... but only beside the segment: within 1 unit of its line *and* level with it (between its ends, +- 8). The
-        # line's distance alone also dropped far walls seen nearly edge-on (their line passes close to the eye).
+        # ... but only beside the segment: within 1 unit of its line *and* between its ends. The line's distance alone
+        # also dropped far walls seen nearly edge-on (their line passes close to the eye); a margin past the ends (it was
+        # 8) dropped a pillar's other face when standing against its corner.
         a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
         wlen = I('wlen') + boff - aoff                         # its length (sprites: their width, per rotation frame)
-        beside = c.step(a0 + 8.0 / SC) - c.step(a0 - wlen - 8.0 / SC)
+        beside = c.step(a0) - c.step(a0 - wlen)
         seen = 1.0 - c.sel(1.0 - c.step(ad - 1.0 / SC), beside)
     else: seen = c.step(ad - 1.0 / SC)
     # Back faces: a one-sided line seen from its left (its missing side: Doom's front is the right) is never drawn, as in
