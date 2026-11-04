@@ -92,8 +92,10 @@ def _compile_vis(tex=False, control=False):
             # ---- the movers' thinkers (exp/thinker.py; monsters and their fireballs): Doom's state table row and
             # tics left, one tic on; the state picks the frame shown. Imps: A_Look (entering a stand row) wakes it
             # when the player is within MWAKE on both axes (a stand-in for sight and sound); A_Chase (entering a walk
-            # row) steps (monster_stage) or, when its movecount is out, attacks (Doom's A_Chase + P_CheckMissileRange,
-            # minus sight): within melee range always, else when P_Random() >= min(200, distance - 64); A_TroopAttack
+            # row) steps (monster_stage) or, when its movecount is out and it sees the player, attacks (Doom's A_Chase +
+            # P_CheckMissileRange): within melee range always, else when P_Random() >= min(200, distance - 64). Waking
+            # (A_Look): it sees the player in its front half (or within melee range), or hears a shot within MWAKE on
+            # both axes. Sight comes from last tic's line test (monster_stage, msee); A_TroopAttack
             # scratches or throws a fireball (monster_stage). A fireball flies while in its flying rows.
             mst, mtics = c.input('mst', (0.0, float(len(thk.STATES) - 1))), c.input('mtics', (-1.0, 10.0))
             isball = ct.inp(c, 'isball'); isimp = ismon - isball
@@ -109,10 +111,15 @@ def _compile_vis(tex=False, control=False):
             dd = c.relu(dist - 64.0); dd = dd - c.relu(dd - 200.0)
             mcnt = ct.inp(c, 'mcnt'); out_ = c.cstep(0.5 - mcnt, S=100)       # movecount ran out
             info = thk.MOBJ[3001]; A_ = {}
+            # last tic's sight of the player (monster_stage's line copies; copied back as msee)
+            msee = ct.inp(c, 'msee')
+            front = c.cstep(c.mul(mca, dxp) + c.mul(msa, dyp), S=100)   # in its front half (A_Look's 180 degrees)
+            heard = c.cstep(near + ct.inp(c, 'xlight') - 1.5, S=100)    # a shot nearby (P_NoiseAlert, roughly)
+            wakes = c.cstep(c.cstep(msee + c.cstep(front + melee - 0.5, S=100) - 1.5, S=100) + heard - 0.5, S=100)
             def jumps(T):
                 A_['chase'] = thk.action(c, T['act'], 'chase')
-                A_['att'] = c.cstep(A_['chase'] + c.on(isimp, out_) + c.cstep(melee + c.cstep(rr['v'] - dd + 1e-3, S=100) - 0.5, S=100) - 2.5, S=100)
-                return [(c.cstep(thk.action(c, T['act'], 'look') + near + isimp - 2.5, S=100), float(thk.SID[info['see']])),
+                A_['att'] = c.cstep(A_['chase'] + c.on(isimp, out_) + msee + c.cstep(melee + c.cstep(rr['v'] - dd + 1e-3, S=100) - 0.5, S=100) - 3.5, S=100)
+                return [(c.cstep(thk.action(c, T['act'], 'look') + wakes + isimp - 2.5, S=100), float(thk.SID[info['see']])),
                         (A_['att'], float(thk.SID[info['missile']]))]
             T = thk.step(c, ismon, mst, mtics, jumps)
             if not control: c.output('nmst', T['st']); c.output('nmtics', T['tics'])   # (else: damage first, monster_stage)
@@ -608,10 +615,10 @@ def monster_stage(c, mfloor):
     priv = []
     for m in range(NM):
         for cx, cy in cands: priv += [c.on(mone[m], MX + cx), c.on(mone[m], MY + cy)]
-        priv.append(c.on(mone[m], mz))
+        priv += [c.on(mone[m], mz), c.on(mone[m], MX), c.on(mone[m], MY)]
     # ---- on the line copies: every mover's proposals (one equal-weight read), each box tested against this line
     got = c.attend([lcopy], [ismon], priv, lcopy * 50.0 - 25.0, beta=1e3, share=float(NM))
-    got = [g * float(NM) for g in got]
+    got = [g * float(NM) for g in got]; NP = 9                 # per mover: 3 proposals, its floor, its position
     L = {k: I(k) for k in ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop',
                            'lbot', 'lff', 'lbf', 'lw')}
     dz = L['lff'] - L['lbf']; gap = L['ltop'] - L['lbot']
@@ -621,9 +628,9 @@ def monster_stage(c, mfloor):
     for m in range(NM):
         ball = m >= NI; r_ = BR if ball else MR
         lrm = L['lr'] * (r_ / ct.R)                           # half the box's extent across the line
-        zm = got[7 * m + 6]; row = []
+        zm = got[NP * m + 6]; row = []
         for j in range(1 if ball else 3):
-            qx, qy = got[7 * m + 2 * j], got[7 * m + 2 * j + 1]
+            qx, qy = got[NP * m + 2 * j], got[NP * m + 2 * j + 1]
             sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
             bb = [gt(qx + r_ - L['lx0']), gt(L['lx1'] - qx + r_), gt(qy + r_ - L['ly0']), gt(L['ly1'] - qy + r_)]
             tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
@@ -633,6 +640,22 @@ def monster_stage(c, mfloor):
                 hit = OR(wall, gt(L['lbot'] - zm - 24.0, EH))
             row.append(AND(tch, hit))
         blk.append(row * 3 if ball else row)
+    # sight (Doom's P_CheckSight, simplified): the segment from imp m's eye (z + 42) to the player's (z + 41) crosses
+    # this line, and the line is one-sided or closed, or its opening lies wholly above or below both eyes. Masked
+    # middles (grates) do not block sight. In units of 64 map units (the cross products stay small on every token).
+    PX64, PY64, PZ = I('px') * (SC / 64.0), I('py') * (SC / 64.0), I('pz')
+    ax64, ay64, bx64, by64 = L['lax'] / 64.0, L['lay'] / 64.0, I('lbx') / 64.0, I('lby') / 64.0
+    side = lambda ox, oy, dx_, dy_, qx_, qy_: c.mul(dx_, qy_ - oy) - c.mul(dy_, qx_ - ox)   # > 0: q left of o + t d
+    XOR = lambda a_, b_: OR(AND(a_, 1.0 - b_), AND(b_, 1.0 - a_))
+    sblk = []
+    for m in range(NI):
+        mx, my, zm = got[NP * m + 7] / 64.0, got[NP * m + 8] / 64.0, got[NP * m + 6]
+        sM = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my)); sP = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64))
+        sA = gt(side(mx, my, PX64 - mx, PY64 - my, ax64, ay64)); sB = gt(side(mx, my, PX64 - mx, PY64 - my, bx64, by64))
+        eM, eP = zm + 42.0, PZ + 41.0
+        lo_e = eM - c.relu(eM - eP); hi_e = eM + c.relu(eP - eM)
+        shut = OR(1.0 - L['l2s'], gt(-gap, EH), gt(lo_e - L['ltop'], EH), gt(L['lbot'] - hi_e, EH))
+        sblk.append(AND(XOR(sM, sP), XOR(sA, sB), shut, L['lw']))
     # ---- one decision token per mover: its own state by id, and per proposal "does any copy block it?" (a blocking
     # copy scores 2, the token's own key 1: three heads side by side)
     isdec = sum(mdq[1:], mdq[0]); isbd = I('isbdec')
@@ -646,6 +669,8 @@ def monster_stage(c, mfloor):
         key = [c.on(lcopy, blk[m][j]) * 2.0 + mdq[m] for m in range(NM)]
         bj.append(c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100))
     ok0 = 1.0 - bj[0]; ok1 = AND(bj[0], 1.0 - bj[1]); ok2 = AND(bj[0], bj[1], 1.0 - bj[2])
+    key = [c.on(lcopy, sblk[m]) * 2.0 + mdq[m] if m < NI else mdq[m] for m in range(NM)]
+    see = 1.0 - c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100)
     prnd = I('prnd'); mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))   # which mover
     wrap = lambda r: r - 256.0 * c.cstep(r - 255.5, S=100)
     roll = lambda off, f: thk.read(c, 'rnd', wrap(prnd + off + mi), isdec, [f])[f]
@@ -701,6 +726,7 @@ def monster_stage(c, mfloor):
     c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
     c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
     c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), omcnt)); c.output('nmz', pick(bz, lit(0.0)))
+    c.output('nmsee', pick(lit(0.0), see))                    # (an imp's sight of the player, used next tic)
     for j in range(3): c.output('dbg_mb%d' % j, bj[j])
     c.output('dbg_dsum', dsum)
     # what hurts the player this tic (summed on the player's last token): a scratch or a fireball's hit, from where
@@ -784,10 +810,10 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
         ('shot', 'player', dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd', fst='nfst', ftics='nftics',
                                 wtid='nwtid', xlight='nxlight')),
         ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0')),
-        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', ax='nmx', bx='nmx',
+        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', msee='nmsee', ax='nmx', bx='nmx',
                                 ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
-         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz'}
+         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'msee'}
 
 
 class Feedback:
