@@ -95,7 +95,8 @@ def _bucketed(qq, kq, vv, bk, scale):
     return torch.cat(nums), torch.cat(dens), torch.cat(ms)
 
 
-FUSE = __import__('os').environ.get('FUSE', '1') != '0'   # planned fp32 frames: a layer's MLP as two HIP kernels
+FUSE = __import__('os').environ.get('FUSE', '1')    # planned fp32 frames as HIP kernels: '0' off, 'mlp' the MLP only
+FUSE = False if FUSE == '0' else FUSE
 _MLP_SRC = r'''
 #define M 9
 typedef long long i64;
@@ -170,6 +171,160 @@ class FusedMLP:
         _kern['out']((s.w2 + B - 1) // B, B, x, x.shape[1], s.meta, s.G, s.w2, s.tok, s.rr, s.rp, s.rj, s.rv, act)
 
 
+_ATT_SRC = r'''
+typedef long long i64;
+#define NEG (-__builtin_huge_valf())
+__device__ float bsum(float v, float* red) {          // block-wide sum (blockDim a power of two)
+    int t = threadIdx.x; __syncthreads(); red[t] = v; __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
+    return red[0];
+}
+__device__ float bmax(float v, float* red) {
+    int t = threadIdx.x; __syncthreads(); red[t] = v; __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (t < s) red[t] = fmaxf(red[t], red[t + s]); __syncthreads(); }
+    return red[0];
+}
+// rows of a projection (CSR over all rows; rows[m]: the m-th compact row) of token row xr, times the norm scale s
+__device__ float proj(const float* xr, float s, int r, const int* p, const int* c, const float* v) {
+    float a = 0.0f; for (int j = p[r]; j < p[r + 1]; j++) a += v[j] * xr[c[j]]; return a * s;
+}
+// one block per token: n compact rows of a projection, RMS-normalised over the head dim D and weighted by w
+__device__ void normed(const float* xr, float s, int n, const int* rows, const int* p, const int* c, const float* v,
+                       const float* w, float D, float eps, float* out, float* red) {
+    float ss = 0.0f;
+    for (int m = threadIdx.x; m < n; m += blockDim.x) { float a = proj(xr, s, rows[m], p, c, v); out[m] = a; ss += a * a; }
+    float f = rsqrtf(bsum(ss, red) / D + eps);
+    for (int m = threadIdx.x; m < n; m += blockDim.x) out[m] = out[m] * f * w[m];
+}
+// queries: the normalised query and the sigmoid gate per value dim
+extern "C" __global__ void att_q(const float* x, int H, const float* sc, const int* tok, float D, float eps,
+        int nq, const int* qr, const int* qp, const int* qc, const float* qv, const float* qw,
+        int nv, const int* gr, const int* gp, const int* gc, const float* gv, float* Q, float* Gt) {
+    __shared__ float red[256];
+    int i = blockIdx.x, t = tok[i]; const float* xr = x + (i64)t * H; float s = sc[t];
+    normed(xr, s, nq, qr, qp, qc, qv, qw, D, eps, Q + (i64)i * nq, red);
+    for (int j = threadIdx.x; j < nv; j += blockDim.x) Gt[(i64)i * nv + j] = 1.0f / (1.0f + expf(-proj(xr, s, gr[j], gp, gc, gv)));
+}
+// keys: the normalised key and the value (rows after the cached prefix's)
+extern "C" __global__ void att_kv(const float* x, int H, const float* sc, const int* tok, float D, float eps,
+        int nk, const int* kr, const int* kp, const int* kc, const float* kv, const float* kw,
+        int nv, const int* vr, const int* vp, const int* vc, const float* vv, float* K, float* V) {
+    __shared__ float red[256];
+    int i = blockIdx.x, t = tok[i]; const float* xr = x + (i64)t * H; float s = sc[t];
+    normed(xr, s, nk, kr, kp, kc, kv, kw, D, eps, K + (i64)i * nk, red);
+    for (int j = threadIdx.x; j < nv; j += blockDim.x) V[(i64)i * nv + j] = proj(xr, s, vr[j], vp, vc, vv);
+}
+// one block per query: scores over every visible key (or, for a lookup, the best id pattern's bucket), causal mask,
+// softmax with the zero-score keys' count in the denominator, gate, and the output projection added to the residual
+extern "C" __global__ void att_out(float* x, int H, const int* tok, const float* Q, int nq, const float* Gt, int nv,
+        const float* K, int nkd, const float* V, int nk, const int* vpos, const int* qi, const int* ki, int nm, float scale,
+        int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const float* cnt,
+        int nor, const int* orow, const int* op, const int* oj, const float* ov) {
+    extern __shared__ float sh[];
+    int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x;
+    float* red = sh; float* q = red + bd; float* o = q + nq; float* p = o + nv; int* ri = (int*)(p + (G ? Bmax : nk));
+    for (int m = tid; m < nq; m += bd) q[m] = Q[(i64)i * nq + m];
+    __syncthreads();
+    const int* kl = 0; int n = nk;
+    if (G) {                                           // a lookup: the best-scoring id pattern (lowest index on ties)
+        float best = NEG; int bi = 0x7fffffff;
+        for (int g = tid; g < G; g += bd) {
+            float a = 0.0f; for (int s = 0; s < nS; s++) a += q[qi[S[s]]] * Pt[(i64)g * nS + s];
+            if (a > best) { best = a; bi = g; }
+        }
+        red[tid] = best; ri[tid] = bi; __syncthreads();
+        for (int s = bd / 2; s > 0; s >>= 1) {
+            if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && ri[tid + s] < ri[tid]))) {
+                red[tid] = red[tid + s]; ri[tid] = ri[tid + s]; }
+            __syncthreads();
+        }
+        kl = bidx + (i64)ri[0] * Bmax; n = Bmax;
+    }
+    float mx = NEG;
+    for (int k = tid; k < n; k += bd) {
+        int kk = kl ? kl[k] : k; float s = NEG;
+        if (kk < nk && vpos[kk] <= t) {
+            float a = 0.0f; const float* kr = K + (i64)kk * nkd;
+            for (int m = 0; m < nm; m++) a += q[qi[m]] * kr[ki[m]];
+            s = a * scale;
+        }
+        p[k] = s; mx = fmaxf(mx, s);
+    }
+    float M = fmaxf(bmax(mx, red), 0.0f), d = 0.0f;
+    for (int k = tid; k < n; k += bd) { float e = expf(p[k] - M); p[k] = e; d += e; }
+    float den = bsum(d, red) + expf(-M) * cnt[i];
+    for (int j = tid; j < nv; j += bd) {
+        float a = 0.0f;
+        for (int k = 0; k < n; k++) if (p[k] != 0.0f) a += p[k] * V[(i64)(kl ? kl[k] : k) * nv + j];
+        o[j] = a / den * Gt[(i64)i * nv + j];
+    }
+    __syncthreads();
+    for (int r = tid; r < nor; r += bd) {
+        float a = 0.0f; for (int j = op[r]; j < op[r + 1]; j++) a += ov[j] * o[oj[j]];
+        x[(i64)t * H + orow[r]] += a;
+    }
+}
+'''
+
+
+class FusedHead:
+    """One planned attention head as three kernel launches (instead of ~72 ops): queries and gates, the frame's
+    keys and values (after the cached prefix's, copied in once), then scores, softmax, gate and output projection.
+    The softmax is over every visible key (or the lookup's bucket), the stock function, not the top-k shortcut."""
+    BD = 128
+
+    def __init__(s, eng, L, key, dev):
+        if 'att_q' not in _kern:
+            import hipk
+            for n in ('att_q', 'att_kv', 'att_out'): _kern[n] = hipk.Kernel(_ATT_SRC, n)
+        open_, last, cand, vi, inv_ = eng.roles[key]
+        pre = eng._pre.get(key)
+        qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
+        s.D, s.eps = float(L['D']), float(eng.eps)
+        f32 = lambda a: a.float().contiguous(); i32 = lambda a: a.int().contiguous()
+        s.tok = i32(open_); s.nq = len(open_)
+        s.q = (len(qs.rows), i32(qs.rows), *_csr(qs), f32(1.0 + L['qn'][qs.rows]))
+        s.g = (len(vs.rows), i32(L['ginv'][vs.rows]), *_csr(L['g']))
+        s.kf = i32(vi if pre is None else pre[2]); nP = 0 if pre is None else len(pre[0])
+        s.k = (len(ks.rows), i32(ks.rows), *_csr(ks), f32(1.0 + L['kn'][ks.rows]))
+        s.v = (len(vs.rows), i32(vs.rows), *_csr(vs))
+        nkd, nvd, nk = len(ks.rows), len(vs.rows), nP + len(s.kf)
+        s.K = torch.zeros(nk, nkd, device=dev); s.V = torch.zeros(nk, nvd, device=dev)
+        if nP: s.K[:nP] = pre[0]; s.V[:nP] = pre[1]
+        s.Kf, s.Vf = s.K[nP:], s.V[nP:]
+        s.Q = torch.zeros(s.nq, len(qs.rows), device=dev); s.Gt = torch.zeros(s.nq, nvd, device=dev)
+        qi, ki = L['qk']
+        s.att = (nkd, s.V, nk, i32(vi), i32(qi), i32(ki), len(qi), float(L['D'] ** -0.5))
+        bk = eng._bucket.get(key)
+        if bk is not None: s.bk = (len(bk['P']), len(bk['S']), i32(bk['S']), f32(bk['P']), i32(bk['bidx']), bk['Bmax'])
+        else: s.bk = (0, 0, s.tok, s.Q, s.tok, 0)                   # (unused pointers)
+        s.cnt = f32(eng._invis(key, last, vi, open_)[1])
+        orp, ov_, opos = L['ov']; oo = torch.argsort(orp, stable=True)
+        optr = torch.zeros(len(o.rows) + 1, dtype=torch.int32, device=dev)
+        optr[1:] = torch.cumsum(torch.bincount(orp, minlength=len(o.rows)), 0)
+        s.o = (len(o.rows), i32(o.rows), optr, i32(opos[oo]), f32(ov_[oo]))
+        n = bk['Bmax'] if bk is not None else nk
+        s.shared = 4 * (s.BD * 2 + len(qs.rows) + nvd + n)
+
+    @staticmethod
+    def fits(eng, L, key):
+        """Planned heads whose zero-score keys' values don't matter, with few keys or a lookup (shared memory)."""
+        open_, last, cand, vi, inv_ = eng.roles[key]
+        if len(open_) == 0 or inv_ or vi is None: return False
+        bk = eng._bucket.get(key); n = bk['Bmax'] if bk is not None else len(vi)
+        return n <= 6144
+
+    def prep(s, x, sc):
+        """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""
+        H, BD = x.shape[1], s.BD
+        if s.nq: _kern['att_q'](s.nq, BD, x, H, sc, s.tok, s.D, s.eps, *s.q, *s.g, s.Q, s.Gt)
+        if len(s.kf): _kern['att_kv'](len(s.kf), BD, x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.Kf, s.Vf)
+
+    def __call__(s, x):
+        _kern['att_out'](s.nq, s.BD, x, x.shape[1], s.tok, s.Q, s.q[0], s.Gt, s.g[0], s.K, *s.att, *s.bk, s.cnt, *s.o,
+                     shared=s.shared)
+
+
 class Sparse:
     """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
     def __init__(s, w, norm=None, dtype=torch.float32):
@@ -208,7 +363,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
-        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None
+        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -338,7 +493,12 @@ class Engine:
     def _attn(s, x, ss, L, li):
         """Every head reads the residual from before the layer: all outputs first, then the writes."""
         sc = s._scale(ss)
-        outs = [s._head(x, sc, Hd, (li, h)) for h, Hd in enumerate(L['heads'])]
+        fh = [s._fhead.get((li, h)) if s.roles is not None else None for h in range(len(L['heads']))]
+        for f in fh:                                                    # fused heads read first, then all write
+            if f is not None: f.prep(x, sc)
+        outs = [s._head(x, sc, Hd, (li, h)) for h, Hd in enumerate(L['heads']) if fh[h] is None]
+        for f in fh:
+            if f is not None: f(x)
         for o in outs:
             if o is not None: s._write(x, ss, *o)
 
@@ -577,6 +737,9 @@ class Engine:
                 parts = [(sel, p[li]) for sel, p in s.groups if li in p]
                 if parts: s._fmlp[li] = FusedMLP(s.layers[li], parts, dev)
             s._act = torch.empty(max([f.w1 for f in s._fmlp.values()] + [1]), dtype=s.dt, device=dev)
+            s._fhead = {key: FusedHead(s, s.layers[key[0]]['heads'][key[1]], key, dev) for key in s.roles
+                        if FUSE != 'mlp' and FusedHead.fits(s, s.layers[key[0]]['heads'][key[1]], key)}
+        else: s._fhead = {}
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
         return summary

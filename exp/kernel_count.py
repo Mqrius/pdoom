@@ -44,3 +44,22 @@ print(f'total {A + M} ops a frame: attention {A}, MLP {M} ({len(eng.groups)} tok
 print('by op:', ', '.join(f'{k.split(".")[-1]} {v}' for k, v in tot.most_common(20)))
 sizes = sorted(((sel.stop - sel.start) if isinstance(sel, slice) else len(sel), len(p)) for sel, p in eng.groups)
 print('groups (tokens, layers with units):', sizes)
+
+# attention by head: path, size, ops, and time (each head alone, synchronised: an upper bound)
+import time
+print('\nlayer head  queries  keys  path        ops   ms')
+tp = collections.Counter(); xs, ss = eng.start(x); sc = eng._scale(ss)
+for li, L in enumerate(eng.layers):
+    for h, Hd in enumerate(L.get('heads', [])):
+        op, last, cand, vi, inv_ = eng.roles[(li, h)]
+        if len(op) == 0: continue
+        nk = len(vi); bk = (li, h) in eng._bucket
+        path = 'lookup' if bk else 'topk' if nk > 256 and not inv_ else 'dense' if nk * Hd['v'].rows.numel() <= 2e6 else 'sparse'
+        if inv_: path += '+inv'
+        with Count() as ch: eng._head(xs, sc, Hd, (li, h))
+        torch.cuda.synchronize(); t = time.perf_counter()
+        for _ in range(3): eng._head(xs, sc, Hd, (li, h))
+        torch.cuda.synchronize(); ms = 1000 * (time.perf_counter() - t) / 3
+        n = sum(ch.ops.values()); tp[path] += n
+        print(f'{li:5d} {h:4d} {len(op):8d} {nk:6d}  {path:10s} {n:4d} {ms:5.2f}')
+print('ops by path', dict(tp))

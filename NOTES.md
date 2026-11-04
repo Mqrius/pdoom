@@ -707,6 +707,22 @@ correct; fewer kernels per layer) as a cheap measure of what fusion would buy; (
 reciprocals through the key norm, speculate-then-select); (3) then fused kernels by hand (hiprtc) or a move to
 Linux/WSL2 ROCm for `torch.compile` + Triton. Long term: column tokens instead of pixel tokens.
 
+### Fused kernels (2026-11-04, after the compact): 117 -> 41 ms a frame at 160x100 (graphs)
+`exp/kernel_count.py` counted a planned frame: 12.6k GPU ops (~9 us each: launch-bound), 6.2k MLP (~19 ops per token
+group per layer, up to 13 groups) and 6.4k attention (~72 ops per head, even for a 10-query head). `hipk.py` runs
+hiprtc-compiled kernels on torch's stream (graphs capture them). Both are generic engine code, same weights:
+- **FusedMLP:** a layer's MLP over all its token groups as two launches: every (token, unit) silu(gate) * up, then
+  every (token, written channel) sum of the down projection added to x (one thread per element: no races).
+  114 -> 58 ms.
+- **FusedHead:** a head as three launches: queries + gates (normalised, one block per query), the frame's keys and
+  values (written after the cached prefix's, copied in once at plan time), then scores over every visible key or the
+  lookup's bucket (best id pattern), causal mask, softmax with the zero-score count, gate, o-projection into x. All
+  heads of a layer read before any writes. Softmax over all keys (stock), not the top-k shortcut. 77 of 82 heads;
+  the 4 `inv` heads (zero-score values matter) and over-6144-key non-lookups stay on torch. 58 -> 41 ms.
+- Checked with `exp/fuse_test.py` (torch vs fused, probe view and a turned/moved view): state exact, 0.04-0.07%
+  tie pixels. `FUSE=0` turns it off, `FUSE=mlp` fuses the MLP only. fp32 planned frames with constant norm only.
+- Next: per-layer timing of what's left (graph_prof), the inv heads, one launch per layer for all heads.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
