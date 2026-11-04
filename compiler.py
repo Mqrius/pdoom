@@ -65,7 +65,9 @@ class Circuit:
         s.MAXH = 16; s.att_at = {}; s.rd = {}           # rd: channel -> last layer whose MLP or attention reads it
 
     def input(s, name, rng=None):
-        """rng: what the host may put there, for ranges.py: (lo, hi), or a list of exact values ([0, 1] for a flag)."""
+        """rng: what the host may put there, for ranges.py: (lo, hi), or a list of exact values ([0, 1] for a flag).
+        Each name once: a second call would make a new channel that the host never fills (it reads zeros)."""
+        if name in s.inputs: raise ValueError(f'input {name!r} declared twice: keep the first one\'s expression')
         c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; s.op[c] = ('input ' + name, '')
         if rng is not None: s.declared[name] = rng
         return E({c: 1.0})

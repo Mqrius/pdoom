@@ -811,7 +811,17 @@ wall/floor edges (id 114.5: an unrelated third texture).
   sharp, which opens mixed precision later (16-bit for lookups, scores, texels; geometry stays fp32: positions to
   ~4000 have a step of 4 in fp16, and the 2^44 ballast exceeds its range).
 - **Network:** a hit is clamped onto the wall it belongs to (`wlen` input, sprites: their width).
-- Still open: blended surface ids at wall/floor edges (pick one surface's whole id instead); a far black spot where
+- **Third round:** back faces: a one-sided line seen from behind covers no column (Doom never draws it; at a corner it
+  could tie with the front wall and draw its missing side: full-height dotted columns). Texture tokens return their
+  block number and the row is taken within the block the (hard) lookup picked: pixel centres sample half-integers when
+  1 texel ~ 1 pixel, so with the half-texel shift they sat on block edges again (owner's objection, borne out).
+  Compiler: `input()` refuses a name twice (a second call made a new channel the host never filled: the block number
+  read zeros and smeared every texture into 8-row bands until found).
+- Fused vs torch now differ on ~7% of pixels on the probe view: near-ties between neighbouring texture columns pick
+  differently (scores summed in another order); each is one clean texel. Frame 17 -> 21 ms at 160x100 (the row now
+  waits for the fetch: one more layer): to profile.
+- Open: a dark floor sliver below a far corner (a two-sided line through the corner, edge-on; the corner's depth
+  differs slightly through each wall: Doom's own "sparkles" are this kind); Still open: blended surface ids at wall/floor edges (pick one surface's whole id instead); a far black spot where
   the 16-slot wall list runs out (and holds one wall twice: to check); a 1-column texel streak at an edge-on corner
   wall (possibly real Doom behaviour: compare with ViZDoom).
 

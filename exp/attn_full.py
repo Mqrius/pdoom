@@ -159,6 +159,10 @@ def _compile_vis(tex=False, control=False):
     # player's radius: only step edges are hit). Not closer: 1/dist must stay bounded (as the table below clamps it),
     # or that wall's huge score dominates its normalised key and its ordering against other walls breaks.
     seen = c.step(ad - 1.0 / SC)
+    # Back faces: a one-sided line seen from its left (its missing side: Doom's front is the right) is never drawn, as in
+    # Doom. Behind the walls in front of it this did not matter, except in the column through a corner where it meets
+    # a front-facing wall at the same depth: it could win there and draw its missing side (a full-height dotted column).
+    seen = seen - c.sel(left, os)
     kn = np.geomspace(1 / SC, 2.0, 48); r = c.pwl(ad, kn, 1 / kn)
     for _ in range(2): r = c.mul(r, 2.0 - c.mul(ad, r))        # Newton steps for 1 / |dist|
     sr = c.mul(2.0 * left - 1.0, r)
@@ -233,6 +237,7 @@ def _compile_vis(tex=False, control=False):
         tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
                      I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
         txl = [I('tx%d' % i) for i in range(3 * RB)]; tal = [I('ta%d' % i) for i in range(RB)]   # one block's rows
+        tbn = I('tbn')                                             # the block's number (an input is made once: I() makes a new channel per call)
         tblk = {a: [I('%sb%d' % (pf, i)) for i in range(NBLK)] for a, pf in ((False, 't'), (True, 's'))}
         tpo = [I('tp%d' % i) for i in range(2 * MAXP)]           # see-through columns: posts (start, end) x MAXP
 
@@ -263,9 +268,12 @@ def _compile_vis(tex=False, control=False):
             # two blocks' one-hots and fetched garbage (white texels on dark walls)
             Bs = [lit(1.0)] + [c.cstep(v_t - RB * k - 0.005, S=3e4) for k in range(1, NBLK)] + [lit(0.0)]
             oh_blk = [Bs[k] - Bs[k + 1] for k in range(NBLK)]
-            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix if who is None else who, oh_blk)
+            colv = column_of(tid, u_t, txl + (tal if alpha else []) + [tbn], alpha, ispix if who is None else who, oh_blk)
             rows = [colv[3 * r:3 * r + 3] + ([colv[3 * RB + r]] if alpha else []) for r in range(RB)]
-            rr = v_t - RB * sum(Bs[1:NBLK], lit(0.0))             # the row within the block
+            # the row within the block the lookup picked (each token returns its block number): decided once. On an
+            # exact tie (v on a block edge: 1 texel per pixel puts pixel centres there) the lookup takes one block and
+            # the row follows it: the texel next to the edge on either side, never a row from neither block
+            rr = v_t - RB * colv[-1]
             # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
             # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
             texel = list(rows[0])
@@ -653,6 +661,7 @@ def prefix_inputs(c):
         ti = np.repeat(ids_[pf], 64 * NBLK); cc = np.tile(np.repeat(np.arange(64), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * 64)
         for i in range(16): put(rows, '%sh%d' % (pf, i), ti // 16 == i); put(rows, '%sl%d' % (pf, i), ti % 16 == i)
         for i in range(NBLK): put(rows, '%sb%d' % (pf, i), bb == i)
+        put(rows, 'tbn', bb)                                       # the block's number (fetch returns it)
         k1, k2 = 2 * (cc + 0.5), -(cc + 0.5) ** 2
         put(rows, pf + 'k1', k1); put(rows, pf + 'k2', k2); put(rows, pf + 'kpad', pad(3 * 100.0 ** 2 + k1 ** 2 + k2 ** 2))
         sub_ = txs[ids_[pf]]                                       # T, rows, cols, rgba
