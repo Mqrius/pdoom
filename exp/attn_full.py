@@ -155,10 +155,12 @@ def _compile_vis(tex=False, control=False):
     ad = c.relu(dist) + c.relu(-dist)
     # A line through the eye (a step's edge the player stands on: |dist| ~ 0) is seen edge-on and draws nothing, as in
     # Doom; here its side test is a coin flip and its 1/dist garbage, so it claimed columns as the nearest wall (black
-    # bands, warped textures beside them). Lines within 1 map unit cover no column (solid walls stay >= 16 away, the
-    # player's radius: only step edges are hit). Not closer: 1/dist must stay bounded (as the table below clamps it),
-    # or that wall's huge score dominates its normalised key and its ordering against other walls breaks.
-    seen = c.step(ad - 1.0 / SC)
+    # bands, warped textures beside them). Lines within 8 map units cover no column: solid walls stay >= 16 away (the
+    # player's radius), and the lines you can stand that close to are step edges (<= 24 high), far below the view's
+    # bottom from eye height at that distance (and door frames far above its top). It also bounds a wall's peel score
+    # (1 + 1.41 * 4096 / (8 * 64) ~ 12) below the "taken" penalty LAM = 20: a step edge 2 units away scored ~31 and was
+    # picked again after it was taken (one wall twice in a list, and the list ran out early: a far black spot).
+    seen = c.step(ad - 8.0 / SC)
     # Back faces: a one-sided line seen from its left (its missing side: Doom's front is the right) is never drawn, as in
     # Doom. Behind the walls in front of it this did not matter, except in the column through a corner where it meets
     # a front-facing wall at the same depth: it could win there and draw its missing side (a full-height dotted column).

@@ -5,7 +5,8 @@ pixel's debug outputs (texture id, texture coordinates, ...; +name adds an outpu
 (every debug output), <snap>_trace.png (a zoomed crop per mark: shown | fp32 | float64 | where they differ, then the
 frame's fp32-vs-float64 difference map); a short summary is printed. All snapshots must share W, H, K and IMP.
 F64=0: fp32 only (much faster at full res); the reference is then the frame as shown when the snapshot was taken
-(after a fix: what changed)."""
+(after a fix: what changed). REAL=1: also real Doom (ViZDoom, exp/real_at.py) at the snapshot's pose rounded to
+whole units and degrees (where Doom can put the player), and ours at exactly that pose: <snap>_real.png."""
 import sys, os, glob, numpy as np, torch
 args = [a for a in sys.argv[1:] if not a.startswith('+')]; extra = [a[1:] for a in sys.argv[1:] if a.startswith('+')]
 snaps = sorted(glob.glob('exp/snaps/snap_2*.npz'))
@@ -47,7 +48,8 @@ for dt in ((torch.float32, torch.float64) if F64 else (torch.float32,)) if not o
         log(f'{dt}: frame {i + 1} of {len(D)}')
         xx.copy_(frame(d).to(dt)); o = eng(xx, OC)[lay['pix']:lay['pix'] + npix]
         out[dt].append((o[:, 1:] * (BALL / o[:, :1])).double().cpu().numpy().reshape(af.HT, af.W, -1))
-    del eng, xx; torch.cuda.empty_cache()
+    if dt == torch.float32 and os.environ.get('REAL'): eng32, x32 = eng, xx
+    else: del eng, xx; torch.cuda.empty_cache()
 if F64: torch.save(dict(paths=paths + extra, out=out), CACHE)
 else:                                                       # the reference: the frame as shown (no debug values)
     out[torch.float64] = [np.concatenate([d['img'] / 255.0, np.full(o.shape[:2] + (o.shape[2] - 3,), np.nan)], -1)
@@ -92,4 +94,24 @@ for p, d, f32, f64 in zip(paths, D, out[torch.float32], out[torch.float64]):
     for i, (mx, my) in enumerate(marks):
         dr.rectangle([mx * zf - 3, y0 + my * zf - 3, mx * zf + zf + 2, y0 + my * zf + zf + 2], outline=(255, 0, 255))
     im.save(p[:-4] + '_trace.png')
+if os.environ.get('REAL'):                                  # real Doom at the (rounded) pose, and ours at the same pose
+    from real_at import real_frame
+    for p, d in zip(paths, D):
+        x = frame(d); pl = int(d['pl']); I_ = lambda k: c.inputs[k]
+        a0 = np.degrees(np.arctan2(float(x[pl, I_('sa')]), float(x[pl, I_('ca')])))
+        log(f'real Doom for {os.path.basename(p)}')
+        real, (rx, ry, rz, ra) = real_frame(float(x[pl, I_('px')]) * af.SC, float(x[pl, I_('py')]) * af.SC, a0)
+        for k, val in (('px', rx / af.SC), ('py', ry / af.SC), ('e', rz / af.SC), ('ca', np.cos(np.radians(ra))), ('sa', np.sin(np.radians(ra)))):
+            x[pl, I_(k)] = val
+        x32.copy_(x.to(torch.float32)); o = eng32(x32, OC)[lay['pix']:lay['pix'] + npix]
+        ours = img((o[:, 1:] * (BALL / o[:, :1])).double().cpu().numpy().reshape(af.HT, af.W, -1))
+        full = np.kron(np.concatenate([ours, np.zeros((af.HT, 4, 3), np.uint8), real], 1), np.ones((2, 2, 1), np.uint8))
+        Z, R = 8, 12; crops = []
+        for mx, my in [tuple(m) for m in d['marks']]:
+            ys, xs = slice(max(0, my - R), my + R + 1), slice(max(0, mx - R), mx + R + 1)
+            crops.append(np.concatenate([np.kron(ours[ys, xs], np.ones((Z, Z, 1), np.uint8)), np.zeros((Z * (ys.stop - ys.start), 8, 3), np.uint8),
+                                         np.kron(real[ys, xs], np.ones((Z, Z, 1), np.uint8))], 1))
+        rows_ = [full] + crops; Wd = max(r_.shape[1] for r_ in rows_)
+        Image.fromarray(np.concatenate([np.pad(r_, ((0, 6), (0, Wd - r_.shape[1]), (0, 0))) for r_ in rows_], 0)).save(p[:-4] + '_real.png')
+        print(f'{os.path.basename(p)}: real Doom at ({rx:.0f}, {ry:.0f}), eye {rz:.0f}, facing {ra:.1f} (snapshot {a0:.2f}) -> {p[:-4]}_real.png', flush=True)
 print('-> exp/snaps/*_trace.png, *_trace.txt')

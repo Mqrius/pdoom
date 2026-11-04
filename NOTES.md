@@ -825,6 +825,21 @@ wall/floor edges (id 114.5: an unrelated third texture).
   the 16-slot wall list runs out (and holds one wall twice: to check); a 1-column texel streak at an edge-on corner
   wall (possibly real Doom behaviour: compare with ViZDoom).
 
+### Real Doom as the referee (2026-11-04)
+- ViZDoom 1.3.2 here ignores every turn input (delta and binary buttons, turn180; moving works): `exp/real_at.py`
+  sets the pose where Doom does, a patch WAD whose E1M1 player 1 start has the position and facing (whole units and
+  degrees). `REAL=1 snap_trace.py` adds `<snap>_real.png`: ours at exactly that rounded pose next to real Doom, plus
+  crops at the marks.
+- Findings: the far black spot was real (real Doom shows a wall): a step edge 2 units away scored ~31 in the peel,
+  above the "taken" penalty (20), and was listed twice; the list ran out. Lines within 8 map units now cover no
+  column (score bound ~12; such lines are off-screen from eye height anyway). Wall/floor edges: per-slot surface tests
+  now sharp (clamp1, S 1e6): one surface, not an averaged id. Solid walls win corner depth ties (bias 1e-5).
+- Several glitches do not reproduce at the rounded pose in either renderer (that pose-sensitive): the corner floor
+  sliver, the black pixel in a trim band, the "shearing". The doorway corner column is absent in real Doom (it was a
+  glitch: the back-face fix, likely).
+- Bigger differences real Doom shows: texture resolution (ours 64x64 downsampled; open thread "native resolution"),
+  and a taller vertical scale (partly ViZDoom/ZDoom's aspect correction, which vanilla Doom does not do).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
