@@ -10,7 +10,7 @@ Program:
   columns: K peels; each attends to the nearest crossed wall not yet on the checklist, then evaluates thresholds.
   pixels:  read their column's list, test each slot, take the first slot that stops the ray.
 """
-import sys, time, numpy as np, torch
+import sys, os, time, numpy as np, torch
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 from compiler import Circuit, lit, E, B as BALL
 from stock import build_attn
@@ -22,6 +22,12 @@ from texdata import NF, MAXP, TS
 import control as ct
 
 SC = 4096.0
+# Texture coordinates are sampled half a texel on: round to the nearest texel instead of Doom's floor. Doom's geometry is
+# whole numbers, so hits land exactly on texel edges all the time, and every texel decision (the 64 wrap's seam, the
+# 8-row block, the row) has its boundary there: with this shift those values sit mid-texel, half a texel from any
+# boundary (fp32 errors are ~0.02). The cost: textures shift by half a texel. (It was + 1/100: within fp32's error,
+# so seam ties still fetched a column from mid-texture: "panel gaps".)
+HALF = 0.5
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
@@ -32,7 +38,7 @@ mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
 
 
-def compile_vis(tex=False, control=False):
+def _compile_vis(tex=False, control=False):
     c = Circuit()
     I = c.input
     # Doom's colormaps: level = startmap - distance term, clamped to 0..31; level l is about 1 - l/32 as bright
@@ -147,6 +153,12 @@ def compile_vis(tex=False, control=False):
     ccw = left        # = B counter-clockwise from A seen from the camera: cross(A-P, B-P) = |AB| * dist, but dist
                       # stays well clear of the step's soft zone even for short walls, where the cross product does not
     ad = c.relu(dist) + c.relu(-dist)
+    # A line through the eye (a step's edge the player stands on: |dist| ~ 0) is seen edge-on and draws nothing, as in
+    # Doom; here its side test is a coin flip and its 1/dist garbage, so it claimed columns as the nearest wall (black
+    # bands, warped textures beside them). Lines within 1 map unit cover no column (solid walls stay >= 16 away, the
+    # player's radius: only step edges are hit). Not closer: 1/dist must stay bounded (as the table below clamps it),
+    # or that wall's huge score dominates its normalised key and its ordering against other walls breaks.
+    seen = c.step(ad - 1.0 / SC)
     kn = np.geomspace(1 / SC, 2.0, 48); r = c.pwl(ad, kn, 1 / kn)
     for _ in range(2): r = c.mul(r, 2.0 - c.mul(ad, r))        # Newton steps for 1 / |dist|
     sr = c.mul(2.0 * left - 1.0, r)
@@ -161,8 +173,8 @@ def compile_vis(tex=False, control=False):
     sbias = spr * 2e-5 if tex else 0.0
     for x in range(W):
         cA, cB = pA + ucol[x] * qA, pB + ucol[x] * qB
-        cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw - 2.5, S=100) + \
-              c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) - 2.5, S=100)
+        cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
+              c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
         fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0 + sbias))
     kx = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)]
     # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
@@ -208,8 +220,11 @@ def compile_vis(tex=False, control=False):
         QC = 100.0                                                 # a constant query part keeps |q| steady
         def wrap(t_, who=None):
             who = ispix if who is None else who
-            nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], who * 50.0 - 25.0, beta=1e5)[0]
-            return t_ - nn * 64.0
+            # beta: at a seam (t a multiple of 64) two periods tie; at 1e5 the blend reached ~0.2 texels either side
+            # and gave a column from mid-texture ("panel gaps"); 3e6 narrows it to ~0.01. The result is kept in its own
+            # channel (small, 0..64): sharp steps on it stay exact in fp32.
+            nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], who * 50.0 - 25.0, beta=3e6)[0]
+            return c.buf(t_ - nn * 64.0)
         # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
         # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
         tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
@@ -241,7 +256,9 @@ def compile_vis(tex=False, control=False):
             # the block is picked here: RB - 1 steps instead of 63
             # (a block starts just after its boundary: v exactly on it, as whole-number status-bar coordinates are, keeps
             # the block below, whose last row is the row the step convention below keeps; never half of two blocks)
-            Bs = [lit(1.0)] + [c.cstep(v_t - RB * k - 0.005, S=1000) for k in range(1, NBLK)] + [lit(0.0)]
+            # sharp (S 3e4 on the stored 0..64 coordinate): at S 1000 a pixel within ~0.001 of a block boundary blended
+            # two blocks' one-hots and fetched garbage (white texels on dark walls)
+            Bs = [lit(1.0)] + [c.cstep(v_t - RB * k - 0.005, S=3e4) for k in range(1, NBLK)] + [lit(0.0)]
             oh_blk = [Bs[k] - Bs[k + 1] for k in range(NBLK)]
             colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix if who is None else who, oh_blk)
             rows = [colv[3 * r:3 * r + 3] + ([colv[3 * RB + r]] if alpha else []) for r in range(RB)]
@@ -250,7 +267,7 @@ def compile_vis(tex=False, control=False):
             # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
             texel = list(rows[0])
             for r in range(1, RB):
-                R = c.cstep(rr - r, S=1000)
+                R = c.cstep(rr - r, S=3e4)
                 for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
             return texel
 
@@ -303,7 +320,7 @@ def compile_vis(tex=False, control=False):
             slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
                          [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
             # masked middles: posts (they tile sideways, never up and down)
-            ut_k = wrap(c.mul(f_[20], uw) + 0.01, iscol)
+            ut_k = wrap(c.mul(f_[20], uw) + HALF, iscol)
             slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22])
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
             # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
@@ -317,7 +334,7 @@ def compile_vis(tex=False, control=False):
         # ---- the sprite list: only what a sprite needs, and its texture u needs no wrap (one copy, 0..64)
         for p in peel(KS, keyS, checkS, wone[NL:]):
             f_ = p[16:16 + NF]; inv, invc, t, uw, dl = hit(p)
-            ut_k = c.mul(f_[20], uw) + 0.01
+            ut_k = c.mul(f_[20], uw) + HALF
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
                           posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]))
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP
@@ -377,8 +394,7 @@ def compile_vis(tex=False, control=False):
     tf = c.mul(h_f - e, invv)                                  # distance to the floor or ceiling plane
     dxp, dyp = ca - c.mul(pu, sa), sa + c.mul(pu, ca)
     X, Y = px + c.mul(dxp, tf), py + c.mul(dyp, tf)
-    # + 1/100 texel: hits exactly on a texel edge (common with whole-number cameras) land decisively in one texel
-    ut = c.sel(isW, ut_w) + c.sel(isFC, X * SC) + 0.01; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + 0.01
+    ut = c.sel(isW, ut_w) + c.sel(isFC, X * SC) + HALF; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + HALF
     tid = c.sel(isW, tid_w) + c.sel(isFC, tid_f)
     u_t, v_t = wrap(ut), wrap(vt)
     for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
@@ -437,7 +453,7 @@ def compile_vis(tex=False, control=False):
     gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
     t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
-    vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
+    vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + HALF
     tex_s = fetch(tid_s + (1.0 - gw_ - sw_) * SEE0, ut_s, vt_s, alpha=True)   # (nothing see-through: a real id)
     opaque = c.cstep(gw_ + sw_ + tex_s[3] - 1.5, S=100)              # and the texel agrees (edges)
     colour = [c.mul(shade, texel[i]) for i in range(3)]
@@ -647,6 +663,54 @@ def prefix_inputs(c):
     t_ = lambda a, d: torch.as_tensor(a, dtype=d, device='cuda')
     _pre_in['v'] = (int(P), t_(rows, torch.long), t_(cols, torch.long), t_(vals_, torch.float32))
     return _pre_in['v']
+
+
+# ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
+# file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
+ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'IMP')
+
+
+def _key(*extra):
+    import hashlib
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    h = hashlib.sha1()
+    for f in sorted({os.path.abspath(m.__file__) for m in list(sys.modules.values()) if getattr(m, '__file__', None)}):
+        if f.startswith(root) and '.venv' not in f and f.endswith('.py') and os.path.isfile(f): h.update(f.encode()); h.update(open(f, 'rb').read())
+    spr = [(o.get('x'), o.get('y'), o.get('sec')) for o in tex_data()[3]]
+    h.update(repr((W, HT, K, [(e, os.environ.get(e)) for e in ENVS], spr, extra)).encode())
+    return h.hexdigest()[:16]
+
+
+def _cached(name, key, make, save, load):
+    from progress import log
+    path = os.path.join(CACHE, f'{name}_{key}')
+    if os.path.exists(path):
+        log(f'{name}: loading from the cache'); r = load(path); log(f'{name}: loaded'); return r
+    log(f'{name}: not cached, building'); r = make(); log(f'{name}: built, saving to the cache')
+    os.makedirs(CACHE, exist_ok=True); save(r, path + '.tmp'); os.replace(path + '.tmp', path); log(f'{name}: saved'); return r
+
+
+def compile_vis(tex=False, control=False):
+    """The circuit (cached on disk; see _key)."""
+    import pickle
+    return _cached('circuit', _key('vis', tex, control), lambda: _compile_vis(tex, control),
+                   lambda r, p: pickle.dump(r, open(p, 'wb'), protocol=pickle.HIGHEST_PROTOCOL), lambda p: pickle.load(open(p, 'rb')))
+
+
+def planned(c, x, rows, OC):
+    """engine(c) planned for x (rows, OC as Engine.plan), from the disk cache when the code, settings and x match."""
+    import torch
+    from engine import Engine
+    g = torch.Generator(device='cpu').manual_seed(0)
+    probe = torch.rand(x.shape[1], generator=g, dtype=torch.float64).to(x.device)
+    fp = torch.cat([x[i:i + 4096].double() @ probe for i in range(0, len(x), 4096)]).cpu().numpy()   # a fingerprint of x:
+                                                                       # one number per token (in chunks: x can be 4 GB)
+    import hashlib
+    key = _key('plan', hashlib.sha1(fp.tobytes()).hexdigest(), list(rows), list(OC), x.shape)
+    def make():
+        eng = engine(c); eng.plan(x, rows, OC); return eng
+    return _cached('engine', key, make, lambda e, p: e.save(p), lambda p: Engine.load(p))
 
 
 def engine(c, dtype=None):

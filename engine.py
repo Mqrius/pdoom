@@ -17,6 +17,7 @@ reads nothing else is the same constant for every token.
 """
 import torch
 import torch.nn.functional as F
+from progress import log
 
 GATE_SHUT = -20.0          # sigmoid(-20) = 2e-9: such a token's attention output is dropped
 CHUNK = int(__import__('os').environ.get('CHUNK', 8192))   # tokens per chunk for sparse products
@@ -70,11 +71,17 @@ def _buckets(qq, kq, vv, num, den, mm, scale):
     ps = (qq[:, bk['S']] @ P.T).topk(2, 1).values
     hit = (mm >= 104.0) & (ps[:, 0] - ps[:, 1] > 1e-3 * ps[:, 0].abs())
     ref, got = num / den[:, None], n2 / d2[:, None]
-    err = float(((ref - got).abs().max(1).values / ref.abs().max(1).values.clamp(min=1e-30))[hit].max()) if hit.any() else 0.0
-    info = f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a unique match, max rel. diff {err:.2g}'
-    # a lookup is one where (nearly) every query has a unique match, and all of those reproduce the probe: a head whose
-    # "id" patterns tie for most queries (the peels' one-hot "taken" channels) would otherwise pass vacuously
-    ok = err < 1e-5 and float(hit.float().mean()) >= 0.99
+    errq = (ref - got).abs().max(1).values / ref.abs().max(1).values.clamp(min=1e-30)
+    good = hit & (errq < 1e-5)
+    err = float(errq[hit].max()) if hit.any() else 0.0
+    info = (f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a unique match, '
+            f'{int((hit & ~good).sum())} matched but not reproduced (max rel. diff {err:.2g})')
+    # a lookup is one where >= 99% of all queries have a unique match that reproduces the probe exactly: never vacuous (a
+    # head whose "id" patterns tie for most queries, like the peels' "taken" channels, fails), and one pixel on a texel
+    # block's edge (the full softmax blends two blocks, the lookup takes the better one) no longer turns off the lookup
+    # for 64000 (it did at 320x200: 0.7 fps). But at most 1 in 10000 matched queries may differ: on a 320-query head
+    # (per column) one is a whole wrong column, so there none may.
+    ok = float(good.float().mean()) >= 0.99 and int((hit & ~good).sum()) <= 1e-4 * len(hit)
     return (bk if ok else None), info
 
 
@@ -148,9 +155,7 @@ class Restore:
     """Undo a planned frame's writes in the work buffer (every channel any layer writes, per token group), so the
     next frame needs only its changed input rows copied, not the whole input."""
     def __init__(s, eng, dev):
-        if 'restore' not in _kern:
-            import hipk
-            _kern['restore'] = hipk.Kernel(_RESTORE_SRC, 'restore')
+        _kernels()
         meta, tok, ch = [], [], []; w = nt = nc = 0
         heads = [(eng.roles[k][0], eng.layers[k[0]]['heads'][k[1]]['o'].rows) for k in eng.roles if len(eng.roles[k][0])]
         for sel, plans in eng.groups:
@@ -176,13 +181,20 @@ def _csr(sp):
     return ptr, sp.c[o].int(), sp.v[o].contiguous()
 
 
+def _kernels():
+    """Compile the fused kernels once per process (hiprtc; compiled code is not kept in a saved engine)."""
+    if _kern: return
+    import hipk
+    _kern['act'], _kern['out'] = hipk.Kernel(_MLP_SRC, 'mlp_act'), hipk.Kernel(_MLP_SRC, 'mlp_out')
+    for n in ('att_q', 'att_kv', 'att_out', 'att_iv', 'att_scan'): _kern[n] = hipk.Kernel(_ATT_SRC, n)
+    _kern['restore'] = hipk.Kernel(_RESTORE_SRC, 'restore')
+
+
 class FusedMLP:
     """One layer's MLP over all its planned token groups as two kernel launches (instead of ~19 ops per group):
     every (token, unit) activation, then every (token, written channel) sum of the down projection."""
     def __init__(s, L, parts, dev):
-        if not _kern:
-            import hipk
-            _kern['act'], _kern['out'] = hipk.Kernel(_MLP_SRC, 'mlp_act'), hipk.Kernel(_MLP_SRC, 'mlp_out')
+        _kernels()
         s.g, s.u = _csr(L['gp']), _csr(L['up'])
         meta, tok, ul, rr, cnt, rj, rv = [], [], [], [], [], [], []
         w1 = w2 = nt = nu = nr = 0
@@ -376,9 +388,7 @@ class FusedHead:
     BOM, IDX = None, True       # output kernel's threads for many-query heads (None: by width); the pattern index
 
     def __init__(s, eng, L, key, dev):
-        if 'att_q' not in _kern:
-            import hipk
-            for n in ('att_q', 'att_kv', 'att_out', 'att_iv', 'att_scan'): _kern[n] = hipk.Kernel(_ATT_SRC, n)
+        _kernels()
         open_, last, cand, vi, inv_ = eng.roles[key]
         pre = eng._pre.get(key)
         qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
@@ -487,6 +497,7 @@ class Engine:
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
+                if i % 10 == 0: log(f'engine: reading layer {i} of {len(model.layers)}')
                 if fill: fill(i)
                 inn, post = lay.input_layernorm.weight.detach().float(), lay.post_attention_layernorm.weight.detach().float()
                 L = dict()
@@ -687,7 +698,8 @@ class Engine:
                 p = torch.exp(tv - mm[:, None])
                 nums.append((p[:, :, None] * vv[ti]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
                 continue
-            mm = torch.clamp(sco.max(1).values, min=0.0)
+            # (no visible key in this frame: every key scores 0, the zero-score share below is all there is)
+            mm = torch.clamp(sco.max(1).values, min=0.0) if sco.shape[1] else torch.zeros(len(oq), dtype=sco.dtype, device=sco.device)
             p = torch.exp(sco - mm[:, None])
             if big:                                                    # sharp softmax: almost every weight is exactly 0
                 nz = p.nonzero(as_tuple=True)
@@ -745,7 +757,9 @@ class Engine:
         s._scP = float(torch.rsqrt(ssP[0] / s.H + s.eps))
         o_ = torch.argsort(rows); rows, cols, vals = rows[o_], cols[o_], vals[o_].to(s.dt)
         acc = {}
+        log(f'prefix: {P} tokens')
         for c0 in range(0, P, chunk):
+            if c0 % (8 * chunk) == 0: log(f'prefix: token {c0} of {P}')
             n = min(chunk, P - c0)
             lo, hi = int(torch.searchsorted(rows, c0)), int(torch.searchsorted(rows, c0 + n))
             X = torch.zeros(n, s.H, dtype=s.dt, device=dev); X[rows[lo:hi] - c0, cols[lo:hi]] = vals[lo:hi]
@@ -779,6 +793,7 @@ class Engine:
             s._full, s._N = True, x.shape[0]
             out_rows = [r - prefix for r in out_rows]; x = x[prefix:]
             s.prefix_info = f'{prefix} prefix tokens cached ({nb} key rows)'
+        log(f'plan: probe frame ({x.shape[0]} tokens)')
         s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
         # The compiler's power-of-two ballast makes every token's sum of squares the same constant (other values
         # vanish in it). If the probe frame shows that, start to finish, planned frames use the constant scale and
@@ -806,6 +821,7 @@ class Engine:
         for gi in range(G):
             if uniq[gi, -1]: live[gi, oc] = True
         plans = [dict() for _ in range(G)]
+        log(f'plan: {G} token groups, units per group')
         for li in reversed(range(len(s.layers))):
             L = s.layers[li]
             for gi in range(G):                                        # MLP: units writing a live channel
@@ -843,7 +859,7 @@ class Engine:
             if vi is None or not s.P: continue
             b = s.bank[key]; m_ = torch.isin(b['pos'], vi[vi < 0])
             s._pre[key] = (b['k'][m_], b['v'][m_], vi[vi >= 0])
-        s._bucket = {}; s.lookups = {}
+        log('plan: lookups'); s._bucket = {}; s.lookups = {}
         for key, r in rec.items():                                     # lookups by id: bucket the keys (see _buckets)
             if 'kq' not in r: continue
             D = s.layers[key[0]]['heads'][key[1]]['D']
@@ -860,18 +876,31 @@ class Engine:
             s.groups.append((sel, plans[gi]))
         s._fmlp = None                                                 # planned fp32 frames with a constant norm: the
         if FUSE and s._sc is not None and s.dt == torch.float32 and dev.type == 'cuda':   # MLP as fused kernels
-            s._fmlp = {}
+            log('plan: fused kernels'); s._fmlp = {}
             for li in range(len(s.layers)):
                 parts = [(sel, p[li]) for sel, p in s.groups if li in p]
                 if parts: s._fmlp[li] = FusedMLP(s.layers[li], parts, dev)
             s._act = torch.empty(max([f.w1 for f in s._fmlp.values()] + [1]), dtype=s.dt, device=dev)
             s._fhead = {key: FusedHead(s, s.layers[key[0]]['heads'][key[1]], key, dev) for key in s.roles
                         if FUSE != 'mlp' and FusedHead.fits(s, s.layers[key[0]]['heads'][key[1]], key)}
-            s._rst = Restore(s, dev)
+            s._rst = Restore(s, dev); log('plan: done')
         else: s._fhead = {}; s._rst = None
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
         return summary
+
+    def save(s, path):
+        """The engine (weights, prefix bank, plan, fused-kernel tables) to a file; not the GPU graphs or work buffers."""
+        skip = ('_graph', '_buf', '_ss', '_ss0', '_rec', '_gshape')
+        torch.save({k: v for k, v in s.__dict__.items() if k not in skip}, path)
+
+    @classmethod
+    def load(cls, path):
+        """An engine saved by save(); capture() again for graphs."""
+        e = cls.__new__(cls); e.__dict__.update(torch.load(path, weights_only=False))
+        e._graph, e._buf, e._rec = None, None, None
+        if e._fmlp is not None or e._fhead: _kernels()
+        return e
 
     @torch.no_grad()
     def capture(s, x):
@@ -885,7 +914,7 @@ class Engine:
             for li in range(len(s.layers)): s.layer(xs, ss, li)
         torch.cuda.current_stream().wait_stream(st)
         xs, ss = s.start(x[s.P:] if s._dense_prefix(x) else x)
-        gs, pool = [], None                                            # one graph per layer: a whole frame (tens of
+        log('capture: GPU graphs'); gs, pool = [], None                                            # one graph per layer: a whole frame (tens of
         for li in range(len(s.layers)):                                # thousands of kernels) overflows HIP's stack
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool): s.layer(xs, ss, li)

@@ -778,6 +778,25 @@ First full-res run (fused, dirty rows): 65 ms (torch graphs: 728 ms), state exac
   cluster on floor/wall edge rows and the status bar (positions exactly on texel edges). Suspect for "panel gaps":
   the mod-64 wrap's soft step at texture seams gives an in-between coordinate (a column from mid-texture).
 
+### Rendering fixes from the first snapshots (2026-11-04)
+Eight snapshots at 320x200, traced (`snap_trace.py`): three causes.
+- **Texel boundaries (panel gaps at seams, white specks at 8-row block edges):** Doom's geometry is whole numbers, so
+  texture coordinates land exactly on texel edges constantly, and every texel decision (64 wrap, block, row) had
+  its boundary there; a +0.01 nudge was within fp32's error (~0.02). Fix: sample half a texel on (`HALF`, round
+  instead of floor): those values sit mid-texel, half a texel from any boundary. Plus sharper steps for chance
+  near-misses: the wrap's period attention beta 1e5 -> 3e6 with its result buffered, block and row steps S 1e3 ->
+  3e4 on that small stored value. Owner's idea behind it: a clean tie rule beats sharpening everywhere.
+- **Lines through the eye (black bands, warped textures beside them):** standing on a step's edge (0.01 units from
+  its line) made that line's side test a coin flip and its 1/dist garbage; it claimed columns as the nearest wall.
+  Lines within 1 map unit cover no column (Doom: edge-on, not drawn). Not closer: extending 1/dist below 1 unit
+  made close walls' scores dominate their normalised keys and broke depth ordering everywhere (tried, reverted).
+- Engine: lookups are kept when >= 99% of all queries reproduce exactly and at most 1 in 10000 matched queries
+  differ (one tie pixel had switched off the 64000-pixel texture lookup: 0.7 fps; on per-column heads one bad query
+  is a whole column, so there none may). A head with no visible key in the probe no longer crashes.
+- Tools: a disk cache (`.cache/`, keyed on source hashes, settings, sprites and the probe frame) for the circuit and
+  the planned engine: start-up 53 -> 9 s at 160x100. `progress.py`: timestamped stage lines to the terminal and
+  `logs/progress.log`. Stopping a background job leaves the venv's child python running: kill the process tree.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

@@ -13,15 +13,15 @@ sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
 from engine import Engine
 from compiler import B as BALL
+from progress import log
 
 SENS = 0.004                                                # radians of turn per pixel of mouse movement
 if os.environ.get('IMP'):                                   # IMP=1: an imp stands in front of the start
     spr = af.tex_data()[3]; i_ = next(j for j, o in enumerate(spr) if 'mon' in o); S_ = af.lv.m['S']
     spr[i_]['x'], spr[i_]['y'] = -300.0, 256.0; sec_ = af.lv.sector_at(-300.0, 256.0)
     spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
-print('compiling (about a minute)...', flush=True)
+log(f'play_live {af.W}x{af.HT}: compiling, building, planning (about a minute; seconds when cached in .cache/)')
 c = af.compile_vis(tex=True, control=True)
-eng = af.engine(c)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
@@ -29,10 +29,10 @@ MOUT = ['nmawake', 'nmtic', 'nmx', 'nmy', 'nmca', 'nmsa']   # monsters: awake, w
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()] + \
      [next(iter(c.outputs[k])) for k in MOUT]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
-x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
+log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
+eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
 if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
@@ -40,7 +40,7 @@ dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 
-S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
+log('opening the window'); S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
 pygame.event.set_grab(True); pygame.mouse.set_visible(False)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
@@ -58,8 +58,14 @@ def inspect(a):
             cx, cy = int((mx + 0.5) * S), int((my + 0.5) * S * 1.2)
             pygame.draw.circle(scr, (255, 0, 255), (cx, cy), max(6, 2 * S), 2)
             scr.blit(font.render(str(i + 1), True, (255, 0, 255)), (cx + 2 * S, cy - 2 * S))
-        msg = f'INSPECT  click: mark  right: undo  Enter: save  Tab/Esc: back   note: {note}_'
-        scr.blit(font.render(msg, True, (255, 255, 0), (0, 0, 0)), (4, 4))
+        scr.blit(font.render('INSPECT  click: mark  right: undo  Enter: save  Tab/Esc: back', True, (255, 255, 0), (0, 0, 0)), (4, 4))
+        lines, cur = [], 'note: '                                  # the note, wrapped to the window, at the bottom
+        for w_ in (note + '_').split(' '):
+            if cur.strip() and font.size(cur + w_)[0] > size[0] - 8: lines.append(cur); cur = ''
+            cur += w_ + ' '
+        lines.append(cur)
+        for j, ln in enumerate(lines):
+            scr.blit(font.render(ln, True, (255, 255, 0), (0, 0, 0)), (4, size[1] - 20 * (len(lines) - j) - 4))
         screen.blit(scr, (0, 0)); pygame.display.flip()
         ev = pygame.event.wait()
         if ev.type == pygame.QUIT: return False
