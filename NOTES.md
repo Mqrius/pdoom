@@ -753,6 +753,18 @@ hiprtc-compiled kernels on torch's stream (graphs capture them). Both are generi
   ~17 ms), minus a merge in the pixel stage. Per-column work, so at 320x200 the peel's share of the frame shrinks
   (pixel layers scale 4x, columns 2x): worth less there. Reciprocals through the key norm: ~5 small layers, ~1 ms.
 
+### Full resolution (2026-11-04): 320x200 at 51 ms (~20 fps); 160x100 at 18 ms (~55 fps)
+First full-res run (fused, dirty rows): 65 ms (torch graphs: 728 ms), state exact, 0.09-0.27% tie pixels. Then:
+- Scores kept in shared memory when a head's keys fit (wall lists: 1176 keys): computed once instead of three
+  times (wall-list output 655 -> 200 us at 320 columns).
+- Lookups: a per-id-dim index of the patterns using it; a query scores only the union of its non-zero dims' lists
+  (~450 of 1792 for textures), exact; falls back to every pattern if none scores above 0.
+- Threads per query by head shape (measured): 1024 for few-query heads, 64 for narrow many-query heads, 256 for wide
+  ones (layer 39's 1080 value dims). 256 for all made the narrow pixel lookups 3x slower.
+- Full res breakdown before these (graph_prof): layers 48-53 ms (layer 39 7-9 ms, the pixel layers 40-48 ~13 ms,
+  wall lists ~0.6-1 ms each), restore 3.7 ms (180M written elements), full copy 14-18 ms (4.4 GB input).
+- `play_live.py 320 200 16` runs full res (window scale 2).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

@@ -37,7 +37,7 @@ dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 
-S = 4; size = (af.W * S, int(af.HT * S * 1.2))
+S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
 pygame.event.set_grab(True); pygame.mouse.set_visible(False)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)

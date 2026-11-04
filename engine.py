@@ -269,13 +269,13 @@ extern "C" __global__ void att_kv(const float* x, int H, const float* sc, const 
 // summed over chunks of cap keys (only the non-zero weights of each): any number of keys fits.
 extern "C" __global__ void att_out(float* x, int H, const int* tok, const float* Q, int nq, const float* Gt, int ng, const int* gi, int nv,
         const float* K, int nkd, const float* V, int nk, const int* vpos, const int* qi, const int* ki, int nm, float scale,
-        int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const float* cnt,
+        int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const int* ip, const int* ig, const float* cnt,
         int nor, const int* orow, const int* op, const int* oj, const float* ov,
         int ni, const int* ipos, const float* Vc, const float* VP, int cap) {
     extern __shared__ float sh[];
     int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x;
     float* red = sh; int* si = (int*)(red + bd); float* q = (float*)(si + bd); float* o = q + nq; float* pe = o + nv;
-    int* ql = (int*)(pe + cap); int* sl = ql + nm; int* pl = sl + nS;
+    int* ql = (int*)(pe + cap); int* sl = ql + nm; int* pl = sl + nS; float* ps = (float*)(pl + cap);
     for (int m = tid; m < nq; m += bd) q[m] = Q[(i64)i * nq + m];
     __syncthreads();
     // queries and softmax rows are mostly zeros: work on in-order lists of the non-zero entries (same sums, fixed order)
@@ -283,16 +283,31 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
     const int* kl = 0; int n = nk;
     if (G) {                                           // a lookup: the best-scoring id pattern (lowest index on ties)
         int nsl = compact(nS, [&](int s) { return q[qi[S[s]]] != 0.0f; }, sl, si);
+        auto pscore = [&](int g) {
+            float a = 0.0f; for (int e = 0; e < nsl; e++) a += q[qi[S[sl[e]]]] * Pt[(i64)sl[e] * G + g]; return a;
+        };
+        auto argmax = [&](float best, int bi) {        // block-wide (best, lowest index)
+            __syncthreads(); red[tid] = best; si[tid] = bi; __syncthreads();
+            for (int s = bd / 2; s > 0; s >>= 1) {
+                if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && si[tid + s] < si[tid]))) {
+                    red[tid] = red[tid + s]; si[tid] = si[tid + s]; }
+                __syncthreads();
+            }
+        };
+        // only patterns sharing a non-zero id dim with the query can score above 0: score the union of those dims'
+        // pattern lists (ip, ig: per id dim, its patterns); if none scores above 0, every pattern (garbage query)
+        int L = 0; for (int e = 0; e < nsl; e++) L += ip[sl[e] + 1] - ip[sl[e]];
         float best = NEG; int bi = 0x7fffffff;
-        for (int g = tid; g < G; g += bd) {
-            float a = 0.0f; for (int e = 0; e < nsl; e++) a += q[qi[S[sl[e]]]] * Pt[(i64)sl[e] * G + g];   // Pt: (nS, G)
-            if (a > best) { best = a; bi = g; }
+        for (int u = tid; u < L; u += bd) {
+            int e = 0, r = u; while (r >= ip[sl[e] + 1] - ip[sl[e]]) { r -= ip[sl[e] + 1] - ip[sl[e]]; e++; }
+            int g = ig[ip[sl[e]] + r]; float a = pscore(g);
+            if (a > best || (a == best && g < bi)) { best = a; bi = g; }
         }
-        red[tid] = best; si[tid] = bi; __syncthreads();
-        for (int s = bd / 2; s > 0; s >>= 1) {
-            if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && si[tid + s] < si[tid]))) {
-                red[tid] = red[tid + s]; si[tid] = si[tid + s]; }
-            __syncthreads();
+        argmax(best, bi);
+        if (!(red[0] > 0.0f)) {
+            best = NEG; bi = 0x7fffffff;
+            for (int g = tid; g < G; g += bd) { float a = pscore(g); if (a > best) { best = a; bi = g; } }
+            argmax(best, bi);
         }
         int b = si[0]; if (b < 0 || b >= G) b = 0;   // a NaN query matches nothing: never index out of range
         kl = bidx + (i64)b * Bmax; n = Bmax;
@@ -305,13 +320,15 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         for (int e = 0; e < nql; e++) { int m = ql[e]; a += q[qi[m]] * K[(i64)ki[m] * nk + kk]; }
         return a * scale;
     };
-    float mx = NEG;
-    for (int k = tid; k < n; k += bd) mx = fmaxf(mx, score(k));
+    // all keys fit the list space: each score computed once and kept (ps); else computed again per pass
+    bool keep = n <= cap; float mx = NEG;
+    for (int k = tid; k < n; k += bd) { float v = score(k); if (keep) ps[k] = v; mx = fmaxf(mx, v); }
+    auto sc_ = [&](int k) { return keep ? ps[k] : score(k); };
     float M = fmaxf(bmax(mx, red), 0.0f), d = 0.0f;
     for (int j = tid; j < nv; j += bd) o[j] = 0.0f;
     for (int c0 = 0; c0 < n; c0 += cap) {
-        int npl = compact(min(cap, n - c0), [&](int k) { float e = expf(score(c0 + k) - M); d += e; return e != 0.0f; }, pl, si);
-        for (int e = tid; e < npl; e += bd) pe[e] = expf(score(c0 + pl[e]) - M);
+        int npl = compact(min(cap, n - c0), [&](int k) { float e = expf(sc_(c0 + k) - M); d += e; return e != 0.0f; }, pl, si);
+        for (int e = tid; e < npl; e += bd) pe[e] = expf(sc_(c0 + pl[e]) - M);
         __syncthreads();
         for (int j = tid; j < nv; j += bd) {
             float a = o[j]; for (int e = 0; e < npl; e++) a += pe[e] * V[(i64)key(c0 + pl[e]) * nv + j]; o[j] = a;
@@ -355,7 +372,8 @@ class FusedHead:
     """One planned attention head as three kernel launches (instead of ~72 ops): queries and gates, the frame's
     keys and values (after the cached prefix's, copied in once), then scores, softmax, gate and output projection.
     The softmax is over every visible key (or the lookup's bucket), the stock function, not the top-k shortcut."""
-    BD, CAP = 128, 1024                                                # threads per block; keys per chunk
+    BD, CAP = 128, 2048                                                # threads per block; keys per chunk
+    BOM, IDX = None, True       # output kernel's threads for many-query heads (None: by width); the pattern index
 
     def __init__(s, eng, L, key, dev):
         if 'att_q' not in _kern:
@@ -381,8 +399,15 @@ class FusedHead:
         qi, ki = L['qk']
         s.att = (nkd, s.V, nk, i32(vi), i32(qi), i32(ki), len(qi), float(L['D'] ** -0.5))
         bk = eng._bucket.get(key)
-        if bk is not None: s.bk = (len(bk['P']), len(bk['S']), i32(bk['S']), f32(bk['P'].T), i32(bk['bidx']), bk['Bmax'])
-        else: s.bk = (0, 0, s.tok, s.Q, s.tok, 0)                   # (unused pointers)
+        if bk is not None and not s.IDX:                               # (no index: an empty list per id dim)
+            s.bk = (len(bk['P']), len(bk['S']), i32(bk['S']), f32(bk['P'].T), i32(bk['bidx']), bk['Bmax'],
+                    torch.zeros(len(bk['S']) + 1, dtype=torch.int32, device=dev), s.tok)
+        elif bk is not None:                                           # + per id dim, the patterns using it
+            nz = (bk['P'] != 0).T                                      # (nS, G)
+            ip = torch.zeros(nz.shape[0] + 1, dtype=torch.int32, device=dev); ip[1:] = torch.cumsum(nz.sum(1), 0)
+            s.bk = (len(bk['P']), len(bk['S']), i32(bk['S']), f32(bk['P'].T), i32(bk['bidx']), bk['Bmax'],
+                    ip, i32(nz.nonzero(as_tuple=True)[1]))
+        else: s.bk = (0, 0, s.tok, s.Q, s.tok, 0, s.tok, s.tok)     # (unused pointers)
         invf, cnt, VP = eng._invis(key, last, vi, open_); s.cnt = f32(cnt)
         if inv_:                                                       # zero-score keys whose values matter: theirs
             s.itok = i32(invf.nonzero(as_tuple=True)[0])               # (frame tokens), running sum, and the prefix's
@@ -393,16 +418,18 @@ class FusedHead:
         optr = torch.zeros(len(o.rows) + 1, dtype=torch.int32, device=dev)
         optr[1:] = torch.cumsum(torch.bincount(orp, minlength=len(o.rows)), 0)
         s.o = (len(o.rows), i32(o.rows), optr, i32(opos[oo]), f32(ov_[oo]))
-        s.BO = 1024 if s.nq < 4096 else 64                            # few queries: more threads each (fill the GPU)
+        # threads per query: few queries -> many each (fill the GPU); many queries -> few, more for wide value rows
+        # (measured at 320x200: 64 best for narrow heads, 256 for 1080 value dims)
+        s.BO = 1024 if s.nq < 4096 else s.BOM or (256 if nvd >= 512 else 64)                          # few queries: more threads each (fill the GPU)
         s.cap = min(s.CAP, s.bk[5] if bk is not None else nk)          # list space: no more than the keys scanned
-        s.shared = 4 * (s.BO * 2 + len(qs.rows) + nvd + 2 * s.cap + len(qi) + s.bk[1])
+        s.shared = 4 * (s.BO * 2 + len(qs.rows) + nvd + 3 * s.cap + len(qi) + s.bk[1])
 
     @staticmethod
     def fits(eng, L, key):
         """Planned heads with open queries whose per-query data fits shared memory (64 KB)."""
         open_, last, cand, vi, inv_ = eng.roles[key]
         if len(open_) == 0 or vi is None: return False
-        return 2 * FusedHead.CAP + 2048 + len(L['q'].rows) + len(L['v'].rows) + 2 * len(L['qk'][0]) <= 15000
+        return 3 * FusedHead.CAP + 2048 + len(L['q'].rows) + len(L['v'].rows) + 2 * len(L['qk'][0]) <= 15000
 
     def prep(s, x, sc):
         """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""

@@ -35,3 +35,19 @@ for li in map(int, sys.argv[4:]):
         B = 256
         print(f'   mlp act {tm(lambda: E._kern["act"]((m.w1 + B - 1) // B, B, xs, xs.shape[1], sc, m.meta, m.G, m.w1, m.tok, m.ul, *m.g, *m.u, eng._act)):7.1f} us'
               f' ({m.w1} items)   out {tm(lambda: E._kern["out"]((m.w2 + B - 1) // B, B, xs, xs.shape[1], m.meta, m.G, m.w2, m.tok, m.rr, m.rp, m.rj, m.rv, eng._act)):7.1f} us ({m.w2} items)')
+r = eng._rst
+if r is not None:
+    xin = x.contiguous()
+    print(f'restore: {r.w / 1e6:.1f}M elements over {r.G} groups, channels per group {r.meta[:, 4].tolist()}, '
+          f'tokens per group {r.meta[:, 2].tolist()}: {tm(lambda: r(xs, xin), 10):.0f} us')
+
+# settings for the big pixel heads: block size and the lookup pattern index
+for bo in (64, 128, 256):
+    for idx in (False, True):
+        E.FusedHead.BOM, E.FusedHead.IDX = bo, idx; r_ = []
+        for li in map(int, sys.argv[4:]):
+            for h in range(len(eng.layers[li].get('heads', []))):
+                if (li, h) not in eng._fhead or eng._fhead[(li, h)].nq < 4096: continue
+                f = E.FusedHead(eng, eng.layers[li]['heads'][h], (li, h), 'cuda'); f.prep(xs, sc)
+                r_.append(f'{li}.{h} {tm(lambda: f(xs), 10):6.0f}')
+        print(f'threads {bo:4d} index {idx:d}: ' + '  '.join(r_), flush=True)
