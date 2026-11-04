@@ -95,6 +95,81 @@ def _bucketed(qq, kq, vv, bk, scale):
     return torch.cat(nums), torch.cat(dens), torch.cat(ms)
 
 
+FUSE = __import__('os').environ.get('FUSE', '1') != '0'   # planned fp32 frames: a layer's MLP as two HIP kernels
+_MLP_SRC = r'''
+#define M 9
+typedef long long i64;
+// meta per group: [act work start, out work start, token start, tokens, unit start, units, act start, row start, rows]
+__device__ int grp(const int* meta, int G, i64 w, int col) {
+    int g = 0; while (g + 1 < G && w >= meta[(g + 1) * M + col]) g++; return g;
+}
+// every (token, unit) of every group: silu(gate) * up, both sparse dot products with the token's norm scale
+extern "C" __global__ void mlp_act(const float* x, int H, const float* sc, const int* meta, int G, int total,
+        const int* tok, const int* ul, const int* gp, const int* gc, const float* gv,
+        const int* up, const int* uc, const float* uv, float* act) {
+    i64 w = blockIdx.x * (i64)blockDim.x + threadIdx.x; if (w >= total) return;
+    const int* m = meta + grp(meta, G, w, 0) * M;
+    i64 l = w - m[0]; int ti = (int)(l / m[5]), j = (int)(l - (i64)ti * m[5]);
+    int t = tok[m[2] + ti], u = ul[m[4] + j]; const float* xr = x + (i64)t * H;
+    float a = 0.0f, b = 0.0f;
+    for (int p = gp[u]; p < gp[u + 1]; p++) a += gv[p] * xr[gc[p]];
+    for (int p = up[u]; p < up[u + 1]; p++) b += uv[p] * xr[uc[p]];
+    a *= sc[t]; b *= sc[t];
+    act[m[6] + l] = a / (1.0f + expf(-a)) * b;
+}
+// every (token, written channel): the down projection's sum, added to the residual (one thread per element: no races)
+extern "C" __global__ void mlp_out(float* x, int H, const int* meta, int G, int total, const int* tok,
+        const int* rr, const int* rp, const int* rj, const float* rv, const float* act) {
+    i64 w = blockIdx.x * (i64)blockDim.x + threadIdx.x; if (w >= total) return;
+    const int* m = meta + grp(meta, G, w, 1) * M;
+    i64 l = w - m[1]; int ti = (int)(l / m[8]), r = (int)(l - (i64)ti * m[8]);
+    int t = tok[m[2] + ti], R = m[7] + r; const float* ar = act + m[6] + (i64)ti * m[5];
+    float s = 0.0f;
+    for (int p = rp[R]; p < rp[R + 1]; p++) s += rv[p] * ar[rj[p]];
+    x[(i64)t * H + rr[R]] += s;
+}
+'''
+_kern = {}
+
+
+def _csr(sp):
+    """A Sparse's rows as CSR over all its output rows (int32 pointers and columns)."""
+    o = torch.argsort(sp.r, stable=True)
+    ptr = torch.zeros(sp.n_out + 1, dtype=torch.int32, device=sp.r.device)
+    ptr[1:] = torch.cumsum(torch.bincount(sp.r, minlength=sp.n_out), 0)
+    return ptr, sp.c[o].int(), sp.v[o].contiguous()
+
+
+class FusedMLP:
+    """One layer's MLP over all its planned token groups as two kernel launches (instead of ~19 ops per group):
+    every (token, unit) activation, then every (token, written channel) sum of the down projection."""
+    def __init__(s, L, parts, dev):
+        if not _kern:
+            import hipk
+            _kern['act'], _kern['out'] = hipk.Kernel(_MLP_SRC, 'mlp_act'), hipk.Kernel(_MLP_SRC, 'mlp_out')
+        s.g, s.u = _csr(L['gp']), _csr(L['up'])
+        meta, tok, ul, rr, cnt, rj, rv = [], [], [], [], [], [], []
+        w1 = w2 = nt = nu = nr = 0
+        for sel, (_, _, dn) in parts:
+            t = torch.arange(sel.start, sel.stop, device=dev) if isinstance(sel, slice) else sel
+            U = torch.unique(dn.c); n = len(t); o = torch.argsort(dn.rpos, stable=True)
+            meta.append([w1, w2, nt, n, nu, len(U), w1, nr, len(dn.rows)])   # (act start = act work start)
+            tok.append(t); ul.append(U); rr.append(dn.rows); rj.append(torch.searchsorted(U, dn.c)[o]); rv.append(dn.v[o])
+            cnt.append(torch.bincount(dn.rpos, minlength=len(dn.rows)))
+            w1 += n * len(U); w2 += n * len(dn.rows); nt += n; nu += len(U); nr += len(dn.rows)
+        I = lambda a: torch.cat(a).int().contiguous()
+        s.meta = torch.tensor(meta, dtype=torch.int32, device=dev); s.G = len(meta)
+        s.tok, s.ul, s.rr, s.rj, s.rv = I(tok), I(ul), I(rr), I(rj), torch.cat(rv).contiguous()
+        c_ = torch.cat(cnt); s.rp = torch.zeros(len(c_) + 1, dtype=torch.int32, device=dev); s.rp[1:] = torch.cumsum(c_, 0)
+        s.w1, s.w2 = w1, w2
+        assert w1 < 2 ** 31 and w2 < 2 ** 31
+
+    def __call__(s, x, sc, act):
+        B = 256
+        _kern['act']((s.w1 + B - 1) // B, B, x, x.shape[1], sc, s.meta, s.G, s.w1, s.tok, s.ul, *s.g, *s.u, act)
+        _kern['out']((s.w2 + B - 1) // B, B, x, x.shape[1], s.meta, s.G, s.w2, s.tok, s.rr, s.rp, s.rj, s.rv, act)
+
+
 class Sparse:
     """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
     def __init__(s, w, norm=None, dtype=torch.float32):
@@ -133,7 +208,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
-        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None
+        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -218,6 +293,8 @@ class Engine:
         if L['kind'] == 'attn': s._attn(x, ss, L, li)
         sc = s._scale(ss)
         if s.groups is None: s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None)
+        elif s._fmlp is not None:                                      # planned, fused: all groups in two kernels
+            if li in s._fmlp: s._fmlp[li](x, sc, s._act)
         else:
             for sel, plans in s.groups:
                 if li in plans: s._mlp(x, ss, sc, *plans[li], sel)
@@ -493,6 +570,13 @@ class Engine:
             if len(mem) == 0: continue
             sel = slice(int(mem[0]), int(mem[-1]) + 1) if int(mem[-1]) - int(mem[0]) + 1 == len(mem) else mem
             s.groups.append((sel, plans[gi]))
+        s._fmlp = None                                                 # planned fp32 frames with a constant norm: the
+        if FUSE and s._sc is not None and s.dt == torch.float32 and dev.type == 'cuda':   # MLP as fused kernels
+            s._fmlp = {}
+            for li in range(len(s.layers)):
+                parts = [(sel, p[li]) for sel, p in s.groups if li in p]
+                if parts: s._fmlp[li] = FusedMLP(s.layers[li], parts, dev)
+            s._act = torch.empty(max([f.w1 for f in s._fmlp.values()] + [1]), dtype=s.dt, device=dev)
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
         return summary
