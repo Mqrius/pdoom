@@ -124,7 +124,6 @@ def _compile_vis(tex=False, control=False):
             T = thk.step(c, ismon, mst, mtics, jumps)
             if not control: c.output('nmst', T['st']); c.output('nmtics', T['tics'])   # (else: damage first, monster_stage)
             chase = c.cstep(A_['chase'] - A_['att'] - 0.5, S=100)    # a step (not an attack)
-            nmcnt = mcnt + c.sel(A_['chase'], c.sel(out_, rr['v15'] - mcnt) + c.sel(1.0 - out_, lit(-1.0)))
             # aim (A_FaceTarget, A_TroopAttack): the unit vector to the player: divided by Doom's approximate distance
             # (within 8%; control.recip_: ramps that never cancel big terms), then two Newton steps to length 1
             inv = ct.recip_(c, dist, 16.0, 4096.0)
@@ -132,7 +131,7 @@ def _compile_vis(tex=False, control=False):
             for _ in range(2):
                 k_ = 1.5 - 0.5 * (c.mul(ux, ux) + c.mul(uy, uy)); ux, uy = c.mul(k_, ux), c.mul(k_, uy)
             fly = sum((c.cstep(mst - thk.SID[n_] + 0.5, S=100) - c.cstep(mst - thk.SID[n_] - 0.5, S=100) for n_ in ('BAL1', 'BAL2')), lit(0.0))
-            c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], mcnt=nmcnt, troop=thk.action(c, T['act'], 'troopattack'),
+            c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], troop=thk.action(c, T['act'], 'troopattack'),
                          face=c.cstep(thk.action(c, T['act'], 'facetarget') + thk.action(c, T['act'], 'troopattack') - 0.5, S=100),
                          melee=melee, ux=ux, uy=uy, fly=fly, isball=isball, mone=mone)
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
@@ -567,7 +566,9 @@ def _compile_vis(tex=False, control=False):
 
 
 MSPEED, MR, MHT, MSTOP = 8.0, 20.0, 56.0, 40.0             # imp: speed, radius, height; stop this close (each axis)
-MELEE = 60.0                                                # Doom's melee range: 64 - 20 + the player's radius 16
+MELEE = 60.0
+DG = 47000 / 65536
+DIRS = [(1.0, 0.0), (DG, DG), (0.0, 1.0), (-DG, DG), (-1.0, 0.0), (-DG, -DG), (0.0, -1.0), (DG, -DG)]   # Doom's movedirs                                                # Doom's melee range: 64 - 20 + the player's radius 16
 MWAKE = 512.0                                               # wakes when the player is this close (each axis)
 
 
@@ -596,29 +597,18 @@ def monster_stage(c, mfloor):
     mdq = [I('mdq%d' % m) for m in range(NM)]
     BI = thk.MOBJ[thk.BALL]; BR, BH, BS = BI['radius'], BI['height'], BI['speed']
     on_i = lambda v: c.on(1.0 - isball, v); on_b = lambda v: c.on(isball, v)
-    # ---- on each mover's token: where it would go (map units)
+    # ---- on each mover's token: its position (and a fireball's velocity) for the line copies, which test the moves
     MX, MY = I('ax') * SC, I('ay') * SC
-    dxp, dyp = I('px') * SC - MX, I('py') * SC - MY
-    awake = M['chase']                                         # an imp steps only on its A_Chase tics (every 3)
-    sxp, sxn = AND(gt(dxp - MSTOP), awake), AND(gt(-dxp - MSTOP), awake)
-    syp, syn = AND(gt(dyp - MSTOP), awake), AND(gt(-dyp - MSTOP), awake)
-    sx, sy = sxp - sxn, syp - syn
-    both = AND(OR(sxp, sxn), OR(syp, syn))
-    D = 47000 / 65536                                          # Doom's diagonal speed factor
-    c0x = c.sel(both, D * MSPEED * sx) + c.sel(1.0 - both, MSPEED * sx)
-    c0y = c.sel(both, D * MSPEED * sy) + c.sel(1.0 - both, MSPEED * sy)
     mca, msa = I('mca'), I('msa')
     bvx, bvy = c.sel(M['fly'], BS * mca), c.sel(M['fly'], BS * msa)   # a fireball: along its aim, while flying
-    cands = [(on_i(c0x) + on_b(bvx), on_i(c0y) + on_b(bvy)), (on_i(MSPEED * sx) + on_b(bvx), on_b(bvy)),
-             (on_b(bvx), on_i(MSPEED * sy) + on_b(bvy))]
     mz = on_i(mfloor) + on_b(I('mz'))                          # the mover's bottom height
     priv = []
     for m in range(NM):
-        for cx, cy in cands: priv += [c.on(mone[m], MX + cx), c.on(mone[m], MY + cy)]
-        priv += [c.on(mone[m], mz), c.on(mone[m], MX), c.on(mone[m], MY)]
-    # ---- on the line copies: every mover's proposals (one equal-weight read), each box tested against this line
+        priv += [c.on(mone[m], MX), c.on(mone[m], MY), c.on(mone[m], mz), c.on(mone[m], bvx), c.on(mone[m], bvy)]
+    # ---- on the line copies: every mover's position (one equal-weight read); per imp its box one step (speed 8) in
+    # each of Doom's 8 directions (P_NewChaseDir picks among them), per fireball its next position, tested here
     got = c.attend([lcopy], [ismon], priv, lcopy * 50.0 - 25.0, beta=1e3, share=float(NM))
-    got = [g * float(NM) for g in got]; NP = 9                 # per mover: 3 proposals, its floor, its position
+    got = [g * float(NM) for g in got]; NP = 5                 # per mover: position, floor, velocity
     L = {k: I(k) for k in ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop',
                            'lbot', 'lff', 'lbf', 'lw')}
     dz = L['lff'] - L['lbf']; gap = L['ltop'] - L['lbot']
@@ -628,9 +618,11 @@ def monster_stage(c, mfloor):
     for m in range(NM):
         ball = m >= NI; r_ = BR if ball else MR
         lrm = L['lr'] * (r_ / ct.R)                           # half the box's extent across the line
-        zm = got[NP * m + 6]; row = []
-        for j in range(1 if ball else 3):
-            qx, qy = got[NP * m + 2 * j], got[NP * m + 2 * j + 1]
+        mx, my, zm = got[NP * m], got[NP * m + 1], got[NP * m + 2]
+        steps = [(got[NP * m + 3], got[NP * m + 4])] if ball else [(MSPEED * a_, MSPEED * b_) for a_, b_ in DIRS]
+        row = []
+        for sx_, sy_ in steps:
+            qx, qy = mx + sx_, my + sy_
             sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
             bb = [gt(qx + r_ - L['lx0']), gt(L['lx1'] - qx + r_), gt(qy + r_ - L['ly0']), gt(L['ly1'] - qy + r_)]
             tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
@@ -639,7 +631,7 @@ def monster_stage(c, mfloor):
             else:
                 hit = OR(wall, gt(L['lbot'] - zm - 24.0, EH))
             row.append(AND(tch, hit))
-        blk.append(row * 3 if ball else row)
+        blk.append(row * 8 if ball else row)
     # sight (Doom's P_CheckSight, simplified): the segment from imp m's eye (z + 42) to the player's (z + 41) crosses
     # this line, and the line is one-sided or closed, or its opening lies wholly above or below both eyes. Masked
     # middles (grates) do not block sight. In units of 64 map units (the cross products stay small on every token).
@@ -649,43 +641,81 @@ def monster_stage(c, mfloor):
     XOR = lambda a_, b_: OR(AND(a_, 1.0 - b_), AND(b_, 1.0 - a_))
     sblk = []
     for m in range(NI):
-        mx, my, zm = got[NP * m + 7] / 64.0, got[NP * m + 8] / 64.0, got[NP * m + 6]
+        mx, my, zm = got[NP * m] / 64.0, got[NP * m + 1] / 64.0, got[NP * m + 2]
         sM = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my)); sP = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64))
         sA = gt(side(mx, my, PX64 - mx, PY64 - my, ax64, ay64)); sB = gt(side(mx, my, PX64 - mx, PY64 - my, bx64, by64))
         eM, eP = zm + 42.0, PZ + 41.0
         lo_e = eM - c.relu(eM - eP); hi_e = eM + c.relu(eP - eM)
         shut = OR(1.0 - L['l2s'], gt(-gap, EH), gt(lo_e - L['ltop'], EH), gt(L['lbot'] - hi_e, EH))
         sblk.append(AND(XOR(sM, sP), XOR(sA, sB), shut, L['lw']))
-    # ---- one decision token per mover: its own state by id, and per proposal "does any copy block it?" (a blocking
-    # copy scores 2, the token's own key 1: three heads side by side)
+    # ---- one decision token per mover: its own state by id; which of its 8 moves some line copy blocks: one read
+    # over the copies that block any of them (they score 2, the token's own key 1) averages their 8 bits, so a bit is
+    # non-zero exactly when some copy blocks that move; and whether some copy blocks its sight
     isdec = sum(mdq[1:], mdq[0]); isbd = I('isbdec')
-    own = c.attend(mdq, mone, [MX, MY, cands[0][0], cands[0][1], cands[1][0], cands[2][1], sx, sy, both, mca, msa,
-                               M['st'], M['tics'], I('mhp'), M['mcnt'], M['troop'], M['face'], M['melee'], M['ux'], M['uy'],
-                               M['fly'], mz], isdec * 50.0 - 25.0, beta=1e3)
-    (oX, oY, o0x, o0y, o1x, o2y, osx, osy, oboth, omca, omsa, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy,
-     ofly, oz) = own
-    bj = []
-    for j in range(3):
-        key = [c.on(lcopy, blk[m][j]) * 2.0 + mdq[m] for m in range(NM)]
-        bj.append(c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100))
-    ok0 = 1.0 - bj[0]; ok1 = AND(bj[0], 1.0 - bj[1]); ok2 = AND(bj[0], bj[1], 1.0 - bj[2])
+    own = c.attend(mdq, mone, [MX, MY, mca, msa, bvx, bvy, M['chase'], I('mdir'), M['st'], M['tics'], I('mhp'), I('mcnt'),
+                               M['troop'], M['face'], M['melee'], M['ux'], M['uy'], M['fly'], mz], isdec * 50.0 - 25.0, beta=1e3)
+    (oX, oY, omca, omsa, obvx, obvy, ochase, odir, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy, ofly, oz) = own
+    anyb = [OR(*blk[m]) if m < NI else blk[m][0] for m in range(NM)]
+    key = [c.on(lcopy, anyb[m]) * 2.0 + mdq[m] for m in range(NM)]
+    bits = c.attend(mdq, key, [c.on(lcopy, blk[m][k]) for m in range(NM) for k in range(8)], isdec * 50.0 - 25.0,
+                    beta=1e3, keyon=[lcopy] + mdq)
+    free = [1.0 - c.cstep(sum((c.on(mdq[m], bits[8 * m + k]) for m in range(NM)), lit(0.0)) - 0.01, S=1e3) for k in range(8)]
     key = [c.on(lcopy, sblk[m]) * 2.0 + mdq[m] if m < NI else mdq[m] for m in range(NM)]
     see = 1.0 - c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100)
     prnd = I('prnd'); mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))   # which mover
     wrap = lambda r: r - 256.0 * c.cstep(r - 255.5, S=100)
     roll = lambda off, f: thk.read(c, 'rnd', wrap(prnd + off + mi), isdec, [f])[f]
     PX, PY = I('px') * SC, I('py') * SC
-    # ======== an imp
-    nx = oX + c.sel(ok0, o0x) + c.sel(ok1, o1x)
-    ny = oY + c.sel(ok0, o0y) + c.sel(ok2, o2y)
-    # face the way it heads (towards the player, 8 directions); keep the old facing when it has nowhere to go; while
-    # attacking (A_FaceTarget, A_TroopAttack) face the player exactly
-    osx, osy, oboth = (c.cstep(v * 1.0 - 0.5, S=100) - c.cstep(-v - 0.5, S=100) if i < 2 else c.cstep(v - 0.5, S=100)
-                       for i, v in enumerate((osx, osy, oboth)))
-    fx = c.sel(oboth, 0.70710678 * osx) + c.sel(1.0 - oboth, osx)
-    fy = c.sel(oboth, 0.70710678 * osy) + c.sel(1.0 - oboth, osy)
-    heads = OR(c.relu(osx) + c.relu(-osx), c.relu(osy) + c.relu(-osy))
-    ica = omca + c.sel(heads, fx - omca); isa = omsa + c.sel(heads, fy - omsa)
+    # ======== an imp: Doom's A_Chase walk. It keeps its direction (movedir) while its movecount lasts and the step is
+    # free; else P_NewChaseDir: towards the player diagonally, then the two axes (swapped when P_Random() > 200 or
+    # the y distance is the larger), then its old direction, then all 8 in a random order, then turning around; never
+    # the reverse of the old direction before that. A step is free when no line blocks it and it does not run into
+    # the player (Doom's player is solid: boxes 20 + 16). A new direction draws a new movecount (P_Random() % 16).
+    is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
+    dxp, dyp = PX - oX, PY - oY
+    lfree0 = free[0]                                           # (a fireball: only lines stop it; the player it hits)
+    for k, (a_, b_) in enumerate(DIRS):                        # not into the player
+        qx, qy = oX + MSPEED * a_ - PX, oY + MSPEED * b_ - PY
+        bump = AND(c.cstep(MR + ct.R - c.relu(qx) - c.relu(-qx), S=100), c.cstep(MR + ct.R - c.relu(qy) - c.relu(-qy), S=100))
+        free[k] = AND(free[k], 1.0 - bump)
+    oh = lambda d: [is_(d, float(k)) for k in range(8)]       # a direction (0..7; 8: none) as 8 flags
+    free_at = lambda f_: sum((c.sel(f_[k], free[k]) for k in range(8)), lit(0.0))
+    odh = oh(odir); has_old = 1.0 - is_(odir, 8.0)
+    keep = AND(ochase, c.cstep(omcnt - 0.5, S=100), has_old, free_at(odh))
+    turn = [odh[(k + 4) % 8] for k in range(8)]               # the reverse of the old direction, as flags
+    ex, wx = c.cstep(dxp - 10.0, S=100), c.cstep(-dxp - 10.0, S=100)
+    ny_, sy_ = c.cstep(dyp - 10.0, S=100), c.cstep(-dyp - 10.0, S=100)
+    d1 = [ex, 0, 0, 0, wx, 0, 0, 0]; d2 = [0, 0, ny_, 0, 0, 0, sy_, 0]
+    diag = [0, AND(ex, ny_), 0, AND(wx, ny_), 0, AND(wx, sy_), 0, AND(ex, sy_)]
+    swap = c.cstep(roll(60.0, 'v') - 200.5, S=100) + c.cstep(c.relu(dyp) + c.relu(-dyp) - c.relu(dxp) - c.relu(-dxp), S=100)
+    swap = c.cstep(swap - 0.5, S=100)
+    lit_ = lambda v: v if isinstance(v, E) else lit(float(v))
+    mix = lambda f_, g_, s_: [c.sel(s_, lit_(g_[k])) + c.sel(1.0 - s_, lit_(f_[k])) for k in range(8)]
+    first, second = mix(d1, d2, swap), mix(d2, d1, swap)
+    rev = c.cstep(roll(80.0, 'v2') - 0.5, S=100)              # the search's order (P_Random() & 1)
+    unturn = lambda f_: [c.sel(1.0 - turn[k], lit_(f_[k])) for k in range(8)]
+    search = [[lit(1.0) if k == j else lit(0.0) for k in range(8)] for j in range(8)]
+    search = [mix(search[j], search[7 - j], rev) for j in range(8)]
+    tries = [unturn(diag), unturn(first), unturn(second), odh] + [unturn(s_) for s_ in search] + [turn]
+    found, ndh = lit(0.0), [lit(0.0)] * 8
+    for f_ in tries:                                            # the first try that is a direction and free
+        take = AND(free_at(f_), 1.0 - found)
+        ndh = [ndh[k] + c.sel(take, lit_(f_[k])) for k in range(8)]; found = found + take
+    new = AND(ochase, 1.0 - keep)
+    dh = [c.sel(keep, odh[k]) + c.sel(new, ndh[k]) for k in range(8)]    # the direction it steps in (flags)
+    moved = c.cstep(sum(dh, lit(0.0)) - 0.5, S=100)
+    nx = oX + sum((c.sel(dh[k], MSPEED * a_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    ny = oY + sum((c.sel(dh[k], MSPEED * b_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    ndir = odir + c.sel(new, sum((ndh[k] * float(k) for k in range(8)), lit(0.0)) + 8.0 * (1.0 - found) - odir)
+    nmcnt = omcnt + c.sel(keep, lit(-1.0)) + c.sel(new, c.sel(found, roll(120.0, 'v15')) - omcnt)
+    # after an attack (MF_JUSTATTACKED) Doom's next A_Chase picks a new direction, which draws a new movecount: so it
+    # walks a while before it may attack again (else, movecount 0, it would attack at every chase)
+    nmcnt = nmcnt + c.sel(otroop, roll(140.0, 'v15') - nmcnt); ndir = ndir + c.sel(otroop, 8.0 - ndir)
+    # face the way it steps (Doom turns 45 degrees a step towards movedir); while attacking (A_FaceTarget,
+    # A_TroopAttack) face the player exactly
+    fx = sum((c.sel(dh[k], a_ / np.hypot(a_, b_)) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    fy = sum((c.sel(dh[k], b_ / np.hypot(a_, b_)) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    ica = omca + c.sel(moved, fx - omca); isa = omsa + c.sel(moved, fy - omsa)
     ica = ica + c.sel(oface, oux - ica); isa = isa + c.sel(oface, ouy - isa)
     # damage taken (Doom's P_DamageMobj): the sum of every hit on it (thinker.sum_read), then health, and a jump to
     # the pain row (P_Random() < painchance) or the death row (health <= 0), taken next tic
@@ -707,17 +737,17 @@ def monster_stage(c, mfloor):
     mob = [I('mob%d' % m) for m in range(NI)]
     sp = c.attend(mob, mdq[:NI], [throw, oX + 5.0 * oux, oY + 5.0 * ouy, oz + 32.0, oux, ouy], isbd * 50.0 - 25.0, beta=1e3)
     spawn = c.cstep(sp[0] - 0.5, S=100)
-    bnx, bny = oX + c.sel(ok0, o0x), oY + c.sel(ok0, o0y)      # where it flies to (if nothing is in the way)
+    bnx, bny = oX + obvx, oY + obvy                            # where it flies to (if nothing is in the way)
     PZ = I('pz')
     touch = AND(c.cstep(BR + ct.R - (c.relu(bnx - PX) + c.relu(PX - bnx)), S=100),
                 c.cstep(BR + ct.R - (c.relu(bny - PY) + c.relu(PY - bny)), S=100),
                 c.cstep(PZ + ct.HT_ - oz, S=100), c.cstep(oz + BH - PZ, S=100))
     phit = AND(ofly, touch)
-    boom = AND(ofly, OR(bj[0], touch), 1.0 - spawn)
+    boom = AND(ofly, OR(1.0 - lfree0, touch), 1.0 - spawn)
     fly_on = AND(ofly, 1.0 - boom, 1.0 - spawn)
     bst = ost + c.sel(spawn, thk.SID[BI['fly']] - ost) + c.sel(boom, thk.SID[BI['death']] - ost)
     btics = otics + c.sel(spawn + boom, -otics)
-    bxx = oX + c.sel(fly_on, o0x) + c.sel(spawn, sp[1] - oX); byy = oY + c.sel(fly_on, o0y) + c.sel(spawn, sp[2] - oY)
+    bxx = oX + c.sel(fly_on, obvx) + c.sel(spawn, sp[1] - oX); byy = oY + c.sel(fly_on, obvy) + c.sel(spawn, sp[2] - oY)
     bca = omca + c.sel(spawn, sp[4] - omca); bsa = omsa + c.sel(spawn, sp[5] - omsa)
     bz = oz + c.sel(spawn, sp[3] - oz)
     # ======== the decision, by kind (isbdec: a fireball's decision token)
@@ -725,9 +755,10 @@ def monster_stage(c, mfloor):
     c.output('nmst', pick(bst, ist)); c.output('nmtics', pick(btics, itics))
     c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
     c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
-    c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), omcnt)); c.output('nmz', pick(bz, lit(0.0)))
+    c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), nmcnt)); c.output('nmz', pick(bz, lit(0.0)))
+    c.output('nmdir', pick(lit(8.0), ndir))
     c.output('nmsee', pick(lit(0.0), see))                    # (an imp's sight of the player, used next tic)
-    for j in range(3): c.output('dbg_mb%d' % j, bj[j])
+    for k in range(8): c.output('dbg_free%d' % k, free[k])
     c.output('dbg_dsum', dsum)
     # what hurts the player this tic (summed on the player's last token): a scratch or a fireball's hit, from where
     hitp = pick(phit, scratch)
@@ -810,10 +841,10 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
         ('shot', 'player', dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd', fst='nfst', ftics='nftics',
                                 wtid='nwtid', xlight='nxlight')),
         ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0')),
-        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', msee='nmsee', ax='nmx', bx='nmx',
+        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
                                 ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
-         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'msee'}
+         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'msee', 'mdir'}
 
 
 class Feedback:
@@ -1170,6 +1201,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             vals['mst'][mr[ball]] = thk.SID[thk.MOBJ[thk.BALL]['spawn']]; vals['mtics'][mr[ball]] = -1.0
             if 'mhp' in vals: vals['mhp'][mr[imp]] = thk.MOBJ[3001]['health']
             if 'mcnt' in vals: vals['mcnt'][mr[imp]] = (np.arange(NI_) * 5) % 16
+            if 'mdir' in vals: vals['mdir'][mr] = 8.0                   # no direction yet (DI_NODIR)
             for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0
             if 'mdq0' in vals:
                 for m_ in range(len(mr)): vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0

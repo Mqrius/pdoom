@@ -49,6 +49,7 @@ def ref(st, tics, near=True):
     if act == CHASE and (dist < 60 or th.RNDTABLE[20] >= min(200.0, max(0.0, dist - 64))): st, tics = ATK, 0
     return st, tics
 st, tics = th.SID['TROO_STND'], 3; x[row, ch['mst']], x[row, ch['mtics']] = st, tics
+x[row, c.inputs['msee']] = 1.0                       # it sees the player (the same room; the sight test is attack_test's)
 bad = 0
 for t in range(48):                                  # spawn, wake, walk: only nmst and nmtics are copied back
     img, (ns, nt) = frame()

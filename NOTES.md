@@ -1012,8 +1012,29 @@ dies on its health reaching 0 (death rows I-M, then a corpse), and ignores shots
   `shoot_test.py 40 25 16 120` all match, `imp_test.py` 48 tics match (reference now knows the attack rule),
   `play_live.py 160 100 16 imp` headless 60 frames. One uncached 160x100 play_live hung in capture's warm-up once
   (not reproduced; cached runs fine).
-- Not yet: sight (imps attack through walls when awake; their fireballs hit the wall), imps blocking each other or the
-  player, fireballs hitting other monsters (infighting), the player's death view, sounds, the fireball's vertical aim.
+- Not yet: imps blocking each other, fireballs hitting other monsters (infighting), the player's death view, sounds,
+  the fireball's vertical aim.
+
+### Sight, Doom's chase directions, the cache filling the disk (2026-11-04)
+- **Sight (P_CheckSight, simplified):** on the line copies, imp m's eye (z + 42) to the player's (z + 41) crosses the
+  line, and the line is one-sided or closed or its opening lies wholly above / below both eyes (grates see through).
+  The decision token reads "any copy blocks" -> `nmsee`, copied back to `msee` (used next tic). Waking (A_Look):
+  seen in its front half or within melee range, or a shot heard (the muzzle flash) within MWAKE. Attacks need sight.
+  `attack_test` behind a wall at (-572, 208): 0 attacks in 100 tics; in view: attacks as before.
+- **Chase (A_Chase + P_NewChaseDir):** each imp keeps `mdir` (Doom's 8 movedirs; 8 = none) and `mcnt`; it walks its
+  direction while movecount lasts and the step is free, else picks: diagonal towards the player, the two axes
+  (swapped when P_Random() > 200 or |dy| > |dx|), the old direction, all 8 in a random order, the reverse; never the
+  reverse before the end; a new direction draws movecount P_Random() % 16. A step is free when no line blocks it and
+  it does not run into the player (solid, boxes 20 + 16: no more MSTOP). After A_TroopAttack (MF_JUSTATTACKED): a new
+  direction and movecount, so it walks before attacking again. The line copies test each imp's box in all 8
+  directions; one read brings all 8 bits (averaged over the copies that block any: non-zero only if some copy blocks
+  that one), replacing the three reads. Behind the wall the imp now walks along it and searches (it stood still).
+- **The disk was full:** `.cache` had grown to 134 GB (every code change makes new keys; engines are 1-5 GB) and
+  drive D: had 19 MB left. Scripts that "hung at exit" were stuck on that; with space they exit on their own. The
+  cache now keeps its newest entries up to `CACHE_GB` (20) and drops the rest (by modification time; a load touches
+  the entry; Windows keeps no access times: the first trim, by access time, dropped the newest engines instead).
+- Checked: imp_test 48 tics (its imp now sees the player: msee is not copied back there), shoot_test 120 tics,
+  play_live 160x100 headless 60 frames.
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what

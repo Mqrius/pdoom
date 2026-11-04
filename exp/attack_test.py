@@ -33,7 +33,7 @@ for t in range(n):
     o = eng(x, OC); o = o * (BALL / o[:, :1])
     if t % 4 == 0: imgs.append(np.nan_to_num(o[lay['pix']:lay['pix'] + npix, 1:4].cpu().numpy()).reshape(af.HT, af.W, 3).clip(0, 1))
     st = lambda r_: th.STATES[int(round(float(x[r_, ch('mst')])))][0]
-    print(f"tic {t:3d}: imp {st(row):10s} {float(x[row, ch('mtics')]):3.0f} cnt {float(x[row, ch('mcnt')]):2.0f} "
+    print(f"tic {t:3d}: imp {st(row):10s} {float(x[row, ch('mtics')]):3.0f} cnt {float(x[row, ch('mcnt')]):2.0f} dir {float(x[row, ch('mdir')]):.0f} "
           f"at ({float(x[row, ch('ax')]) * af.SC:7.1f},{float(x[row, ch('ay')]) * af.SC:6.1f}) | ball {st(brow):8s} "
           f"({float(x[brow, ch('ax')]) * af.SC:7.1f},{float(x[brow, ch('ay')]) * af.SC:6.1f}, z {float(x[brow, ch('mz')]):5.1f}) | "
           f"dmg {float(o[pe, col['dbg_pdmg']]):5.2f} hp {float(x[pl, ch('hp')]):4.0f} face {float(x[pl, ch('flook')]):.0f} "

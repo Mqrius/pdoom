@@ -78,7 +78,7 @@ def _state_rows():
 
 def _rnd_rows():
     r = np.array(RNDTABLE, float)
-    return dict(v=r, v3=r % 3, v8=r % 8, v15=r % 16)  # (v3: the pistol's damage roll; v8: the imp's; v15: movecount)
+    return dict(v=r, v2=r % 2, v3=r % 3, v8=r % 8, v15=r % 16)  # (v3: the pistol's damage; v8: the imp's; v15: movecount)
 
 
 TABLES = {'st': _state_rows, 'rnd': _rnd_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
