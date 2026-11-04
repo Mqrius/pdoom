@@ -33,9 +33,10 @@ SPRITES = {
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
-# now: every walk frame and rotation of one type is 20 textures, and texture ids are two base-16 digits (< 256).
+# now: every frame and rotation of one type is ~45 textures.
 MONTYPES = {3001: 'TROO'}
-MONFRAMES = 'ABCDEFGHIJKLM'                      # frames with images (the gib frames N-U: later, past 256 ids)
+MONFRAMES = 'ABCDEFGHIJKLM'                      # frames with images (the gib frames N-U: later)
+GUN = ('PISG', 'ABC', 'PISFA0')                   # the weapon: sprite, its frames, the muzzle flash
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
 
@@ -170,7 +171,49 @@ def build(lv, mp, ml, monsters=False):
     for d_ in range(10):
         g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g)
         if d_ == 0: ui['dig0'] = i_
-    ui['wpn'] = tid('PISGA0', 'sprite'); seen.add(ui['wpn']); ui['woff'] = w.patch_offsets('PISGA0')
+    # ---- the weapon (Doom's psprites): every frame of the gun, alone and with the muzzle flash on top, pasted on one
+    # canvas in screen coordinates (the union of their rectangles; Doom's placement: x = 1 - left offset, top =
+    # 84 - (100.5 - (32 - top offset))), so where a pixel is on the canvas is static and only the texture id changes
+    # with the frame. ui['gun'][(frame letter, flash on)] = texture id; ui['gcanvas'] = (x0, y0, width, height).
+    def prect(nm):
+        sw_, sh_, lo_, to_ = w.patch_offsets(nm); return 1 - lo_, 84.0 - (100.5 - (32 - to_)), sw_, sh_
+    gl = [GUN[0] + f + '0' for f in GUN[1]] + [GUN[2]]
+    R_ = [prect(nm) for nm in gl]
+    x0, y0 = min(r[0] for r in R_), min(r[1] for r in R_)
+    cw, ch_ = int(max(r[0] + r[2] for r in R_) - x0), int(round(max(r[1] + r[3] for r in R_) - y0))
+    def onto(cv, nm):
+        im = w.patch(nm); x_, y_, _, _ = prect(nm); x_, y_ = int(x_ - x0), int(round(y_ - y0))
+        m_ = im >= 0; cv[y_:y_ + im.shape[0], x_:x_ + im.shape[1]][m_] = im[m_]
+    ui['gun'] = {}
+    for f in GUN[1]:
+        for fl in (False, True):
+            cv = -np.ones((ch_, cw), int); onto(cv, GUN[0] + f + '0')
+            if fl: onto(cv, GUN[2])
+            im, ww, hh = resample(cv); nm = GUN[0] + f + ('+F' if fl else '')
+            index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+            ui['gun'][(f, fl)] = index[(nm, 'sprite')]; seen.add(ui['gun'][(f, fl)])
+    ui['gcanvas'] = (x0, y0, cw, ch_)
+    # ---- the face (Doom's status bar, ST_FACESX = 143): every face on one canvas size (the union of their
+    # rectangles), backed by the bar under it, packed 16 to a texture at one texel a bar pixel (an atlas: 3 textures,
+    # not 42). Doom's order, face i: per pain level p (0: healthy .. 4), 8 faces (straight x3, turn right, turn left,
+    # ouch, evil grin, rampage), then god (40) and dead (41). ui['face'][i] = (texture id, u, v of its cell);
+    # ui['fcanvas'] = (x0, y0 in the bar, width, height).
+    fl = [n for p_ in range(5) for n in ['STFST%d0' % p_, 'STFST%d1' % p_, 'STFST%d2' % p_, 'STFTR%d0' % p_, 'STFTL%d0' % p_,
+                                         'STFOUCH%d' % p_, 'STFEVL%d' % p_, 'STFKILL%d' % p_]] + ['STFGOD0', 'STFDEAD0']
+    FR = [(143 - lo_, -to_, sw_, sh_) for sw_, sh_, lo_, to_ in (w.patch_offsets(n) for n in fl)]
+    fx0, fy0 = min(r[0] for r in FR), max(0, min(r[1] for r in FR))
+    fcw, fch = max(r[0] + r[2] for r in FR) - fx0, min(32, max(r[1] + r[3] for r in FR)) - fy0
+    per = (128 // fcw) * (128 // fch); ncol = 128 // fcw
+    ui['face'] = []
+    for a_ in range(-(-len(fl) // per)):
+        at = -np.ones((128, 128), int)
+        for j, nm in enumerate(fl[a_ * per:(a_ + 1) * per]):
+            cv = bar[fy0:fy0 + fch, fx0:fx0 + fcw].copy(); full = -np.ones((32, 320), int); paste(full, nm, 143, 0)
+            m_ = full[fy0:fy0 + fch, fx0:fx0 + fcw] >= 0; cv[m_] = full[fy0:fy0 + fch, fx0:fx0 + fcw][m_]
+            u_, v_ = (j % ncol) * fcw, (j // ncol) * fch; at[v_:v_ + fch, u_:u_ + fcw] = cv
+            ui['face'].append((len(names), u_ * TS / 128.0, v_ * TS / 128.0))
+        add('FACES%d' % a_, at)
+    ui['fcanvas'] = (fx0, fy0, fcw, fch)
     # ---- monsters: per type, a table [frame A-M][rotation 1-8] = (texture id, width, height, left offset, top
     # offset, mirrored). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8 mirrored;
     # rotation 0 (TROOI0: the death frames) is one image for every angle. A-D walk, E-G attack, H pain, I-M death.
@@ -201,7 +244,6 @@ def build(lv, mp, ml, monsters=False):
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
-    assert len(tex) < 256, 'texture ids are two base-16 digits'
     # posts (Doom's word): each see-through column's opaque runs, as map units below the texture's top, start and end.
     # The renderer's row lookup takes row floor(vt + HALF), so a run of rows [a, b) is vt in [a - HALF, b - HALF) (it
     # said + 0.01 after the old nudge: with the half-texel shift that left half a row under each run where the run said

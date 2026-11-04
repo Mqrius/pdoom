@@ -16,11 +16,12 @@ from compiler import lit, E
 # ---- Doom's state table (info.c), the rows for what we have. (name, frame letter index, tics, action, next)
 # tics -1: forever (the corpse). Frames: A = 0.
 ACTIONS = ['none', 'look', 'chase', 'facetarget', 'troopattack', 'pain', 'scream', 'fall', 'xscream',
-           'weaponready', 'firepistol', 'refire']
+           'weaponready', 'firepistol', 'refire', 'light1']
 STATES = [
     ('PISTOL', 0, 1, 'weaponready', 'PISTOL'), ('PISTOL1', 0, 4, 'none', 'PISTOL2'),
     ('PISTOL2', 1, 6, 'firepistol', 'PISTOL3'), ('PISTOL3', 2, 4, 'none', 'PISTOL4'),
     ('PISTOL4', 1, 5, 'refire', 'PISTOL'),
+    ('PISTOLFLASH', 0, 7, 'light1', 'LIGHTDONE'), ('LIGHTDONE', 0, -1, 'none', 'LIGHTDONE'),   # the flash (2nd psprite)
     ('TROO_STND', 0, 10, 'look', 'TROO_STND2'), ('TROO_STND2', 1, 10, 'look', 'TROO_STND'),
     ('TROO_RUN1', 0, 3, 'chase', 'TROO_RUN2'), ('TROO_RUN2', 0, 3, 'chase', 'TROO_RUN3'),
     ('TROO_RUN3', 1, 3, 'chase', 'TROO_RUN4'), ('TROO_RUN4', 1, 3, 'chase', 'TROO_RUN5'),

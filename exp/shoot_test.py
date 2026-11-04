@@ -18,7 +18,8 @@ sec = af.lv.sector_at(x0, y0); spr[i]['x'], spr[i]['y'] = x0, y0
 spr[i]['sec'] = next(j for j, S_ in enumerate(S) if S_ is sec)
 c = af.compile_vis(tex=True, control=True); print(c.stats(), flush=True)
 lay = af.layout(c); npix = af.HT * af.W; NM = sum('mon' in o for o in spr)
-OUT = ['r', 'g', 'b', 'nwst', 'nwtics', 'nam', 'nprnd', 'dbg_fire', 'dbg_shid', 'nmst', 'nmtics', 'nmhp', 'dbg_dsum',
+OUT = ['r', 'g', 'b', 'nwst', 'nwtics', 'nam', 'nprnd', 'nfst', 'nftics', 'nwtid', 'nxlight', 'nflook', 'nfcnt', 'nfrage',
+       'nftid', 'nfu0', 'nfv0', 'dbg_fire', 'dbg_shid', 'nmst', 'nmtics', 'nmhp', 'dbg_dsum',
        'nmx', 'nmy', 'nmca', 'nmsa']
 col = {k: j for j, k in enumerate(OUT)}
 OC = [0] + [next(iter(c.outputs[k])) for k in OUT]
@@ -62,12 +63,16 @@ for t in range(n):
     ok = got_w == want_w and abs(got_m[2] - want_hp) < 1e-3 and (jump is None or got_m[:2] == (jump, 0))
     bad += not ok
     log.append(f"tic {t:3d}: gun {th.STATES[got_w[0]][0]:8s} {got_w[1]} ammo {got_w[2]:2d} fire {O(sh, 'dbg_fire'):.0f} "
+               f"flash {th.STATES[int(round(O(sh, 'nfst')))][0][:6]} {O(sh, 'nftics'):2.0f} tid {O(sh, 'nwtid'):5.1f} "
+               f"face {O(sh, 'nflook'):.0f} {O(sh, 'nfcnt'):2.0f} {O(sh, 'nfrage'):2.0f} ({O(sh, 'nftid'):.0f} {O(sh, 'nfu0'):.0f},{O(sh, 'nfv0'):.0f}) "
                f"aim {O(sh, 'dbg_shid'):6.2f} dmg {O(dec, 'dbg_dsum'):7.3f} | imp {th.STATES[got_m[0]][0]:10s} {got_m[1]:2d} hp {got_m[2]:6.2f}"
                + ('' if ok else f'   <-- ref gun {want_w} hp {want_hp} jump {jump}'))
     print(log[-1], flush=True)
     # ---- copy back (the network's outputs only)
     g = dict(wst=got_w[0], wtics=got_w[1], am=got_w[2], prnd=got_w[3])
-    for k, v in (('wst', 'nwst'), ('wtics', 'nwtics'), ('am', 'nam'), ('prnd', 'nprnd')): x[pl, ch(k)] = round(O(sh, v))
+    for k, v in (('wst', 'nwst'), ('wtics', 'nwtics'), ('am', 'nam'), ('prnd', 'nprnd'), ('fst', 'nfst'), ('ftics', 'nftics'),
+                 ('wtid', 'nwtid'), ('xlight', 'nxlight'), ('flook', 'nflook'), ('fcnt', 'nfcnt'), ('frage', 'nfrage'),
+                 ('ftid', 'nftid'), ('fu0', 'nfu0'), ('fv0', 'nfv0')): x[pl, ch(k)] = round(O(sh, v))
     d = o[drows]
     for k, v in (('mst', 'nmst'), ('mtics', 'nmtics'), ('mhp', 'nmhp')): x[mrows, ch(k)] = torch.round(d[:, col[v]]).to(x.dtype)
     nx_, ny_ = d[:, col['nmx']], d[:, col['nmy']]

@@ -27,7 +27,9 @@ c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
-GUN = dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd')   # player input <- the shot token's output
+GUN = dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd', fst='nfst', ftics='nftics', wtid='nwtid',
+           xlight='nxlight', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0')
+                                                            # player input <- the shot token's output
 MON = dict(mst='nmst', mtics='nmtics', mhp='nmhp')          # each imp's thinker and health <- its decision token
 MPOS = ['nmx', 'nmy', 'nmca', 'nmsa']                       # (and its position and facing)
 ONAMES = ['r', 'g', 'b'] + list(NEXT.values()) + list(GUN.values()) + list(MON.values()) + MPOS

@@ -956,9 +956,27 @@ dies on its health reaching 0 (death rows I-M, then a corpse), and ignores shots
 - Checked: `shoot_test.py 40 25 16 120`: 120 tics vs a Python reference (weapon rows, ammo, random index, damage,
   health, pain/death jumps), all match; damage exact. `exp/shoot_test.png`: walk, pain, fall, corpse.
   `play_live.py 160 100 16 imp` runs headless. (Scripts hang on exit, even with os._exit: kill the tree by PID.)
-- Not yet: weapon animation and muzzle flash (the gun's screen rectangle is static per pixel), sound, vertical
-  autoaim, imps shooting back (A_TroopAttack, fireballs: a moving thinker + box against things), the player's
-  health and face.
+- Not yet: sound, vertical autoaim, imps shooting back (A_TroopAttack, fireballs: a moving thinker + box against
+  things), the player's health.
+
+### Gun animation, muzzle flash, face (2026-11-04)
+- **Texture ids past 256:** the high digit of a texture id takes as many values as needed (`nhi()`: ceil(n/16), at
+  least 16); 258 textures now. A few more one-hot steps per fetch, nothing else.
+- **Gun:** every gun frame (PISG A-C), alone and with the flash (PISFA0) on top, is pasted on one canvas in screen
+  coordinates (texdata `ui['gun']`, `ui['gcanvas']`), so a pixel's place on it is static and only the texture id
+  changes. The flash is Doom's second psprite: its own thinker (PISTOLFLASH 7 tics -> LIGHTDONE), set going by
+  A_FirePistol. Table `psp`: state * 2 + flash -> texture. The shot token outputs the next frame's texture `nwtid`
+  (copied back to `wtid`; pixels read it in the player broadcast). While the flash is lit (`xlight`) every sector is
+  one light level brighter (A_Light1) and the gun is drawn at full light.
+- **Face (Doom's ST_updateFaceWidget, part):** dead; rampage after fire held 70 tics; else looking straight / right
+  / left at random (Doom's table, P_Random % 3) for 17 tics; pain level 4 - floor(min(hp,100)*5/101). The 42 faces
+  sit on one canvas size backed by the bar, 16 to a texture (an atlas: 3 textures instead of 42, ~6k prefix tokens
+  instead of 86k); table `face`: index -> atlas texture and cell; the face pixels add the cell's offset to their
+  static place (no multiply). State `flook fcnt frage`, picture `ftid fu0 fv0`, all on the shot token, copied back.
+- **Engine bug found:** the probe scores 4096 queries x all texture keys at once; with 258 textures that passed 2^31
+  entries and the GPU's nonzero() overflowed (asked for 33M GiB). Query chunks now keep score blocks <= 2^30.
+- Checked: `shoot_test.py 160 100 16 80`: all 80 tics match the reference; frames show the gun frames, the flash and
+  the brighter room; face crops show it looking around, then the rampage face.
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what

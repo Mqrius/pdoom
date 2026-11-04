@@ -716,9 +716,12 @@ class Engine:
         bk = s._bucket.get(key) if s.roles is not None else None
         if bk is not None:                                             # a lookup: only the query's own bucket of keys
             num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5, hard); inv_ = False
-        for i in range(0, len(open_) if bk is None else 0, 4096):     # bounded score matrices
-            oq = open_[i:i + 4096]
-            sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
+        # bounded score matrices: at most 2^30 entries (4096 queries x 524k texture keys passed 2^31, where the GPU's
+        # nonzero() overflows its count and asks for petabytes)
+        CQ = max(1, min(4096, 2 ** 30 // max(1, kq.shape[1])))
+        for i in range(0, len(open_) if bk is None else 0, CQ):
+            oq = open_[i:i + CQ]
+            sco = (q[i:i + CQ][:, qi] @ kq) * D ** -0.5
             if not planned_big or s._causal[key]:
                 sco = sco.masked_fill(vpos[None, :] > oq[:, None], float('-inf'))
             if planned_big:                                            # planned: a fixed size (no sync), and only the

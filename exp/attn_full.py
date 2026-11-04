@@ -124,6 +124,7 @@ def _compile_vis(tex=False, control=False):
             f_, c_, lev, ft, ct_ = own; bf, bc = bk
             out = {1: D('k1') + on(D('a1'), f_) + on(D('b1'), c_) + on(D('d1'), bf),      # texture pegging
                    5: D('k5') + on(D('a5'), f_) + on(D('b5'), c_) + on(D('e5'), bc), 10: ft, 11: ct_}
+            if hud: lev = lev + c.shared['xlight']                                   # the muzzle flash lights the world
             n = lev + D('fake'); n = n - c.relu(n - 15.0) + c.relu(-n)                  # Doom: startmap = (15 - n) * 4
             out[12] = on(D('g12'), (15.0 - n) * 4.0); out[13] = on(D('g13'), (15.0 - lev) * 4.0)
             sky = c.cstep(ct_ - SKY + 0.5, S=100) - c.cstep(ct_ - SKY - 0.5, S=100)
@@ -257,7 +258,8 @@ def _compile_vis(tex=False, control=False):
             return c.buf(t_ - nn * TS)
         # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
         # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
-        tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
+        NH = nhi()                                                 # values of the high digit (16: 256 ids)
+        tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(NH)], [I('%sl%d' % (pf, i)) for i in range(16)],
                      I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
         txl = [I('tx%d' % i) for i in range(3 * RB)]; tal = [I('ta%d' % i) for i in range(RB)]   # one block's rows
         tbn = I('tbn')                                             # the block's number (an input is made once: I() makes a new channel per call)
@@ -265,11 +267,11 @@ def _compile_vis(tex=False, control=False):
         tpo = [I('tp%d' % i) for i in range(2 * MAXP)]           # see-through columns: posts (start, end) x MAXP
 
         def onehots(tid):
-            # texture id as two base-16 one-hots
-            T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-            hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
+            # texture id as two one-hots: tid // 16 (NH values) and tid % 16
+            T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, NH)] + [lit(0.0)]
+            hi_d = sum(T[1:NH], lit(0.0)); lo_v = tid - hi_d * 16.0
             Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-            return [T[k] - T[k + 1] for k in range(16)], [Lt[k] - Lt[k + 1] for k in range(16)]
+            return [T[k] - T[k + 1] for k in range(NH)], [Lt[k] - Lt[k + 1] for k in range(16)]
 
         def column_of(tid, u_t, vals, alpha, who, oh_blk=None):
             """The texture token nearest u_t of texture tid (and block oh_blk, a one-hot; None: any block, all of a
@@ -458,6 +460,11 @@ def _compile_vis(tex=False, control=False):
         btid, bu, bv, du, dv = I('btid'), I('bu'), I('bv'), I('du'), I('dv')
         tid_b = btid + c.on(show, ui['dig0'] + dig - btid)
         u_b, v_b = bu + c.on(show, du - bu), bv + c.on(show, dv - bv)
+        # the face: its atlas texture and cell (player state, from the shot token's face logic) plus where in the
+        # face this pixel is (static)
+        isface = I('isface'); S_ = c.shared
+        tid_b = tid_b + c.on(isface, S_['ftid'] - tid_b)
+        u_b = u_b + c.on(isface, I('fu') + S_['fu0'] - u_b); v_b = v_b + c.on(isface, I('fv') + S_['fv0'] - v_b)
         tid = c.on(1.0 - isbar, tid) + c.on(isbar, tid_b)
         u_t, v_t = c.on(1.0 - isbar, u_t) + c.on(isbar, u_b), c.on(1.0 - isbar, v_t) + c.on(isbar, v_b)
     texel = fetch(tid, u_t, v_t)
@@ -510,9 +517,11 @@ def _compile_vis(tex=False, control=False):
         colour = [c.on(1.0 - isbar, colour[i]) + c.on(isbar, texel[i]) for i in range(3)]   # the bar is unlit
         # ---- weapon: one more see-through layer on top, at a static place on the screen
         isw = I('isweap')
-        tex_w = fetch(lit(float(ui['wpn'])), I('wu'), I('wv'), alpha=True)   # every pixel asks: gating it to the gun's rectangle split the pixel group (slower)
+        # the frame (and flash) is the texture id: the canvas place is static (texdata's gun canvas)
+        tex_w = fetch(c.shared['wtid'], I('wu'), I('wv'), alpha=True)   # every pixel asks: gating it to the gun's rectangle split the pixel group (slower)
         opw = c.cstep(isw + tex_w[3] - 1.5, S=100)
-        colour = [c.sel(opw, 0.85 * tex_w[i]) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
+        wl = 0.85 + 0.15 * c.shared['xlight']                  # lit by the flash
+        colour = [c.sel(opw, c.mul(wl, tex_w[i])) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     if control: ct.control_stage(c)
     if hud: shot_stage(c)
@@ -638,6 +647,10 @@ def shot_stage(c):
         return [(AND(ready, fire_b, c.cstep(am - 0.5, S=100)), float(thk.SID['PISTOL1']))]
     T = thk.step(c, isshot, I('wst'), I('wtics'), jumps)
     fire = thk.action(c, T['act'], 'firepistol')
+    # the flash: its own thinker, set going by A_FirePistol (P_SetPsprite(ps_flash)); lit while in its flash row
+    F = thk.step(c, isshot, I('fst'), I('ftics'), lambda F: [(fire, float(thk.SID['PISTOLFLASH']))])
+    flash = is_(F['st'], float(thk.SID['PISTOLFLASH']))
+    wtid = thk.read(c, 'psp', T['st'] * 2.0 + flash, isshot)['tid']     # what the next frame shows
     prnd = I('prnd')
     v3 = thk.read(c, 'rnd', prnd, isshot, ['v3'])['v3']
     dmg = c.on(isshot, c.sel(fire, 5.0 * (v3 + 1.0)))
@@ -647,7 +660,22 @@ def shot_stage(c):
     h = [c.on(isshot, c.sel(fire, is_(shid, float(i)))) for i in ids]
     c.shot = dict(h=h, dmg=dmg, who=isshot)
     c.output('nwst', T['st']); c.output('nwtics', T['tics']); c.output('nam', am - fire)
+    c.output('nfst', F['st']); c.output('nftics', F['tics']); c.output('nwtid', wtid); c.output('nxlight', flash)
     c.output('nprnd', prnd + 1.0 - 256.0 * c.cstep(prnd - 254.5, S=100))
+    # ---- the face (Doom's ST_updateFaceWidget, the parts we have): dead; rampage after fire held 70 tics; else it
+    # looks straight, right or left (P_Random % 3: Doom's M_Random) for 17 tics at a time. The pain level (0 healthy
+    # .. 4) from health: 4 - floor(min(health, 100) * 5 / 101). (Damage reactions: with the imps' attacks.)
+    hp = I('hp')
+    lvl = 4.0 - sum((c.cstep(hp - t + 0.5, S=100) for t in (21.0, 41.0, 61.0, 81.0)), lit(0.0))
+    cnt = I('fcnt'); again = c.cstep(0.5 - cnt, S=100)
+    ri = prnd + 100.0; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
+    look = I('flook') + c.sel(again, thk.read(c, 'rnd', ri, isshot, ['v3'])['v3'] - I('flook'))
+    rage = I('frage') + 1.0; rage = c.sel(fire_b, rage - c.relu(rage - 70.0))
+    dead = c.cstep(0.5 - hp, S=100); ramp = c.cstep(rage - 69.5, S=100)
+    idx = 41.0 * dead + c.sel(1.0 - dead, 8.0 * lvl + 7.0 * ramp + c.sel(1.0 - ramp, look))
+    fc = thk.read(c, 'face', idx, isshot)
+    c.output('nflook', look); c.output('nfcnt', cnt - 1.0 + c.sel(again, 18.0 - cnt)); c.output('nfrage', rage)
+    c.output('nftid', fc['tid']); c.output('nfu0', fc['u0']); c.output('nfv0', fc['v0'])
     c.output('dbg_fire', fire); c.output('dbg_shid', shid)
 
 
@@ -689,7 +717,12 @@ HUD = ['am', 'hp', 'ap']                                    # ammo, health, armo
 HUD0 = (50.0, 100.0, 0.0)                                   # Doom's start (until pickups and damage change them)
 # the player's game state besides movement: the weapon's thinker (state row, tics), the random index (counts tics,
 # 0..255: every draw is RNDTABLE at it plus a fixed offset per use), the fire button
-GAME = dict(wst=(0.0, 40.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), bfire=[0.0, 1.0])
+# the flash's thinker (Doom's second psprite), the gun's texture (frame, flash: copied back from the shot token so
+# the pixels have it from the start), the flash's extra light (A_Light1: one light level, everywhere)
+GAME = dict(wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), bfire=[0.0, 1.0], fst=(0.0, 60.0),
+            ftics=(-1.0, 10.0), wtid=(0.0, 1024.0), xlight=[0.0, 1.0],
+            flook=(0.0, 2.0), fcnt=(0.0, 17.0), frage=(0.0, 70.0), ftid=(0.0, 1024.0), fu0=(0.0, 128.0), fv0=(0.0, 128.0))
+# (the face: where it looks, tics until it looks again, tics fire has been held; and its picture, copied back)
 def spr_rows():
     """The sprite table (thinker.TABLES['spr']): row frame * 8 + rotation of the (one) monster type: e = (texture id,
     width, height, left offset, top offset, mirrored) as the sprite's fields."""
@@ -702,12 +735,35 @@ def spr_rows():
 thk.TABLES['spr'] = spr_rows
 
 
+def psp_rows():
+    """The weapon's picture (thinker.TABLES['psp']): row state * 2 + flash on -> the gun canvas texture."""
+    gun = tex_data()[7]['gun']; tid = np.zeros(2 * len(thk.STATES))
+    for i, s_ in enumerate(thk.STATES):
+        if s_[0].startswith('PISTOL') and s_[0] != 'PISTOLFLASH':
+            for fl in (0, 1): tid[2 * i + fl] = gun[('ABC'[s_[1]], bool(fl))]
+    return dict(tid=tid)
+thk.TABLES['psp'] = psp_rows
+
+
+def face_rows():
+    """The status bar face (thinker.TABLES['face']): Doom's face index -> its atlas texture and cell (texdata)."""
+    f = np.array(tex_data()[7]['face'], float)
+    return dict(tid=f[:, 0], u0=f[:, 1], v0=f[:, 2])
+thk.TABLES['face'] = face_rows
+
+
 _tex = {}
 def tex_data():
     if 'v' not in _tex:
         import texdata
         _tex['v'] = texdata.build(lv, mp, ml)
     return _tex['v']
+
+
+def nhi():
+    """Texture ids are two digits, tid // 16 and tid % 16; the high one takes as many values as there are textures
+    (at least 16: 256 ids, as before)."""
+    return max(16, -(-len(tex_data()[0]) // 16))
 
 
 def nwalls(tex):
@@ -758,7 +814,8 @@ def prefix_inputs(c):
     for pf in 'ts':
         nt = len(ids_[pf]); rows = start + np.arange(nt * TS * NBLK); start = rows[-1] + 1
         ti = np.repeat(ids_[pf], TS * NBLK); cc = np.tile(np.repeat(np.arange(TS), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * TS)
-        for i in range(16): put(rows, '%sh%d' % (pf, i), ti // 16 == i); put(rows, '%sl%d' % (pf, i), ti % 16 == i)
+        for i in range(nhi()): put(rows, '%sh%d' % (pf, i), ti // 16 == i)
+        for i in range(16): put(rows, '%sl%d' % (pf, i), ti % 16 == i)
         for i in range(NBLK): put(rows, '%sb%d' % (pf, i), bb == i)
         put(rows, 'tbn', bb)                                       # the block's number (fetch returns it)
         k1, k2 = 2 * (cc + 0.5), -(cc + 0.5) ** 2
@@ -935,6 +992,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         ui = tex_data()[7]; HV = int(round(HT * 168 / 200))
         for k, val in zip(HUD, hud): vals[k][pl] = val
         vals['wst'][pl], vals['wtics'][pl] = thk.SID['PISTOL'], 1.0          # the pistol, ready; random index 0
+        vals['fst'][pl], vals['ftics'][pl] = thk.SID['LIGHTDONE'], -1.0      # no flash
+        vals['wtid'][pl] = ui['gun'][('A', False)]
+        vals['ftid'][pl], vals['fu0'][pl], vals['fv0'][pl] = ui['face'][0]            # looking straight, healthy
         vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
         vals['isshot'][lay['shot']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
@@ -949,7 +1009,10 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
                 dsum['du'] += m_ * (X - x0) * TS / td.UI_DW; dsum['dv'] += m_ * (Yb - td.UI_NUMY) * TS / td.UI_DH
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
-        sw_, sh_, lo_, to_ = ui['woff']; x1 = 1 - lo_; ytop = 84.0 - (100.5 - (32 - to_))   # Doom's psprite placement
+        fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
+        m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
+        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0); pix('fv', m_, (Yb - fy0) * TS / 128.0)
+        x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
         pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_); pix('wv', m_, (Y - ytop) * TS / sh_)
     if 'qcs' in c.inputs:
