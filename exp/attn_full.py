@@ -160,7 +160,14 @@ def _compile_vis(tex=False, control=False):
     # bottom from eye height at that distance (and door frames far above its top). It also bounds a wall's peel score
     # (1 + 1.41 * 4096 / (8 * 64) ~ 12) below the "taken" penalty LAM = 20: a step edge 2 units away scored ~31 and was
     # picked again after it was taken (one wall twice in a list, and the list ran out early: a far black spot).
-    seen = c.step(ad - 8.0 / SC)
+    if tex:
+        # ... but only beside the segment: within 8 units of its line *and* level with it (between its ends, +- 8). The
+        # line's distance alone also dropped far walls seen nearly edge-on (their line passes close to the eye).
+        a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
+        wlen = I('wlen') + boff - aoff                         # its length (sprites: their width, per rotation frame)
+        beside = c.step(a0 + 8.0 / SC) - c.step(a0 - wlen - 8.0 / SC)
+        seen = 1.0 - c.sel(1.0 - c.step(ad - 8.0 / SC), beside)
+    else: seen = c.step(ad - 8.0 / SC)
     # Back faces: a one-sided line seen from its left (its missing side: Doom's front is the right) is never drawn, as in
     # Doom. Behind the walls in front of it this did not matter, except in the column through a corner where it meets
     # a front-facing wall at the same depth: it could win there and draw its missing side (a full-height dotted column).
@@ -209,7 +216,6 @@ def _compile_vis(tex=False, control=False):
         sfx = [c.sel(left, b_) + c.sel(1.0 - left, a_) for a_, b_ in zip(sR, sL)]  # the side facing the camera
         # floor / ceiling tests stop where this side's floor and ceiling visibly stop (missing textures: see texdata)
         payload = dig + th(lo, True, low=True) + th(hi, True) + th(sfx[15], False) + th(sfx[16], False) + [ia, ib]
-        a0 = c.mul(ex, px - ax) + c.mul(ey, py - ay)           # camera along the wall from A (scaled units)
         e0 = c.mul(ex, ca) + c.mul(ey, sa); e1 = c.mul(ey, ca) - c.mul(ex, sa)   # ray direction along the wall
         payload += [a0, e0, e1] + sfx + [ff, fc]
         # 1 / height of the floor and ceiling above or below the eye: a flat pixel's inverse depth is then |v| times it
@@ -221,7 +227,7 @@ def _compile_vis(tex=False, control=False):
         payload += th(sfx[18], False) + th(sfx[19], False)    # see-through layer: top and bottom
         # its length (walls: an input; sprites: their width, boff - aoff, per rotation frame for monsters): a hit is
         # clamped onto the entry it belongs to (last in the payload, so earlier indices stay put)
-        payload.append(I('wlen') + boff - aoff); WLEN = len(payload) - 1
+        payload.append(wlen); WLEN = len(payload) - 1
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
