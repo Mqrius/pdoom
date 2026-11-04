@@ -1085,6 +1085,42 @@ order; snap.py cmp: 0 pixels differ. The stock model is unchanged (the "runs in 
   sprite behind any non-shootable ones (a shootable flag per sprite: live imps; barrels later). Only the crosshair
   pixel computes it (per-row planned outputs).
 
+### Structural planning (2026-11-05): big-picture item 4, done
+The probe frame no longer decides which tokens supply keys. `Engine._structure(x)` (run by plan when `eng.writable`
+is set; `af.engine` sets it from `af.writable(c)`) works out, from the weights alone, which channels can ever be
+non-zero on which tokens:
+- **What the host may write** is declared: `af.writable(c)` = [(flag channels, input channels)]: on rows where a flag
+  is non-zero those inputs may change (the FEED copy-back on the player and movers, the buttons, sector world state).
+  Any other input that is 0 in the embedded frame is 0 forever. That declaration is the whole assumption.
+- **Exact zeros only:** tokens are grouped by input pattern (which inputs can be non-zero: 3,600 patterns at full res);
+  per layer a unit is 0 where all its gate inputs are 0 (silu(0) = 0) or all its up inputs are; a head's output is 0
+  where its gate provably stays shut (gate inputs all constant: its exact value); channel-reuse clears (compiler
+  `_reuse`: constant gate, one channel in and out, factor -1) empty their channel. Everything else counts as maybe.
+- **Per head:** candidates = tokens whose key can be non-zero; the query dims any open query can use; visible = the
+  candidates whose key can meet those dims. The probe then uses these sets (keys 0 on this frame are still computed
+  and scored) and only measures margins, hard picks and lookups as before.
+- **Checked on every plan:** the probe's actual open queries, non-zero keys, query dims and visible keys must lie
+  inside the structural sets, or plan raises ("unsound"). This caught one real case on the first run: a clear
+  leaves ~1e-35 where a cancelling product left dust (fp32 underflow inside the clear), so "zero" means |x| < 1e-20
+  (`DUST`).
+- **Result:** 0 pixels changed (snap cmp), imp_test 48/48, shoot_test 120/120, attack_test identical tic for tic.
+  Frame time unchanged at full res (58.8 -> 59.4 ms in graph_prof, noise); planning +4.3 s (the analysis).
+  Widened 20 of 100 heads: the keyon heads (~1,370 line copies, as keyon already forced) and the three column-peel
+  heads (+200 sprite keys each: the analysis cannot prove an off-screen sprite stays unlisted; cheap). Every gate's
+  open set is provable (no "cannot prove shut" heads): the probe's open queries are the structural ones.
+- `keyon` is now only a cross-check (plan logs candidates outside a head's keyon flags). `STRUCT=0`: the old way.
+  Debug tools: `exp/struct_trace.py W H K row layer head` (why a token is a candidate), `exp/struct_sound.py W H K row`
+  (first layer where a token holds a non-zero the analysis calls 0), `exp/head_of.py` (which attend is head (l, h)).
+- Not done: token groups and units per group could also come from the structure (they already follow from the open
+  and visible sets, which are now structural); probe-free planning would still need margins (hard picks, lookups).
+
+### qwenlab (github.com/DeepakSingh98/qwenlab, read 2026-11-05)
+Qwen3.5-9B with 2,382 constructed layers appended (a tiny ML lab: trains six small transformers in DeltaNet-state
+weight memories, AdamW in-circuit). Same toolbox as qwenTPU/QwenPU (DeltaNet heads as RAM, custom tick executor with
+graph capture, fp64 reference to 1e-15). New framing: Qwen's own 32 layers stay intact and *talk*; it calls the lab
+through a tool call (grammar-masked logits, a printer forcing the tool response), and lab positions skip Qwen's
+layers. For us: "Qwen plays Doom through a tool call" is a possible stock-runtime / tweet variant.
+
 ### Big picture: where to go next (discussed 2026-11-04, end of day)
 Speed and soundness levers, roughly by impact (owner agreed to note them; none started):
 1. **Spans, the way Doom renders:** walls per column (one slice, top/bottom clip, texture step), floors and ceilings
@@ -1098,7 +1134,7 @@ Speed and soundness levers, roughly by impact (owner agreed to note them; none s
 3. **Fuse runs of MLP-only layers per group (engine only):** pixels pass layers 42-48 with no attention at all;
    one kernel could run the stretch with values kept on-chip (a megakernel per stretch) instead of 7 launches and 7
    round trips through GPU memory. Attacks depth, our cost floor.
-4. **Structural planning:** derive key candidates, token groups and units per group from the compiler (a value made by
+4. **Structural planning (done 2026-11-05, see above):** derive key candidates, token groups and units per group from the compiler (a value made by
    c.on(flag, ...) is 0 wherever the flag is 0: infer each channel's token kinds), as keyon does by hand; the probe then
    only measures margins. Removes the class of bugs where the probe frame decides structure (table row 1, damage keys,
    unseen walls) and speeds planning.

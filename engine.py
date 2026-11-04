@@ -21,6 +21,10 @@ import torch.nn.functional as F
 from progress import log
 
 GATE_SHUT = -20.0          # sigmoid(-20) = 2e-9: such a token's attention output is dropped
+# Structural planning's notion of zero: a channel-reuse clear (x + (-x)) leaves a value of ~1e-35 (fp32 underflow inside
+# the clear) where a cancelling product left dust; nothing meaningful is that small (values are >= ~1e-6)
+DUST = 1e-20
+STRUCT = os.environ.get('STRUCT', '1') != '0'   # STRUCT=0: plan from the probe frame alone (the old way; for comparison)
 CHUNK = int(__import__('os').environ.get('CHUNK', 8192))   # tokens per chunk for sparse products
 TOPK = int(__import__('os').environ.get('TOPK', 8))   # planned big heads: weights kept per query (the softmax is sharp)
 
@@ -739,6 +743,23 @@ class Engine:
         open_ = (g > GATE_SHUT).any(1).nonzero(as_tuple=True)[0]
         if len(open_) == 0: return open_, 0, None
         last = int(open_.max()) + 1                                    # causal: later keys cannot matter
+        sk = (getattr(s, '_struct', None) or {}).get(key)
+        if sk is not None:                                             # structure (plan): every token whose key can
+            if not bool(sk['open_t'][open_].all()):                    # ever be non-zero, not only this frame's
+                raise ValueError(f'structure: head {key}: a query opens that the analysis says stays shut (unsound)')
+            kv = L['kvar']
+            pc = torch.cat([(_gather(x, t, kv.cols).abs() > DUST).any(1).nonzero(as_tuple=True)[0] + t.start
+                            for t in _chunks(slice(0, last), x.shape[0])])
+            cand = sk['cand'][sk['cand'] < last]
+            if not bool(torch.isin(pc, cand).all()):
+                bad = pc[~torch.isin(pc, cand)]
+                raise ValueError(f'structure: head {key}: a key is non-zero that the analysis says is always 0 (unsound): '
+                                 f'{len(bad)} tokens, first {bad[:5].tolist()}, channels '
+                                 f'{kv.cols[(x[bad[0], kv.cols].abs() > DUST)].tolist()[:8]}')
+            if key in getattr(s, 'keyon', {}):                        # (a declaration should cover the analysis)
+                ko = (x[:last, s.keyon[key]] != 0).any(1)
+                if not bool(ko[cand].all()): log(f'structure: head {key}: {int((~ko[cand]).sum())} candidates outside its keyon flags')
+            return open_, last, cand
         if key in getattr(s, 'keyon', {}):
             return open_, last, (x[:last, s.keyon[key]] != 0).any(1).nonzero(as_tuple=True)[0]
         kv = L['kvar']
@@ -786,7 +807,18 @@ class Engine:
             if nb: k, pos = torch.cat([bank['k'], k]), torch.cat([bank['pos'], cand])
             qd = (q[:, qi] != 0).any(0)
             vis_m = (k[:, ki[qd]] != 0).any(1)
-            if key in getattr(s, 'keyon', {}): vis_m[nb:] = True                       # declared key tokens: all of them, always
+            sk = (getattr(s, '_struct', None) or {}).get(key)
+            if sk is not None:                                         # structure: the dims any open query can ever
+                qd_ = (q[:, qi].abs() > DUST).any(0)
+                if not bool(sk['qd'][qd_].all()):                      # use, and the frame keys that can ever meet them
+                    raise ValueError(f'structure: head {key}: a query dim is non-zero that the analysis says is 0 (unsound)')
+                probe_m = (k[:, ki[qd_]].abs() > DUST).any(1); probe_m[:nb] = False
+                vis_m = (k[:, ki[sk['qd']]] != 0).any(1)               # (prefix keys: static, their values decide)
+                vis_m[nb:] = sk['vis_t'][cand]
+                if not bool(vis_m[probe_m].all()):
+                    raise ValueError(f'structure: head {key}: a key is visible that the analysis says never is (unsound)')
+                if s._rec is not None: s._rec[key]['vis_probe'] = int(probe_m.sum()) + int(vis_m[:nb].sum())
+            elif key in getattr(s, 'keyon', {}): vis_m[nb:] = True                     # declared key tokens: all of them, always
             vi = pos[vis_m]; k = k[vis_m]; nP = int(vis_m[:nb].sum())
             vv = vs(x, sc, vi[nP:], compact=True).to(s.dt)
             if nb: vv = torch.cat([bank['v'][vis_m[:nb]], vv])
@@ -906,6 +938,125 @@ class Engine:
         return invis.to(s.dt), cnt, VP
 
     @torch.no_grad()
+    def _structure(s, x):
+        """Which channels can ever be non-zero on which tokens, from the weights and what the host may write
+        (s.writable: [(flag channels, channels)]: on rows where a flag channel is non-zero the host may write those
+        channels, every frame; every other input stays as x has it). Per head: the tokens whose gate can open, whose
+        key can be non-zero (candidates), and which of those an open query can ever see. Exact zeros only, so the
+        result holds on every frame: a unit is 0 where all its gate's inputs are 0 (silu(0) = 0) or all its up's are,
+        a head's output 0 where its gate stays shut (the engine drops those), sums of zeros 0. Tokens with the same
+        input pattern (which inputs can be non-zero) behave the same, so it runs on the patterns (a few thousand).
+        Conservative elsewhere: two non-zero values that always cancel count as maybe non-zero."""
+        N, H, dev = x.shape[0], s.H, x.device; t0 = time.time()
+        B_ = 4096
+        used = torch.zeros(H, dtype=torch.bool, device=dev)
+        for i in range(0, N, B_): used |= (x[i:i + B_] != 0).any(0)
+        wr = []
+        for fl, ch in s.writable:                                      # the rows each declaration covers
+            fl = torch.as_tensor(fl, device=dev, dtype=torch.long); ch = torch.as_tensor(ch, device=dev, dtype=torch.long)
+            rows = torch.cat([(x[i:i + B_][:, fl] != 0).any(1).nonzero(as_tuple=True)[0] + i for i in range(0, N, B_)])
+            wr.append((rows, ch))
+        wch = torch.zeros(H, dtype=torch.bool, device=dev)
+        for _, ch in wr: wch[ch] = True
+        cin = (used | wch).nonzero(as_tuple=True)[0]
+        pos = torch.full((H,), -1, dtype=torch.long, device=dev); pos[cin] = torch.arange(len(cin), device=dev)
+        m = torch.cat([x[i:i + B_][:, cin] != 0 for i in range(0, N, B_)])
+        for rows, ch in wr:
+            if len(rows): m[rows[:, None], pos[ch][None, :]] = True
+        U, inv = torch.unique(m, dim=0, return_inverse=True); del m
+        Pn = len(U); Z = torch.zeros(Pn, H, dtype=torch.bool, device=dev); Z[:, cin] = U; del U
+        # constant channels (the ballast): the same non-zero value on every token, never written; a gate that reads
+        # nothing else is that constant exactly
+        written = wch.clone()
+        for L in s.layers:
+            written[L['dn'].rows] = True
+            for Hd in L.get('heads', []): written[Hd['o'].rows] = True
+        x0 = x[0]; const = (x0 != 0) & ~written
+        for i in range(0, N, B_): const &= (x[i:i + B_] == x0).all(0)
+        cval = torch.where(const, x0, torch.zeros_like(x0)).double()
+        ss = torch.cat([(x[i:i + B_].double() ** 2).sum(1) for i in range(0, N, B_)])
+        sc0 = float(torch.rsqrt(ss[0] / H + s.eps)) if float((ss.max() - ss.min()) / ss.max()) < 1e-12 else None
+
+        def anyof(r, c, n_out, src):                                   # (P, n_out): any src[p, c] over entries (r, c)
+            out = torch.zeros(src.shape[0], n_out, dtype=torch.bool, device=dev)
+            if len(r) == 0: return out
+            A = torch.sparse_coo_tensor(torch.stack([r, c]), torch.ones(len(r), device=dev), (n_out, src.shape[1])).coalesce()
+            for p0 in range(0, src.shape[0], 1024):
+                out[p0:p0 + 1024] = (torch.sparse.mm(A, src[p0:p0 + 1024].T.float()) > 0).T
+            return out
+        def clears(gp, up, dn):
+            """The compiler's channel-reuse clears (compiler._reuse): a unit whose gate reads only constants, whose up
+            reads one channel and whose down writes only that channel, with silu(gate) * up * down = -1: it adds the exact
+            negative of what the channel holds (powers of two: exact in fp32), so afterwards the channel is 0 on every
+            token, whatever it held. (units mask, channels cleared)"""
+            M = gp.n_out; one = lambda t: torch.zeros(M, dtype=torch.long, device=dev).index_add_(0, t, torch.ones_like(t))
+            nu, nd = one(up.r), one(dn.c)
+            gnc = torch.zeros(M, dtype=torch.long, device=dev).index_add_(0, gp.r, (~const[gp.c]).long())
+            cand_u = (nu == 1) & (nd == 1) & (gnc == 0)
+            if sc0 is None or not bool(cand_u.any()): return torch.zeros(M, dtype=torch.bool, device=dev), torch.zeros(0, dtype=torch.long, device=dev)
+            gv = torch.zeros(M, dtype=torch.float64, device=dev).index_add_(0, gp.r, gp.v.double() * cval[gp.c]) * sc0
+            uc = torch.full((M,), -1, dtype=torch.long, device=dev); uv = torch.zeros(M, dtype=torch.float64, device=dev)
+            uc[up.r] = up.c; uv[up.r] = up.v.double()
+            dc = torch.full((M,), -2, dtype=torch.long, device=dev); dv = torch.zeros(M, dtype=torch.float64, device=dev)
+            dc[dn.c] = dn.r; dv[dn.c] = dn.v.double()
+            f = gv * torch.sigmoid(gv) * uv * sc0 * dv
+            u = cand_u & (uc == dc) & ((f + 1.0).abs() < 1e-12)
+            ch = torch.unique(dc[u])
+            # (another write to a cleared channel in the same layer would be the next value, made after the clear: none)
+            other = torch.isin(dn.r, ch) & ~u[dn.c]
+            if bool(other.any()): u = u & ~torch.isin(dc, torch.unique(dn.r[other])); ch = torch.unique(dc[u])
+            return u, ch
+        S = {}
+        tr = getattr(s, 'trace_row', None)                             # (debugging: what one token's pattern picks up)
+        if tr is not None: tr = int(inv[tr]); s._trace = {}; s._trace_in = Z[tr].nonzero(as_tuple=True)[0]
+        for li, L in enumerate(s.layers):
+            if L['kind'] == 'attn':
+                Z0 = Z.clone()                                         # heads read the residual from before the layer
+                for h, Hd in enumerate(L['heads']):
+                    g, D = Hd['g'], Hd['D']
+                    nc = ~const[g.c]
+                    gmay = anyof(g.r[nc], g.c[nc], g.n_out, Z0)
+                    if sc0 is None: open_p = torch.ones(Pn, dtype=torch.bool, device=dev)
+                    else:
+                        gval = torch.zeros(g.n_out, dtype=torch.float64, device=dev).index_add_(
+                            0, g.r[~nc], g.v[~nc].double() * cval[g.c[~nc]]) * sc0
+                        open_p = (gmay | (gval > GATE_SHUT)[None, :]).any(1)
+                    q, k, kv, v, o = Hd['q'], Hd['k'], Hd['kvar'], Hd['v'], Hd['o']
+                    cand_p = anyof(kv.r, kv.c, kv.n_out, Z0).any(1)
+                    kd, qdim = anyof(k.r, k.c, D, Z0), anyof(q.r, q.c, D, Z0)
+                    qi, ki = Hd['qk']; qrow, krow = q.rows[qi], k.rows[ki]
+                    qd = qdim[open_p][:, qrow].any(0)
+                    vis_p = cand_p & kd[:, krow[qd]].any(1)
+                    vdim = anyof(v.r, v.c, D, Z0).any(0)               # any token's value can be read
+                    b = s.bank.get((li, h))
+                    if b is not None: vdim[v.rows] |= (b['v'] != 0).any(0) | (b['vsum'] != 0)
+                    och = torch.unique(o.r[vdim[o.c]])
+                    if len(och) and bool(open_p.any()): Z[open_p.nonzero(as_tuple=True)[0][:, None], och[None, :]] = True
+                    S[(li, h)] = dict(open_t=open_p[inv], cand=cand_p[inv].nonzero(as_tuple=True)[0], vis_t=vis_p[inv], qd=qd)
+            dn = L['dn']
+            if len(dn.r):
+                gp, up = L['gp'], L['up']
+                unit = anyof(gp.r, gp.c, gp.n_out, Z) & anyof(up.r, up.c, up.n_out, Z)
+                if tr is not None: Zb = Z[tr].clone()
+                clr, cch = clears(gp, up, dn)                          # channel reuse: an exact clear empties its channel
+                if len(cch): Z[:, cch] = False
+                Z |= anyof(dn.r, dn.c, H, unit & ~clr)
+                if tr is not None: s._trace[li] = ((Z[tr] & ~Zb).nonzero(as_tuple=True)[0], unit[tr].nonzero(as_tuple=True)[0])
+            if tr is not None: s._trace.setdefault('Z', {})[li] = Z[tr].clone()
+            if li % 10 == 0: log(f'structure: layer {li} of {len(s.layers)}')
+        log(f'structure: {Pn} input patterns over {N} tokens, {len(S)} heads, {time.time() - t0:.1f} s')
+        return S
+
+    def _struct_open_extra(s, rec):
+        """Heads whose gate the analysis cannot prove shut on tokens the probe frame found shut: (head, tokens)."""
+        out = []
+        for key, sk in (s._struct or {}).items():
+            pm = torch.zeros_like(sk['open_t']); pm[rec[key]['open']] = True
+            n = int((sk['open_t'] & ~pm).sum())
+            if n: out.append((key, n))
+        return out
+
+    @torch.no_grad()
     def set_prefix(s, P, rows, cols, vals, chunk=8192):
         """Cache P prompt tokens given compactly (their non-zero inputs: row < P, channel, value), never as a dense
         matrix: per head, the keys and values of those that can be seen, positioned before the frame's tokens (at
@@ -957,6 +1108,7 @@ class Engine:
             s._full, s._N = True, x.shape[0]
             outs = [([r - prefix for r in rs], ch) for rs, ch in outs]; x = x[prefix:]
             s.prefix_info = f'{prefix} prefix tokens cached ({nb} key rows)'
+        s._struct = s._structure(x) if getattr(s, 'writable', None) is not None and STRUCT else None
         log(f'plan: probe frame ({x.shape[0]} tokens)')
         s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
         # The compiler's power-of-two ballast makes every token's sum of squares the same constant (other values
@@ -1017,6 +1169,15 @@ class Engine:
                         for gi in range(G):
                             if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
         s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis'), r.get('inv', False)) for li, r in rec.items()}
+        s.struct_info = None
+        if s._struct is not None:                                      # what the structure added over the probe frame
+            add = [(len(r['vis']) - r['vis_probe'], key) for key, r in rec.items() if 'vis_probe' in r]
+            ext = sorted((a, k_) for a, k_ in add if a > 0)[::-1]
+            s.struct_info = dict(heads=len(add), widened=len(ext), keys_added=sum(a for a, _ in ext), top=ext[:8],
+                                 open_extra=s._struct_open_extra(rec))
+            log(f'plan: structure widened {len(ext)} of {len(add)} heads, {sum(a for a, _ in ext)} keys added; top {ext[:5]}')
+            if s.struct_info['open_extra']: log(f'plan: gates the analysis cannot prove shut (probe-closed): {s.struct_info["open_extra"][:8]}')
+            s._struct = None
         gP = int(inv[N])                                               # the prefix's group: it must need no unit
         if plans[gP]: raise ValueError('prefix: its tokens would need units (not pure data)')
         members[gP] = members[gP][members[gP] < N]
@@ -1071,7 +1232,7 @@ class Engine:
 
     def save(s, path):
         """The engine (weights, prefix bank, plan, fused-kernel tables) to a file; not the GPU graphs or work buffers."""
-        skip = ('_graph', '_buf', '_ss', '_ss0', '_rec', '_gshape')
+        skip = ('_graph', '_buf', '_ss', '_ss0', '_rec', '_gshape', '_struct')
         torch.save({k: v for k, v in s.__dict__.items() if k not in skip}, path)
 
     @classmethod

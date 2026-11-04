@@ -883,6 +883,23 @@ class Feedback:
                 x[dst, s.c.inputs[i]] = v.to(x.dtype)
 
 
+def writable(c):
+    """What the host may write between frames, for the engine's structural planning (Engine._structure): [(flag
+    channels, channels)]: on tokens where a flag is non-zero, those inputs can change. Everything else stays as the
+    embedded frame has it (a 0 there is 0 forever). The copy-back (FEED), the buttons, the test scripts' state
+    edits (all FEED inputs) and sector edits (edit_demo: world state as tokens)."""
+    I = c.inputs; out = []
+    to = {'player': 'isply', 'movers': 'ismon'}
+    for _, dst, mp_ in FEED:
+        if to[dst] in I: out.append(([I[to[dst]]], sorted({I[i] for i in mp_ if i in I})))
+    btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire'] if k in I]
+    if btn: out.append(([I['isply']], btn))
+    zh = [I['zh%d' % i] for i in range(16) if 'zh%d' % i in I]
+    sec = [I[k] for k in ('sf', 'sc', 'slev', 'sft', 'sct') if k in I]
+    if zh and sec: out.append((zh, sec))
+    return [(f, ch) for f, ch in out if ch]
+
+
 _cols = {}
 def wall_colours():
     """Per wall and side: lower, upper, floor, ceiling colour, each times its sector's light (static map data)."""
@@ -1064,7 +1081,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE')        # (the imp: its position is part of the key)
+ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -1154,6 +1171,7 @@ def engine(c, dtype=None):
         if a.get('keyon'):
             assert max(a['keyon']) < c.H, 'keyon: channel ids after compiler.finish'
             eng.keyon[(a['layer'] - 1, h)] = torch.tensor(a['keyon'], device='cuda')
+    eng.writable = writable(c)
     if 'pk1' in c.inputs: eng.set_prefix(*prefix_inputs(c))
     return eng
 
