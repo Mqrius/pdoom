@@ -730,6 +730,29 @@ hiprtc-compiled kernels on torch's stream (graphs capture them). Both are generi
   torch `inv` heads add ~1-1.5 ms in layers 22-25 and 28-29, layer 39 3.2 ms (17M token-units of pixel MLP, real
   work), layer 48 2.4 ms (the texture lookup: every query scores every id pattern), the rest under 1 ms.
 
+### Kernel tuning (2026-11-04): 41 -> 21 ms a frame at 160x100 (~48 fps)
+`exp/head_bench.py W H K layer...` times each fused kernel alone (GPU events). What it found and what changed:
+- **Mostly-zero work:** the wall-list heads are wide (1335 matched dims, 1222 value dims) but each query has few
+  non-zero dims and the softmax picks 1-2 keys. The output kernel builds in-order lists of the non-zero query dims
+  and non-zero weights (a block scan: fixed order, so frames stay deterministic) and loops over those. 41 -> 28 ms.
+- **Any number of keys:** scores are computed twice (max, then weights) instead of stored; the weighted values are
+  summed over chunks of up to 1024 keys. So the `inv` heads (zero-score values matter: a running sum over the frame's
+  zero-score tokens, a block scan, plus the prefix's share) are fused too: all 82 heads.
+- **Memory layout:** keys and lookup patterns stored transposed (neighbouring threads read neighbouring addresses);
+  gates computed once per distinct gate row (layer 39: 1080 value dims share a few gates); list space sized to the
+  head (more blocks resident); 1024-thread blocks for few-query heads.
+- **Dirty rows:** `eng(x, OC, dirty=rows)` undoes the last frame's writes (every channel the plan writes, per group:
+  `Restore`) and copies only the changed input rows, instead of the 1.25 GB input. 24 -> 21 ms. play_live passes
+  the player and monster rows.
+- Checks: `fuse_test.py` (state exact, 0.08-0.21% tie pixels, dirty frames = full copy exactly), `imp_test.py`
+  (rotations, walk frames, tic loop unchanged).
+- **Where the 21 ms go** (graph_prof): layers 20 ms: the 16 wall-list layers 12-27 ~9 ms (~0.5 each), layer 39
+  1.9 ms (pixel MLP, real work), layer 0 0.9 ms, the rest 0.1-0.6 ms each.
+- **Parallel peels, estimate:** two interleaved wall lists of 8 instead of one of 16: ~9 layers instead of 16. Each
+  layer's heads scan half the keys each, so a layer costs about the same (~0.5 ms): saves ~7 x 0.5 = ~3.5 ms (21 ->
+  ~17 ms), minus a merge in the pixel stage. Per-column work, so at 320x200 the peel's share of the frame shrinks
+  (pixel layers scale 4x, columns 2x): worth less there. Reciprocals through the key norm: ~5 small layers, ~1 ms.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
