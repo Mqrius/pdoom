@@ -4,6 +4,7 @@ map's things as sprite tokens. All of it is static map data, fed in as tokens.""
 import numpy as np
 
 TS = 64
+MAXP = 10          # most opaque runs in one see-through texture column (grates)
 NF = 23            # fields per wall side (see the end of build)
 
 # Doom thing type -> (sprite lump, hangs from the ceiling with this height, fullbright). Monsters stand still, frame A
@@ -166,4 +167,15 @@ def build(lv, mp, ml, monsters=False):
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
     assert len(tex) < 256, 'texture ids are two base-16 digits'
-    return tex, side, names, spr, sorted(seen), secflat, sky, ui
+    # posts (Doom's word): each see-through column's opaque runs, as map units below the texture's top, start and end.
+    # The renderer's row lookup takes row floor(vt + 0.01), so a run of rows [a, b) is vt in [a - 0.01, b - 0.01).
+    # Unused posts are (0, 0): an empty run.
+    posts = np.zeros((len(tex), TS, MAXP, 2))
+    for t in seen:
+        op = tex[t][..., 3] > 0.5; hs = sizes[t][1] / TS
+        for col in range(TS):
+            d = np.diff(np.concatenate([[0], op[:, col].astype(int), [0]]))
+            st, en = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+            assert len(st) <= MAXP, (names[t], col, len(st))
+            posts[t, col, :len(st), 0] = (st - 0.01) * hs; posts[t, col, :len(st), 1] = (en - 0.01) * hs
+    return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts

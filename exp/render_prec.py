@@ -10,7 +10,7 @@ if len(sys.argv) > 4: x_, y_, a_ = map(float, sys.argv[4].split(',')); P, ang = 
 t0 = time.time(); c = af.compile_vis(tex=True, control=True); model = af.build_attn(c)        # only read for its weights; the stock attention over 18k tokens crashes the ROCm driver
 lay = af.layout(c); print('built', round(time.time() - t0, 1), 's', c.stats(), 'tokens', lay['n'], flush=True)
 x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, ang); x = x.cuda()
-rows = list(range(0, lay['per'])) + list(range(lay['pix'], lay['n']))
+rows = list(range(lay['sec'], lay['pix'])) + list(range(lay['pix'], lay['n']))
 t0 = time.time(); OUT = ['r', 'g', 'b', 'npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsc', 'npsf', 'npth']
 OC = [0] + [next(iter(c.outputs[k])) for k in OUT]
 g, l, s, h32, h64 = check_engine(c, model.cuda(), x, rows, keep=True, plan=(list(range(lay['pix'], lay['pix'] + af.HT * af.W)) + [lay['final']], OC))

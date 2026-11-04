@@ -18,13 +18,12 @@ from wad import Wad
 from world import Level
 from scene import camera_inputs
 from truth25 import MapLines, BIG
-from texdata import NF
+from texdata import NF, MAXP
 import control as ct
 
 SC = 4096.0
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 LAM = 20.0
-NSEE = int(__import__('os').environ.get('NSEE', 2))                                                   # see-through layers per pixel (grate in front of a sprite...)
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
@@ -136,6 +135,10 @@ def compile_vis(tex=False, control=False):
     # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
     # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel)
     isw = I('isw'); key = [c.on(isw, k) for k in key[:W]] + key[W:]
+    # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
+    # (>= 1). An empty peel then takes it decisively instead of a faint blend of every earlier token (garbage, and
+    # slow: the engine adds the zero-score keys' share by a cumsum over all of them).
+    key[0] = key[0] + 0.5 * isply
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
@@ -161,6 +164,48 @@ def compile_vis(tex=False, control=False):
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
 
+    if tex:
+        # wrap into one texture period: attend to the period token n nearest to t/64 - 1/2. The score
+        # 2 (t/64) (n + .5) - (n + .5)^2 is -(t/64 - n - .5)^2 plus a term that is the same for every key.
+        pk1, pk2, pn, pkp = I('pk1'), I('pk2'), I('pn'), I('pkpad')   # pkpad: every period key the same length
+        QC = 100.0                                                 # a constant query part keeps |q| steady
+        def wrap(t_, who=None):
+            who = ispix if who is None else who
+            nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], who * 50.0 - 25.0, beta=1e5)[0]
+            return t_ - nn * 64.0
+        # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
+        # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
+        tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
+                     I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
+        txl = [I('tx%d' % i) for i in range(3 * 64)]; tal = [I('ta%d' % i) for i in range(64)]
+        tpo = [I('tp%d' % i) for i in range(2 * MAXP)]           # see-through columns: posts (start, end) x MAXP
+
+        def onehots(tid):
+            # texture id as two base-16 one-hots
+            T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+            hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
+            Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+            return [T[k] - T[k + 1] for k in range(16)], [Lt[k] - Lt[k + 1] for k in range(16)]
+
+        def column_of(tid, u_t, vals, alpha, who):
+            """The texture column token nearest u_t of texture tid: its values vals (alpha: see-through textures only)."""
+            oh_hi, oh_lo = onehots(tid)
+            # fetch the texture column: texture match (both digits) plus nearest column centre
+            th_, tl_, tk1, tk2, tkp = tkeys[alpha]                # tkpad: equal key lengths
+            return c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
+                            vals, who * 50.0 - 25.0, beta=1e5)
+
+        def fetch(tid, u_t, v_t, alpha=False):
+            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix)
+            rows = [colv[3 * r:3 * r + 3] + ([colv[192 + r]] if alpha else []) for r in range(64)]
+            # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
+            # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
+            texel = list(rows[0])
+            for r in range(1, 64):
+                R = c.cstep(v_t - r, S=1000)
+                for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
+            return texel
+
     # ================= columns: peel the nearest unlisted wall, K times
     query = therm + check
     slots = []
@@ -185,12 +230,23 @@ def compile_vis(tex=False, control=False):
             dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
             sthr = [q[4 + 2 * h] + c.mul(u, q[5 + 2 * h]) for h in range(2)]  # see-through top / bottom on v
             slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
-                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
+                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23] + [inv])
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
-            # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present
+            # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
+            # 33 inverse depth (turned into posts below)
         else:
             lit_walls = [c.mul(shade, z) for z in p[13:19]]
             slots.append(p[:3] + thr + lit_walls + p[19:25])
+
+    if tex:
+        # see-through entries (sprites, masked middles): fetch the texture column's posts once per column and slot, as
+        # thresholds on v (a run from h0 to h1 below the top covers v from (top - h1 - e) inv up to (top - h0 - e) inv)
+        for k in range(K):
+            S_ = slots[k]; invc_k = c.pwl(S_[33], [0.2, 65536.0], [0.2, 65536.0])
+            ut_k = wrap(c.mul(S_[30], S_[8]) + 0.01, iscol)            # masked middles tile sideways
+            po = column_of(S_[28], ut_k, tpo, True, iscol)
+            S_[33:] = [ut_k] + [c.mul(invc_k, S_[29] - e - h / SC) for h in po]
+            # slot: 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
     colkey = [therm[x] - therm[x + 1] if x + 1 < W else therm[x] for x in range(W)]
@@ -249,39 +305,8 @@ def compile_vis(tex=False, control=False):
     # + 1/100 texel: hits exactly on a texel edge (common with whole-number cameras) land decisively in one texel
     ut = c.sel(isW, ut_w) + c.sel(isFC, X * SC) + 0.01; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + 0.01
     tid = c.sel(isW, tid_w) + c.sel(isFC, tid_f)
-    # wrap into one texture period: attend to the period token n nearest to t/64 - 1/2. The score
-    # 2 (t/64) (n + .5) - (n + .5)^2 is -(t/64 - n - .5)^2 plus a term that is the same for every key.
-    pk1, pk2, pn, pkp = I('pk1'), I('pk2'), I('pn'), I('pkpad')   # pkpad: every period key the same length
-    QC = 100.0                                                 # a constant query part keeps |q| steady
-    def wrap(t_):
-        nn = c.attend([t_ / 64.0, lit(1.0), lit(QC), lit(0.0)], [pk1, pk2, lit(0.0), pkp], [pn], ispix * 50.0 - 25.0, beta=1e5)[0]
-        return t_ - nn * 64.0
     u_t, v_t = wrap(ut), wrap(vt)
     for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
-    # two sets of texture-column tokens with their own key channels: every texture (solid surfaces), and again only
-    # the see-through ones (sprites, masked middles), so those fetches compare against far fewer keys
-    tkeys = {a: ([I('%sh%d' % (pf, i)) for i in range(16)], [I('%sl%d' % (pf, i)) for i in range(16)],
-                 I(pf + 'k1'), I(pf + 'k2'), I(pf + 'kpad')) for a, pf in ((False, 't'), (True, 's'))}
-    txl = [I('tx%d' % i) for i in range(3 * 64)]; tal = [I('ta%d' % i) for i in range(64)]
-
-    def fetch(tid, u_t, v_t, alpha=False):
-        # texture id as two base-16 one-hots
-        T = [lit(1.0)] + [c.cstep(tid - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-        hi_d = sum(T[1:16], lit(0.0)); lo_v = tid - hi_d * 16.0
-        Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-        oh_hi = [T[k] - T[k + 1] for k in range(16)]; oh_lo = [Lt[k] - Lt[k + 1] for k in range(16)]
-        # fetch the texture column: texture match (both digits) plus nearest column centre
-        th_, tl_, tk1, tk2, tkp = tkeys[alpha]                # tkpad: equal key lengths
-        colv = c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
-                        txl + (tal if alpha else []), ispix * 50.0 - 25.0, beta=1e5)
-        rows = [colv[3 * r:3 * r + 3] + ([colv[192 + r]] if alpha else []) for r in range(64)]
-        # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
-        # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
-        texel = list(rows[0])
-        for r in range(1, 64):
-            R = c.cstep(v_t - r, S=1000)
-            for ch in range(len(texel)): texel[ch] = texel[ch] + c.sel(R, rows[r][ch] - rows[r - 1][ch])
-        return texel
     if hud:
         # ---- status bar: its pixels fetch the bar background, or a big digit of the player's ammo, health or armour
         # (Doom's layout: right-aligned, no leading zeros). Where in the bar a pixel is, is static (like a position).
@@ -304,26 +329,23 @@ def compile_vis(tex=False, control=False):
     shade_f = doom_light(both(isF, isC, 24, 25), dl_f)
     shade = c.sel(isW, shade_w) + c.sel(isFC, shade_f)
 
-    # ================= see-through layer: masked middle textures and sprites in front of the hit
+    # ================= see-through: masked middle textures and sprites in front of the hit, by their posts
     # A slot is a candidate when the ray gets through every slot up to and including it, it carries a see-through
-    # texture, and v lies within that texture's rows. The nearest candidate wins (the same raw-sum priority as the hit).
+    # texture, and v lies in one of that texture column's posts. The nearest candidate covers everything behind it, so
+    # any number of them can stack up; only the winner fetches a colour.
     cand = []
     for k in range(K):
-        inside = c.cstep(sl[k][26] - v) + c.cstep(v - sl[k][27])
-        cand.append(c.cstep(inside + sl[k][32] - sum(blocked[:k + 1], lit(0.0)) - 2.5, S=100))
-    # Layer m is the candidate with exactly m candidates in front of it; nearer opaque texels cover farther ones.
+        po = sl[k][34:34 + 2 * MAXP]
+        inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
+        cand.append(c.cstep(inpost + sl[k][32] - sum(blocked[:k + 1], lit(0.0)) - 1.5, S=100))
+    sfirst = [c.cstep(cand[k] - 2.0 * sum(cand[:k], lit(0.0)) - 0.5, S=100) for k in range(K)]
+    sp = lambda idx: pick(sfirst, idx)
+    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (sp(i) for i in (7, 33, 28, 29, 31, 21))
+    vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
+    tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
+    opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)   # and the texel agrees (edges)
     colour = [c.mul(shade, texel[i]) for i in range(3)]
-    for m in reversed(range(NSEE)):
-        before = [sum(cand[:k], lit(0.0)) for k in range(K)]
-        sfirst = [c.cstep(cand[k] + c.cstep(before[k] - m + 0.5, S=100) - c.cstep(before[k] - m - 0.5, S=100) - 1.5, S=100)
-                  if k >= m else lit(0.0) for k in range(K)]
-        sp = lambda idx: pick(sfirst, idx)
-        t_s, u_s, tid_s, top_s, sx_s, sy_s, shade_s = (sp(i) for i in (7, 8, 28, 29, 30, 31, 21))
-        ut_s = wrap(c.mul(sx_s, u_s) + 0.01)                   # masked middles tile sideways, never up and down
-        vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
-        tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
-        opaque = c.cstep(sum(sfirst, lit(0.0)) + tex_s[3] - 1.5, S=100)
-        colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
+    colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
     if hud:
         colour = [c.on(1.0 - isbar, colour[i]) + c.on(isbar, texel[i]) for i in range(3)]   # the bar is unlit
         # ---- weapon: one more see-through layer on top, at a static place on the screen
@@ -385,13 +407,14 @@ def nwalls(tex):
 
 
 def layout(c):
-    """Token blocks in sequence order: [sectors], player, walls, columns, [periods, texture columns], pixels."""
+    """Token blocks in sequence order: [periods, texture columns], [sectors], player, walls, columns, pixels. The
+    static data comes first: columns fetch see-through posts from the texture tokens (and it is the cacheable prefix)."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
     ntex = (len(tex_data()[0]) + len(tex_data()[4])) * 64 if tex else 0     # all textures, then see-through ones again
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
-    o = dict(sec=0, player=NS, walls=NS + 1)
-    o['cols'] = o['walls'] + NW; o['per'] = o['cols'] + W; o['tex'] = o['per'] + nper; o['pix'] = o['tex'] + ntex
+    o = dict(per=0, tex=nper, sec=nper + ntex)
+    o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW; o['pix'] = o['cols'] + W
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
@@ -415,7 +438,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     v = v + 0.1 * dv
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
-    pl = lay['player']; vals['isply'][pl] = 1.0; vals['rdply'][pl:lay['per']] = 1.0; vals['rdply'][lay['pix']:] = 1.0
+    pl = lay['player']; vals['isply'][pl] = 1.0; vals['rdply'][pl:lay['pix']] = 1.0; vals['rdply'][lay['pix']:] = 1.0
     vals['isw'][lay['walls']:lay['walls'] + nwalls(tex)] = 1.0
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
         vals[k][pl] = val
@@ -480,6 +503,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             for i in range(192): vals['tx%d' % i][tr] = colsv[:, i]
             alpha = sub[..., 3].transpose(0, 2, 1).reshape(-1, 64)
             for i in range(64): vals['ta%d' % i][tr] = alpha[:, i]
+            if pf == 's':                                     # posts: (start, end) x MAXP per (texture, column)
+                po_ = tex_data()[8][ids_[pf]].reshape(-1, 2 * MAXP)
+                for i in range(2 * MAXP): vals['tp%d' % i][tr] = po_[:, i]
     else:
         cR, cL = wall_colours()
         for i in range(12): vals['cR%d' % i][w] = cR[:, i]; vals['cL%d' % i][w] = cL[:, i]

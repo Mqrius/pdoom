@@ -65,6 +65,7 @@ class Sparse:
             o = torch.zeros(_len(t), n, device=x.device, dtype=x.dtype)
             if len(s.r): o.index_add_(1, idx, _gather(x, t, s.c) * scale[t][:, None].to(x.dtype) * s.v)
             outs.append(o)
+        if not outs: return torch.zeros(0, n, device=x.device, dtype=x.dtype)    # no tokens selected
         return torch.cat(outs) if len(outs) != 1 else outs[0]
 
 
@@ -189,10 +190,11 @@ class Engine:
         """One head's (tokens, channels, increment), or None when no query is open. key: (layer, head)."""
         D = L['D']
         if s.roles is not None:                                        # planned: roles are known, gate only the open
-            open_, last, cand = s.roles[key]
+            open_, last, cand, vi = s.roles[key]
             if len(open_) == 0: return None
             g = L['g'](x, sc, open_)
         else:
+            vi = None
             open_, last, cand = s._roles(x, sc, L)
             if s._rec is not None: s._rec[key] = dict(open=open_, last=last, cand=cand)
             if len(open_) == 0: return None
@@ -201,27 +203,29 @@ class Engine:
         qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
         q = qs(x, sc, open_, compact=True).to(s.dt)
         q = q * torch.rsqrt(q.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['qn'][qs.rows])
-        k = ks(x, sc, cand, compact=True).to(s.dt)
-        k = k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['kn'][ks.rows])
         qi, ki = L['qk']                                               # dimensions both can be non-zero in
-        qd = (q[:, qi] != 0).any(0)                                    # ... and some open query uses
-        qi, ki = qi[qd], ki[qd]
-        vis_m = (k[:, ki] != 0).any(1)
-        vi = cand[vis_m]
-        if s._rec is not None: s._rec[key]['vis'] = vi
-        kq = k[vis_m][:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
-        nums, dens, ms = [], [], []
+        knorm = lambda k: k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['kn'][ks.rows])
+        if vi is None:                                                 # probe: which keys some open query can see
+            k = knorm(ks(x, sc, cand, compact=True).to(s.dt))
+            qd = (q[:, qi] != 0).any(0)
+            vis_m = (k[:, ki[qd]] != 0).any(1)
+            vi = cand[vis_m]; k = k[vis_m]
+            if s._rec is not None: s._rec[key]['vis'] = vi
+        else:                                                          # planned: only the visible keys (no syncs)
+            k = knorm(ks(x, sc, vi, compact=True).to(s.dt))
+        kq = k[:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
+        nums, dens, ms = [], [], []; big = len(vi) * vv.shape[1] > 2e6   # by shape: the same every frame
         for i in range(0, len(open_), 4096):                           # bounded score matrices
             oq = open_[i:i + 4096]
             sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
             sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
             mm = torch.clamp(sco.max(1).values, min=0.0)
             p = torch.exp(sco - mm[:, None])
-            nz = p.nonzero(as_tuple=True)                              # sharp softmax: almost every weight is exactly 0
-            if len(nz[0]) < 8 * p.shape[0]:
+            if big:                                                    # sharp softmax: almost every weight is exactly 0
+                nz = p.nonzero(as_tuple=True)
                 nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
                 nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
-            else: nums.append(p @ vv)
+            else: nums.append(p @ vv)                                  # small: dense is faster, and needs no sync
             dens.append(p.sum(1)); ms.append(mm)
         num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
         if float(m.min()) < 104.0:                                     # invisible keys still carry some weight
@@ -284,7 +288,7 @@ class Engine:
                         v = Hd['v']; vcols = torch.unique(v.c[vdims[v.r]])
                         for gi in range(G):
                             if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
-        s.roles = {li: (r['open'], r['last'], r['cand']) for li, r in rec.items()}
+        s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis')) for li, r in rec.items()}
         s.groups = []
         for gi in range(G):
             mem = members[gi]

@@ -45,7 +45,7 @@ if 'prof' in sys.argv:                                     # time per layer, the
     if eng.roles is not None:
         bounds = sorted((v, k) for k, v in lay.items() if k != 'n')
         for li in (17, 0, 2, 45):
-            op, last, cand = eng.roles[(li, 0)]; cand = cand.cpu().numpy()
+            op, last, cand = eng.roles[(li, 0)][:3]; cand = cand.cpu().numpy()
             where = {}
             for t_ in cand:
                 blk = max((b for b in bounds if b[0] <= t_), default=(0, '?'))[1]; where[blk] = where.get(blk, 0) + 1

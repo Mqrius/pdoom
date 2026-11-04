@@ -240,8 +240,22 @@ two monsters already fails), brains later, possibly after the speed pass. Checkp
    67 -> 55 layers, 332 -> 279 ms at 160x100, render unchanged (11-17 tie pixels), movement unchanged.
    Qwen3.5's own shape is 16 query heads sharing 4 key/value heads (head dim 256, full attention every 4th layer); we
    give every head its own keys. Post fetches (same texture keys, different queries) would fit key sharing.
-2. **Posts** for see-through entries (opaque runs per texture column, fetched per column; pixels test thresholds,
-   one colour fetch for the nearest opaque entry).
+2. **Posts (DONE):** a post is Doom's word for one opaque run in a see-through texture column (a tree column might be
+   solid from row 3 to 40, then 44 to 60). `texdata` stores each see-through column's runs (at most `MAXP` = 10,
+   grates) as map units below the texture's top. Each column token, per list entry, wraps the entry's texture u and
+   fetches its posts (two heads per entry, pipelined beside the peel), turning them into thresholds on v. A pixel
+   takes the nearest entry whose posts contain it, in front of the hit, and fetches only that one's colour. Any
+   number of see-through things stack (`exp/stack_test.py`: two trees and a lamp in a row, `exp/stack_test.png`);
+   the 2-layer limit and `NSEE` are gone.
+   - **Token order changed: static data first** (periods, texture columns, then sectors, player, walls, columns,
+     pixels), because columns now read texture tokens. Also the cacheable prefix of Bigger-picture 5.
+   - **Fallback key for empty peels:** the player token scores 1/2 in every column's peel (covering walls score >= 1).
+     With textures moved in front, a column out of walls blended ~17k zero-score keys through the engine's slow
+     cumsum path (late peels 3 -> 11 ms each); now it lands on the fallback decisively.
+   - **Engine per-head overhead** was the other cost (~3 ms a head, mostly GPU syncs): the plan now keeps each head's
+     visible keys (no boolean-mask syncs), and products below 2e6 key x value elements use a dense matmul (no
+     nonzero() sync; deterministic). Attention 263 -> 159 ms. `exp/head_time.py` times every head.
+   - Result: 279 -> 303 ms a frame at 160x100 (411 before the two fixes). Snap: tie noise only; movement unchanged.
 3. **A separate sprite list** in its own head.
 4. Monsters: state tokens, 8 rotations, walking.
 
