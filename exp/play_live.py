@@ -1,5 +1,5 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K]   (default 160 100 16; IMP=1: an imp in front of the start)
+play_live.py [W H K] [imp]   (default 160 100 16; imp: an imp stands in front of the start, awake)
 Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
 note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
 exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
@@ -8,7 +8,8 @@ shows its pixels, and copies the final token's next-state outputs back into the 
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
 import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
-W_, H_, K_ = (sys.argv[1:4] if len(sys.argv) > 3 else ['160', '100', '16'])
+IMP = 'imp' in sys.argv[1:]; nums = [a for a in sys.argv[1:] if a != 'imp']
+W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '16'])
 sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
 from engine import Engine
@@ -16,7 +17,7 @@ from compiler import B as BALL
 from progress import log
 
 SENS = 0.004                                                # radians of turn per pixel of mouse movement
-if os.environ.get('IMP'):                                   # IMP=1: an imp stands in front of the start
+if IMP:                                                     # an imp stands in front of the start
     spr = af.tex_data()[3]; i_ = next(j for j, o in enumerate(spr) if 'mon' in o); S_ = af.lv.m['S']
     spr[i_]['x'], spr[i_]['y'] = -300.0, 256.0; sec_ = af.lv.sector_at(-300.0, 256.0)
     spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
@@ -34,7 +35,7 @@ mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs[
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
 eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
-if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
+if IMP: x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
@@ -78,7 +79,7 @@ def inspect(a):
                 os.makedirs(SNAPS, exist_ok=True); name = os.path.join(SNAPS, time.strftime('snap_%Y%m%d_%H%M%S'))
                 ch = {k: float(shown[0][c.inputs[k]]) for k in ('px', 'py', 'ca', 'sa', 'e')}
                 np.savez(name + '.npz', img=a, marks=np.array(marks, int).reshape(-1, 2), note=note, W=af.W, H=af.HT,
-                         K=af.K, imp=bool(os.environ.get('IMP')), pl=pl, prow=shown[0].cpu().numpy(),
+                         K=af.K, imp=IMP, pl=pl, prow=shown[0].cpu().numpy(),
                          mrows=mrows.cpu().numpy(), mvals=shown[1].cpu().numpy(), frame=nf)
                 pygame.image.save(scr, name + '.png')
                 print(f'saved {name}: {len(marks)} marks, note "{note}", at ({ch["px"] * af.SC:.1f}, {ch["py"] * af.SC:.1f}) '

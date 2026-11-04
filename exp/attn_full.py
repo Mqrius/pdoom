@@ -668,7 +668,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'IMP')
+ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
