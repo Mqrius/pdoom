@@ -492,6 +492,14 @@ bit planes, DeltaNet heads as RAM, CUDA graphs, Qwen's own layers muted for "chi
 - Their 2D one-hot key AND(row, col) = silu(K(row + col - 1)) is our cstep-AND; their float64 "would bf16
   reproduce every bit" evaluator is our precision checker. bf16 is not for us (geometry is continuous).
 
+**qwenTPU v2 (re-read 2026-11-04 evening):** the model emits its own tokens: a successor table compiled into the
+embeddings maps each token to the next, a read emits `base + value`, and the host only runs "argmax, append" until
+HALT, never inspecting a token. For us: game state fed back as *emitted tokens* (digit tokens per value; pixels as
+palette-index tokens, Doom has 256 colours) would run the whole game inside a stock `model.generate()` loop instead of
+the host copying output channels back into input rows: a much stronger "run it yourself" story. Consider with the
+gameplay design (that is where the state feedback is defined). Also: exact integer relu/clamp/requant gadgets
+(thresholds between integers cannot tie): keep gameplay counters integral and threshold between whole numbers.
+
 Also read: **QwenPU** (github.com/divagr18/QwenPU): a RISC-V CPU + vector unit in Qwen3.5-4B's DeltaNet state, run
 serially (one step per token, ~3,300 tokens/s): the opposite of our one-parallel-pass frame. Echoes of our ideas:
 functions as lookup tables (fixed-point exp/SiLU units; for us, a lookup could replace the 48-knot reciprocal
