@@ -41,7 +41,8 @@ def compile_vis(tex=False, control=False):
     hud = tex and control                                      # the game: status bar and weapon
     names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else []) + (HUD if hud else [])
     raw = [ct.inp(c, n) for n in names]
-    c.shared = dict(zip(names, c.attend([lit(1.0)], [isply], raw, lit(25.0), beta=1e3)))
+    # (rdply: the tokens that use it; texture, period and sector tokens skip the read)
+    c.shared = dict(zip(names, c.attend([lit(1.0)], [isply], raw, I('rdply') * 50.0 - 25.0, beta=1e3)))
     px, py, e, ca, sa = (c.shared[n] for n in ('px', 'py', 'e', 'ca', 'sa'))
     iscol, ispix = I('iscol'), I('ispix')
     # ---- wall data (the map, as a prompt)
@@ -132,6 +133,9 @@ def compile_vis(tex=False, control=False):
               c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) - 2.5, S=100)
         fx.append(c.sel(cov, 1.0 + (ia + ucol[x] * ib) / 64.0 + sbias))
     key = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)] + [lit(0.0)] * W + [w * -LAM for w in wone]
+    # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
+    # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel)
+    isw = I('isw'); key = [c.on(isw, k) for k in key[:W]] + key[W:]
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
@@ -411,7 +415,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     v = v + 0.1 * dv
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
-    pl = lay['player']; vals['isply'][pl] = 1.0
+    pl = lay['player']; vals['isply'][pl] = 1.0; vals['rdply'][pl:lay['per']] = 1.0; vals['rdply'][lay['pix']:] = 1.0
+    vals['isw'][lay['walls']:lay['walls'] + nwalls(tex)] = 1.0
     for k, val in (('px', P[0] / SC), ('py', P[1] / SC), ('e', eye / SC), ('ca', np.cos(ang)), ('sa', np.sin(ang))):
         vals[k][pl] = val
     NW = nwalls(tex); w0 = lay['walls']

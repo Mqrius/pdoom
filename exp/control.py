@@ -147,7 +147,10 @@ def control_stage(c):
         cr = AND(OR(AND(b0, 1.0 - b1), AND(b1, 1.0 - b0)), near, 1.0 - trail)
         # min(x, 2) as 2 - relu(2 - x): x reaches ~1e7 for a far corner on a near-parallel line, where a pwl's two
         # huge gates round to garbage (ranges.py); silu's far negative side is exactly 0 instead
-        frac = 2.0 - c.relu(2.0 - c.mul(c.relu(sC) + c.relu(-sC), inv))
+        # |sC| capped at 128 first (inv >= 1/64, so a capped corner still reads frac >= 2): uncapped, a standing player
+        # (inv at its 1000 cap) put ~1e7 on line tokens, which swamped the ballast and opened their attention gates
+        asC = c.relu(sC) + c.relu(-sC); asC = asC - c.relu(asC - 128.0)
+        frac = 2.0 - c.relu(2.0 - c.mul(asC, inv))
         # frac = |sC| / |nm|: fp32 holds both to ~2e-4 absolute, so a crossing (|sC| < |nm|) is good to ~2e-4 / |nm|:
         # 0.05 once the move closes on the line by 4e-3 a tic; a closer-to-parallel graze can be off more (taken on
         # trust here; intervals cannot pair a small |nm| with a small |sC|)

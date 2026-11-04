@@ -146,6 +146,15 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 - **Against the real game** (`exp/real.py`, ViZDoom): textures and geometry match in the start and water rooms.
 
 ## Pitfalls already paid for (do not relearn)
+- **Exact zeros are what the engine skips** (2026-11-04): it treats a key as a candidate if it is non-zero at all, and
+  a query as open if its gate is above -20. After the world-state change the game ran at 1.2 fps: non-walls' peel keys
+  came out ~1e-20 instead of 0 (all 34k tokens became candidates; fixed by `on(isw, key)`), and a standing player put
+  ~1e7 on five line tokens (`|sC| * inv` with inv at its 1000 cap), which swamped the ballast and opened their
+  gates, sending the peels down the slow "invisible keys" path (fixed by capping |sC| at 128). Back to 332 ms at
+  160x100. **After a structural change, run `exp/frame_time.py W H K [frames] prof`**: it lists the slowest layers,
+  and for a few layers which token blocks are open queries and candidate keys.
+- **Frame time now** (game: textured, movement, status bar; engine, 7900 XT): 160x100 332 ms (3 fps), 80x50 221 ms,
+  40x25 208 ms: below 160x100 it is per-layer overhead (~3 ms x 67 layers), not pixels.
 - **Reading a before/after diff:** values arriving through attention instead of as inputs move ~1% of pixels at
   160x100 (scattered single pixels and short runs on texel and row boundaries: ties). A real bug looks different:
   whole surfaces, blocks, or full rows and columns.
