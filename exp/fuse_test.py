@@ -28,6 +28,13 @@ print(f'eager: torch {tu:.0f} ms, fused {tf:.0f} ms; pixels differing > 1/255: {
 for name, f_, h_ in (('torch', None, {}), ('fused', fm, fh)):
     eng._fmlp, eng._fhead = f_, h_; eng.capture(x); _, tg = run(10); print(f'graphs: {name} {tg:.0f} ms', flush=True)
 eng._fmlp, eng._fhead = fm, fh
+# persistent input: frames that undo their writes and copy only changed rows (none here) instead of all of x
+ref = eng(x, OC).clone(); rr = torch.tensor(rows, device='cuda')
+o1 = eng(x, OC, dirty=[]); o2 = eng(x, OC, dirty=[]).clone()
+print(f'dirty-row frames vs full copy: max |diff| {float((o2[rr] - ref[rr]).abs().max()):.3g}')
+torch.cuda.synchronize(); t = time.perf_counter()
+for _ in range(10): eng(x, OC, dirty=[])
+torch.cuda.synchronize(); print(f'graphs, dirty rows only: {100 * (time.perf_counter() - t):.0f} ms', flush=True)
 sheet = np.concatenate([img(ou), img(of), np.abs(d).clip(0, 0.1) * 10], 1)
 Image.fromarray((sheet * 255).astype('uint8')).resize((sheet.shape[1] * 3, int(sheet.shape[0] * 3 * 1.2)), 0).save('exp/fuse_test.png')
 print('-> exp/fuse_test.png')

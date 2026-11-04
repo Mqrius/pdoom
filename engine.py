@@ -130,7 +130,42 @@ extern "C" __global__ void mlp_out(float* x, int H, const int* meta, int G, int 
     x[(i64)t * H + rr[R]] += s;
 }
 '''
+_RESTORE_SRC = r'''
+// dst[t, c] = src[t, c] for every (token, channel) a planned frame writes: meta per group [work start, token start,
+// tokens, channel start, channels]
+extern "C" __global__ void restore(float* dst, const float* src, int H, const int* meta, int G, int total,
+                                   const int* tok, const int* ch) {
+    long long w = blockIdx.x * (long long)blockDim.x + threadIdx.x; if (w >= total) return;
+    int g = 0; while (g + 1 < G && w >= meta[(g + 1) * 5]) g++;
+    const int* m = meta + g * 5; long long l = w - m[0]; int ti = (int)(l / m[4]), j = (int)(l - (long long)ti * m[4]);
+    long long i = (long long)tok[m[1] + ti] * H + ch[m[3] + j]; dst[i] = src[i];
+}
+'''
 _kern = {}
+
+
+class Restore:
+    """Undo a planned frame's writes in the work buffer (every channel any layer writes, per token group), so the
+    next frame needs only its changed input rows copied, not the whole input."""
+    def __init__(s, eng, dev):
+        if 'restore' not in _kern:
+            import hipk
+            _kern['restore'] = hipk.Kernel(_RESTORE_SRC, 'restore')
+        meta, tok, ch = [], [], []; w = nt = nc = 0
+        heads = [(eng.roles[k][0], eng.layers[k[0]]['heads'][k[1]]['o'].rows) for k in eng.roles if len(eng.roles[k][0])]
+        for sel, plans in eng.groups:
+            t = torch.arange(sel.start, sel.stop, device=dev) if isinstance(sel, slice) else sel
+            cs = [p[2].rows for p in plans.values()] + [orow for op, orow in heads if bool(torch.isin(t[:1], op).any())]
+            if not cs: continue
+            cs = torch.unique(torch.cat(cs))
+            meta.append([w, nt, len(t), nc, len(cs)]); tok.append(t); ch.append(cs)
+            w += len(t) * len(cs); nt += len(t); nc += len(cs)
+        s.meta = torch.tensor(meta, dtype=torch.int32, device=dev); s.G = len(meta); s.w = w
+        s.tok = torch.cat(tok).int().contiguous(); s.ch = torch.cat(ch).int().contiguous()
+        assert w < 2 ** 31
+
+    def __call__(s, dst, src):
+        if s.w: _kern['restore']((s.w + 255) // 256, 256, dst, src, dst.shape[1], s.meta, s.G, s.w, s.tok, s.ch)
 
 
 def _csr(sp):
@@ -184,6 +219,18 @@ __device__ float bmax(float v, float* red) {
     for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (t < s) red[t] = fmaxf(red[t], red[t + s]); __syncthreads(); }
     return red[0];
 }
+// the indices i < n with f(i) true, in order, into out (all threads of the block call it); returns how many
+template <typename F> __device__ int compact(int n, F f, int* out, int* scan) {
+    int tid = threadIdx.x, bd = blockDim.x, base = 0;
+    for (int c = 0; c < n; c += bd) {
+        int i = c + tid, fl = (i < n && f(i)) ? 1 : 0;
+        __syncthreads(); scan[tid] = fl; __syncthreads();
+        for (int o = 1; o < bd; o <<= 1) { int v = tid >= o ? scan[tid - o] : 0; __syncthreads(); scan[tid] += v; __syncthreads(); }
+        if (fl) out[base + scan[tid] - 1] = i;
+        base += scan[bd - 1];
+    }
+    __syncthreads(); return base;
+}
 // rows of a projection (CSR over all rows; rows[m]: the m-th compact row) of token row xr, times the norm scale s
 __device__ float proj(const float* xr, float s, int r, const int* p, const int* c, const float* v) {
     float a = 0.0f; for (int j = p[r]; j < p[r + 1]; j++) a += v[j] * xr[c[j]]; return a * s;
@@ -221,32 +268,37 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const float* cnt,
         int nor, const int* orow, const int* op, const int* oj, const float* ov) {
     extern __shared__ float sh[];
-    int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x;
-    float* red = sh; float* q = red + bd; float* o = q + nq; float* p = o + nv; int* ri = (int*)(p + (G ? Bmax : nk));
+    int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x, nmax = G ? Bmax : nk;
+    float* red = sh; int* si = (int*)(red + bd); float* q = (float*)(si + bd); float* o = q + nq; float* p = o + nv;
+    int* ql = (int*)(p + nmax); int* sl = ql + nm; int* pl = sl + nS;
     for (int m = tid; m < nq; m += bd) q[m] = Q[(i64)i * nq + m];
     __syncthreads();
+    // queries and softmax rows are mostly zeros: work on in-order lists of the non-zero entries (same sums, fixed order)
+    int nql = compact(nm, [&](int m) { return q[qi[m]] != 0.0f; }, ql, si);
     const int* kl = 0; int n = nk;
     if (G) {                                           // a lookup: the best-scoring id pattern (lowest index on ties)
+        int nsl = compact(nS, [&](int s) { return q[qi[S[s]]] != 0.0f; }, sl, si);
         float best = NEG; int bi = 0x7fffffff;
         for (int g = tid; g < G; g += bd) {
-            float a = 0.0f; for (int s = 0; s < nS; s++) a += q[qi[S[s]]] * Pt[(i64)g * nS + s];
+            float a = 0.0f; for (int e = 0; e < nsl; e++) a += q[qi[S[sl[e]]]] * Pt[(i64)g * nS + sl[e]];
             if (a > best) { best = a; bi = g; }
         }
-        red[tid] = best; ri[tid] = bi; __syncthreads();
+        red[tid] = best; si[tid] = bi; __syncthreads();
         for (int s = bd / 2; s > 0; s >>= 1) {
-            if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && ri[tid + s] < ri[tid]))) {
-                red[tid] = red[tid + s]; ri[tid] = ri[tid + s]; }
+            if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && si[tid + s] < si[tid]))) {
+                red[tid] = red[tid + s]; si[tid] = si[tid + s]; }
             __syncthreads();
         }
-        int b = ri[0]; if (b < 0 || b >= G) b = 0;   // a NaN query matches nothing: never index out of range
+        int b = si[0]; if (b < 0 || b >= G) b = 0;   // a NaN query matches nothing: never index out of range
         kl = bidx + (i64)b * Bmax; n = Bmax;
+        __syncthreads();
     }
     float mx = NEG;
     for (int k = tid; k < n; k += bd) {
         int kk = kl ? kl[k] : k; float s = NEG;
         if (kk < nk && vpos[kk] <= t) {
             float a = 0.0f; const float* kr = K + (i64)kk * nkd;
-            for (int m = 0; m < nm; m++) a += q[qi[m]] * kr[ki[m]];
+            for (int e = 0; e < nql; e++) { int m = ql[e]; a += q[qi[m]] * kr[ki[m]]; }
             s = a * scale;
         }
         p[k] = s; mx = fmaxf(mx, s);
@@ -254,9 +306,10 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
     float M = fmaxf(bmax(mx, red), 0.0f), d = 0.0f;
     for (int k = tid; k < n; k += bd) { float e = expf(p[k] - M); p[k] = e; d += e; }
     float den = bsum(d, red) + expf(-M) * cnt[i];
+    int npl = compact(n, [&](int k) { return p[k] != 0.0f; }, pl, si);
     for (int j = tid; j < nv; j += bd) {
         float a = 0.0f;
-        for (int k = 0; k < n; k++) if (p[k] != 0.0f) a += p[k] * V[(i64)(kl ? kl[k] : k) * nv + j];
+        for (int e = 0; e < npl; e++) { int k = pl[e]; a += p[k] * V[(i64)(kl ? kl[k] : k) * nv + j]; }
         o[j] = a / den * Gt[(i64)i * nv + j];
     }
     __syncthreads();
@@ -305,7 +358,7 @@ class FusedHead:
         optr[1:] = torch.cumsum(torch.bincount(orp, minlength=len(o.rows)), 0)
         s.o = (len(o.rows), i32(o.rows), optr, i32(opos[oo]), f32(ov_[oo]))
         n = bk['Bmax'] if bk is not None else nk
-        s.shared = 4 * (s.BD * 2 + len(qs.rows) + nvd + n)
+        s.shared = 4 * (s.BD * 2 + len(qs.rows) + nvd + 2 * n + len(qi) + s.bk[1])
 
     @staticmethod
     def fits(eng, L, key):
@@ -313,7 +366,7 @@ class FusedHead:
         open_, last, cand, vi, inv_ = eng.roles[key]
         if len(open_) == 0 or inv_ or vi is None: return False
         bk = eng._bucket.get(key); n = bk['Bmax'] if bk is not None else len(vi)
-        return n <= 6144
+        return 2 * n + len(L['q'].rows) + len(L['v'].rows) + len(L['qk'][0]) <= 15000   # shared memory (64 KB)
 
     def prep(s, x, sc):
         """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""
@@ -364,7 +417,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
-        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}
+        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}; s._rst = None; s._buf = None
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -426,8 +479,14 @@ class Engine:
             d.index_add_(1, dn.rpos, act[:, dn.c] * dn.v)
             s._write(x, ss, t, dn.rows, d)
 
-    def start(s, x):
-        """The residual stream and each token's sum of squares (float64, over the non-zero inputs only)."""
+    def start(s, x, dirty=None):
+        """The residual stream and each token's sum of squares (float64, over the non-zero inputs only). dirty: the
+        only rows of x changed since the last call (planned, fused frames): the last frame's writes are undone and
+        those rows copied, instead of copying all of x."""
+        if dirty is not None and getattr(s, '_rst', None) is not None and s._buf is not None and s._buf.shape == x.shape:
+            s._rst(s._buf, x)
+            if len(dirty): s._buf[dirty] = x[dirty]
+            return s._buf, s._ss
         # reuse one work buffer (a fresh ~1 GB copy per frame costs more than the copy itself)
         if getattr(s, '_buf', None) is None or s._buf.shape != x.shape: s._buf = torch.empty_like(x, dtype=s.dt)
         x = s._buf.copy_(x)
@@ -456,11 +515,13 @@ class Engine:
                 if li in plans: s._mlp(x, ss, sc, *plans[li], sel)
 
     @torch.no_grad()
-    def __call__(s, x, out_chans=None, raw=False):
+    def __call__(s, x, out_chans=None, raw=False, dirty=None):
         """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns (raw: before the final
         norm, the circuit's own values)."""
         N, shape = x.shape[0], x.shape; full = s._dense_prefix(x)
-        x, ss = s.start(x[s.P:] if full else x)                        # a cached prefix: only the tokens after it
+        if dirty is not None:                                          # (frame rows: after the prefix, if x has it)
+            dirty = torch.as_tensor(dirty, device=x.device) - (s.P if full else 0)
+        x, ss = s.start(x[s.P:] if full else x, dirty)                 # a cached prefix: only the tokens after it
         if getattr(s, '_graph', None) is not None and s.roles is not None and shape == s._gshape:
             for g in s._graph: g.replay()
         else:
@@ -740,7 +801,8 @@ class Engine:
             s._act = torch.empty(max([f.w1 for f in s._fmlp.values()] + [1]), dtype=s.dt, device=dev)
             s._fhead = {key: FusedHead(s, s.layers[key[0]]['heads'][key[1]], key, dev) for key in s.roles
                         if FUSE != 'mlp' and FusedHead.fits(s, s.layers[key[0]]['heads'][key[1]], key)}
-        else: s._fhead = {}
+            s._rst = Restore(s, dev)
+        else: s._fhead = {}; s._rst = None
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
         return summary
