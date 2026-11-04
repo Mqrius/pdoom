@@ -37,11 +37,17 @@ STATES = [
     ('TROO_XDIE3', 15, 5, 'none', 'TROO_XDIE4'), ('TROO_XDIE4', 16, 5, 'fall', 'TROO_XDIE5'),
     ('TROO_XDIE5', 17, 5, 'none', 'TROO_XDIE6'), ('TROO_XDIE6', 18, 5, 'none', 'TROO_XDIE7'),
     ('TROO_XDIE7', 19, 5, 'none', 'TROO_XDIE8'), ('TROO_XDIE8', 20, -1, 'none', 'TROO_XDIE8'),
+    # the imp's fireball (MT_TROOPSHOT, fullbright): flying A B, exploding C D E, then gone (frame 5: no picture)
+    ('BAL1', 0, 4, 'none', 'BAL2'), ('BAL2', 1, 4, 'none', 'BAL1'),
+    ('BAL1X1', 2, 6, 'none', 'BAL1X2'), ('BAL1X2', 3, 6, 'none', 'BAL1X3'), ('BAL1X3', 4, 6, 'none', 'BALNULL'),
+    ('BALNULL', 5, -1, 'none', 'BALNULL'),
 ]
 SID = {s[0]: i for i, s in enumerate(STATES)}
-# per thing type (mobjinfo)
+# per thing type (mobjinfo). BALL: the imp's fireball (a pseudo type: one per imp, its own slot)
+BALL = -1
 MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='TROO_DIE1', xdeath='TROO_XDIE1',
-                   health=60, painchance=200)}
+                   missile='TROO_ATK1', health=60, painchance=200, radius=20.0, height=56.0, speed=8.0),
+        BALL: dict(spawn='BALNULL', fly='BAL1', death='BAL1X1', radius=6.0, height=8.0, speed=10.0)}
 RNDTABLE = [                                        # Doom's random numbers (m_random.c), drawn per thing and tic
     0, 8, 109, 220, 222, 241, 149, 107, 75, 248, 254, 140, 16, 66, 74, 21,
     211, 47, 80, 242, 154, 27, 205, 128, 161, 89, 77, 36, 95, 110, 85, 48,
@@ -72,7 +78,7 @@ def _state_rows():
 
 def _rnd_rows():
     r = np.array(RNDTABLE, float)
-    return dict(v=r, v3=r % 3)                       # (v3: the pistol's damage roll, P_Random() % 3)
+    return dict(v=r, v3=r % 3, v8=r % 8, v15=r % 16)  # (v3: the pistol's damage roll; v8: the imp's; v15: movecount)
 
 
 TABLES = {'st': _state_rows, 'rnd': _rnd_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
@@ -156,7 +162,8 @@ NSRC = 16                                            # at most this many sources
 def sum_read(c, query, keys, val, src):
     """Many sources onto one target, summed (damage: every bullet, pellet, fireball and blast that hit it this tic).
     query: the target's one-hot (exactly 1 on its own token); keys: per target channel, 1 on a source aimed at that
-    target (0 elsewhere); val: the amount, on source tokens only (0 elsewhere); src: the source tokens' flag.
+    target (0 elsewhere); val: the amount (or a list of amounts: each summed), on source tokens only (0 elsewhere);
+    src: the source tokens' flag.
     Attention averages, so the target also sees its own key, with the same score as every source: the read gives
     sum / (n + 1) and, in a second channel (1 on the target only), 1 / (n + 1). The count n is a whole number, read
     off the second by steps between 1/(k+1) and 1/(k+2); then sum = first * (n + 1). Equal scores make it exact
@@ -165,6 +172,8 @@ def sum_read(c, query, keys, val, src):
     answer), and every other token scores exactly 0 (e^-50 each)."""
     key = [c.on(src, k) + q for k, q in zip(keys, query)]
     tgt = sum(query[1:], query[0])
-    a, b = c.attend(query, key, [val, tgt], tgt * 50.0 - 25.0, beta=50.0)
+    vals = val if isinstance(val, list) else [val]
+    got = c.attend(query, key, vals + [tgt], tgt * 50.0 - 25.0, beta=50.0, keyon=[src] + list(query)); b = got[-1]
     n1 = 1.0 + sum((c.cstep(0.5 / k + 0.5 / (k + 1) - b, S=1e4) for k in range(1, NSRC + 1)), lit(0.0))   # n + 1
-    return c.mul(a, n1)
+    out = [c.mul(a, n1) for a in got[:-1]]
+    return out if isinstance(val, list) else out[0]

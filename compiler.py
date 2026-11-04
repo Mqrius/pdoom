@@ -189,15 +189,20 @@ class Circuit:
         s.reads.append(dict(layer=layer, query=query, gate=gate_z, chans=chans, name=name))
         return [E({c: 1.0}) for c in chans]
 
-    def attend(s, query, key, value, gate, beta, into=None, share=1.0):
+    def attend(s, query, key, value, gate, beta, into=None, share=1.0, keyon=None):
         """Full (softmax) attention: every position compares its query with all earlier keys and takes the value
         of the best match. beta sets the sharpness; gate (an expression, ~+25 or ~-25) opens the output per
         position. into: per value, an existing channel to add the result to (a running total), or None for a
-        fresh channel. share: for ranges.py only: the read averages this many equal keys, and one holds the value."""
+        fresh channel. share: for ranges.py only: the read averages this many equal keys, and one holds the value.
+        keyon: input flags (expressions of inputs) marking the only tokens whose key can be non-zero. The engine then
+        takes its key candidates from them instead of from the probe frame's values: a key that is 0 on the probe frame
+        (no fireball touching the player yet, no line blocking an imp yet) but turns on later is not dropped."""
         query, key, value = [lit(e) for e in query], [lit(e) for e in key], [lit(e) for e in value]
         reads = {r['layer'] for r in s.reads}
         heads = collections.Counter(a['layer'] for a in s.attns)
-        ins = [k for e in query + key + value + [lit(gate)] for k in e]
+        kon = sorted({k for e in (keyon or []) for k in lit(e)})
+        assert all(s.level.get(k, 1) == 0 for k in kon), 'keyon: input flags only'
+        ins = [k for e in query + key + value + [lit(gate)] for k in e] + kon
         layer = max([s.lvl(*query, *key, *value, gate) + 1] + [s.att_at[k] + 1 for k in ins if k in s.att_at])
         into = into or [None] * len(value)
         for e in into:                                   # a running total: after everything that reads it so far
@@ -211,7 +216,8 @@ class Circuit:
             else:
                 ch = next(iter(e)); s.level[ch] = max(s.level[ch], layer - 1); chans.append(ch)
         for ch in chans: s.att_at[ch] = layer
-        s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans, share=share))
+        s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans, share=share,
+                            keyon=kon or None))
         return [E({c: 1.0}) for c in chans]
 
     def assume(s, a, lo, hi, err=None):
@@ -301,7 +307,8 @@ class Circuit:
         s.units = {L: [(m(g), m(u), md(o)) for g, u, o in us] for L, us in s.units.items()}
         for a in s.attns:
             a.update(query=[m(e) for e in a['query']], key=[m(e) for e in a['key']], value=[m(e) for e in a['value']],
-                     gate=m(a['gate']), chans=[phys[k] for k in a['chans']])
+                     gate=m(a['gate']), chans=[phys[k] for k in a['chans']],
+                     keyon=[phys[k] for k in a['keyon']] if a.get('keyon') else None)
         for r in s.reads: r.update(query=[m(e) for e in r['query']], gate=m(r['gate']), chans=[phys[k] for k in r['chans']])
         s.inputs = {nm: phys[k] for nm, k in s.inputs.items()}
         s.outputs = {nm: m(e) for nm, e in s.outputs.items()}

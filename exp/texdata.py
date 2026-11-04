@@ -34,8 +34,9 @@ MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SA
             3005: 'HEADA1', 3003: 'BOSSA1'}
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
 # now: every frame and rotation of one type is ~45 textures.
-MONTYPES = {3001: 'TROO'}
-MONFRAMES = 'ABCDEFGHIJKLM'                      # frames with images (the gib frames N-U: later)
+BALL = -1                                       # the imp's fireball: a pseudo type (one slot per imp), as thinker.BALL
+MONTYPES = {3001: ('TROO', 'ABCDEFGHIJKLM'),    # frames with images (the imp's gib frames N-U: later)
+            BALL: ('BAL1', 'ABCDE')}
 GUN = ('PISG', 'ABC', 'PISFA0')                   # the weapon: sprite, its frames, the muzzle flash
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
@@ -214,13 +215,14 @@ def build(lv, mp, ml, monsters=False):
             ui['face'].append((len(names), u_ * TS / 128.0, v_ * TS / 128.0))
         add('FACES%d' % a_, at)
     ui['fcanvas'] = (fx0, fy0, fcw, fch)
-    # ---- monsters: per type, a table [frame A-M][rotation 1-8] = (texture id, width, height, left offset, top
-    # offset, mirrored). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8 mirrored;
-    # rotation 0 (TROOI0: the death frames) is one image for every angle. A-D walk, E-G attack, H pain, I-M death.
+    # ---- monsters: per type, a table [frame][rotation 1-8] = (texture id, width, height, left offset, top offset,
+    # mirrored, present). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8
+    # mirrored; rotation 0 (TROOI0: the death frames) is one image for every angle. Imp: A-D walk, E-G attack, H pain,
+    # I-M death. A last frame per type has no picture (present 0: a fireball not in flight).
     mon = {}
-    for mt, pre in MONTYPES.items():
+    for mt, (pre, frames) in MONTYPES.items():
         tab = []
-        for f in MONFRAMES:
+        for f in frames:
             row = []
             for r in range(1, 9):
                 if pre + f + '0' in w.idx: lump, flip = pre + f + '0', False
@@ -229,8 +231,9 @@ def build(lv, mp, ml, monsters=False):
                     lump, flip = next((nm, nm[7] == str(r)) for nm in w.idx if len(nm) == 8 and nm[:5] == pre + f and
                                       (nm[5] == str(r) or (nm[6] == f and nm[7] == str(r))))
                 sw, sh, lo, to = w.patch_offsets(lump); t_ = tid(lump, 'sprite'); seen.add(t_)
-                row.append((t_, sw, sh, lo, to, flip))
+                row.append((t_, sw, sh, lo, to, flip, 1.0))
             tab.append(row)
+        tab.append([tab[0][0][:6] + (0.0,)] * 8)
         mon[mt] = tab
     for (x, y, a_, t, fl) in mp['T']:
         if t not in MONTYPES or not fl & SKILL or fl & 16: continue
@@ -238,9 +241,13 @@ def build(lv, mp, ml, monsters=False):
         st = mon[t][0][0][0]
         dep = {k: 0.0 for k in DEP}; dep['g12'] = 1.0; dep['af18'] = 1.0   # top and height come from the network
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 0.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
-              sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+              sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         spr.append(dict(x=x, y=y, t=t, aoff=0.0, boff=0.0, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid,
                         mon=t, ang=float(a_)))
+    # each imp's fireball slot, after all the monsters (in the same order): fullbright, its height its own (mz)
+    for o in [o for o in spr if o.get('mon') == 3001]:
+        dep = {k: 0.0 for k in DEP}
+        spr.append(dict(o, t=BALL, mon=BALL, dep=dep, fields=list(o['fields'][:12]) + [0.0] + list(o['fields'][13:])))
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba

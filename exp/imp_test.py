@@ -20,12 +20,13 @@ OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b', 'nmst', 'nmtics')]
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
 row = lay['walls'] + af.NL + i
 ch = {k: c.inputs[k] for k in ('mca', 'msa', 'mst', 'mtics')}
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [row], OC)
+dec = lay['mdec'] + sum('mon' in o for o in spr[:i])           # its decision token (it outputs the next state)
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [row, dec], OC)
 
 def frame():
     o = eng(x, OC); o = o[:, 1:] * (BALL / o[:, :1])
     img = o[lay['pix']:lay['pix'] + npix, :3].cpu().numpy().reshape(af.HT, af.W, 3)
-    return np.nan_to_num(img).clip(0, 1), (float(o[row, 3]), float(o[row, 4]))
+    return np.nan_to_num(img).clip(0, 1), (float(o[dec, 3]), float(o[dec, 4]))
 
 imgs = []
 for k in range(8):                                   # facing the camera, then turned by 45 degrees at a time
@@ -34,6 +35,7 @@ for k in range(8):                                   # facing the camera, then t
     imgs.append(frame()[0])
 x[row, ch['mca']], x[row, ch['msa']] = -1.0, 0.0
 R = th._state_rows(); SEE = th.SID[th.MOBJ[3001]['see']]; LOOK = th.ACTIONS.index('look')
+CHASE, ATK = th.ACTIONS.index('chase'), th.SID['TROO_ATK1']
 def ref(st, tics, near=True):
     """The thinker's rules in Python: (next state, next tics)."""
     act = 0
@@ -41,6 +43,10 @@ def ref(st, tics, near=True):
     elif tics == 0: tics = int(R['tic'][st]); act = int(R['act'][st])
     elif tics >= 2: tics -= 1
     if act == LOOK and near: st, tics = SEE, 0
+    # A_Chase with its movecount out (never copied back here: always 0) attacks when P_Random() >= min(200, distance
+    # - 64): the random index stays 0 here (no shot token copied back), the draw is RNDTABLE[0 + 20 + mover 0]
+    dist = 116.0                                     # the imp at (-300, 256), the player at (-416, 256)
+    if act == CHASE and (dist < 60 or th.RNDTABLE[20] >= min(200.0, max(0.0, dist - 64))): st, tics = ATK, 0
     return st, tics
 st, tics = th.SID['TROO_STND'], 3; x[row, ch['mst']], x[row, ch['mtics']] = st, tics
 bad = 0

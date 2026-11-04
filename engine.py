@@ -646,12 +646,15 @@ class Engine:
         """Is x a full input whose first P rows are the cached prefix (plan(x, prefix=P))?"""
         return bool(s.P and s._full and x.shape[0] == s._N)
 
-    def _roles(s, x, sc, L):
-        """Which queries are open, and which earlier tokens have a key with a non-constant part."""
+    def _roles(s, x, sc, L, key=None):
+        """Which queries are open, and which earlier tokens have a key with a non-constant part (for a head with
+        declared key tokens, s.keyon[key]: those, whatever their keys are on this frame)."""
         g = L['g'](x, sc)                                              # unique gate rows only
         open_ = (g > GATE_SHUT).any(1).nonzero(as_tuple=True)[0]
         if len(open_) == 0: return open_, 0, None
         last = int(open_.max()) + 1                                    # causal: later keys cannot matter
+        if key in getattr(s, 'keyon', {}):
+            return open_, last, (x[:last, s.keyon[key]] != 0).any(1).nonzero(as_tuple=True)[0]
         kv = L['kvar']
         cand = torch.cat([(_gather(x, t, kv.cols) != 0).any(1).nonzero(as_tuple=True)[0] + t.start
                           for t in _chunks(slice(0, last), x.shape[0])])
@@ -679,7 +682,7 @@ class Engine:
             g = L['g'](x, sc, open_)
         else:
             vi, inv_ = None, None
-            open_, last, cand = s._roles(x, sc, L)
+            open_, last, cand = s._roles(x, sc, L, key)
             if s._rec is not None: s._rec[key] = dict(open=open_, last=last, cand=cand)
             if len(open_) == 0: return None
             g = L['g'](x, sc, open_)
@@ -695,6 +698,7 @@ class Engine:
             if nb: k, pos = torch.cat([bank['k'], k]), torch.cat([bank['pos'], cand])
             qd = (q[:, qi] != 0).any(0)
             vis_m = (k[:, ki[qd]] != 0).any(1)
+            if key in getattr(s, 'keyon', {}): vis_m[nb:] = True                       # declared key tokens: all of them, always
             vi = pos[vis_m]; k = k[vis_m]; nP = int(vis_m[:nb].sum())
             vv = vs(x, sc, vi[nP:], compact=True).to(s.dt)
             if nb: vv = torch.cat([bank['v'][vis_m[:nb]], vv])

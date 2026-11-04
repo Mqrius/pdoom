@@ -33,11 +33,11 @@ for t in range(n):
         imgs.append(np.nan_to_num(o[lay['pix']:lay['pix'] + npix, :3].cpu().numpy()).reshape(af.HT, af.W, 3).clip(0, 1))
     d = o[drows]                                               # decision tokens: next position and facing
     path.append((round(float(x[row, ch('ax')]) * af.SC, 2), round(float(x[row, ch('ay')]) * af.SC, 2),
-                 [int(round(float(v))) for v in o[dec, 9:12]], int(round(float(o[row, 3]))), int(round(float(o[row, 4])))))
+                 [int(round(float(v))) for v in o[dec, 9:12]], int(round(float(o[dec, 3]))), int(round(float(o[dec, 4])))))
     nx_, ny_, nca, nsa = d[:, 5], d[:, 6], d[:, 7], d[:, 8]
     for k, v in (('ax', nx_), ('bx', nx_), ('ay', ny_), ('by', ny_), ('cwx', -nx_), ('cwy', -ny_), ('mca', nca), ('msa', nsa)):
         x[mrows, ch(k)] = v.to(x.dtype)
-    x[mrows, ch('mst')] = torch.round(o[mrows, 3]).to(x.dtype); x[mrows, ch('mtics')] = torch.round(o[mrows, 4]).to(x.dtype)
+    x[mrows, ch('mst')] = torch.round(o[drows, 3]).to(x.dtype); x[mrows, ch('mtics')] = torch.round(o[drows, 4]).to(x.dtype)
 print('imp path (x, y, blocked per proposal, next state, next tics):'); [print(' ', t, p) for t, p in enumerate(path)]
 sheet = np.concatenate(imgs, 1)
 Image.fromarray((sheet * 255).astype('uint8')).resize((sheet.shape[1] * 2, int(sheet.shape[0] * 2 * 1.2)), 0).save('exp/imp_walk.png')

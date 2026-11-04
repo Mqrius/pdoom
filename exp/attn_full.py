@@ -89,16 +89,45 @@ def _compile_vis(tex=False, control=False):
         ismon, mca, msa = I('ismon'), I('mca'), I('msa')
         MON = tex_data()[9]; mon_f, mon_dep, mon_off = {}, {}, (lit(0.0), lit(0.0))
         if MON:
-            # ---- the monster's thinker (exp/thinker.py): Doom's state table row and tics left, one tic on. A_Look
-            # (on entering a stand row) wakes it when the player is within MWAKE on both axes (a stand-in for sight
-            # and sound); A_Chase (on entering a walk row) is monster_stage's step. The state picks the frame shown.
+            # ---- the movers' thinkers (exp/thinker.py; monsters and their fireballs): Doom's state table row and
+            # tics left, one tic on; the state picks the frame shown. Imps: A_Look (entering a stand row) wakes it
+            # when the player is within MWAKE on both axes (a stand-in for sight and sound); A_Chase (entering a walk
+            # row) steps (monster_stage) or, when its movecount is out, attacks (Doom's A_Chase + P_CheckMissileRange,
+            # minus sight): within melee range always, else when P_Random() >= min(200, distance - 64); A_TroopAttack
+            # scratches or throws a fireball (monster_stage). A fireball flies while in its flying rows.
             mst, mtics = c.input('mst', (0.0, float(len(thk.STATES) - 1))), c.input('mtics', (-1.0, 10.0))
+            isball = ct.inp(c, 'isball'); isimp = ismon - isball
+            mone = [ct.inp(c, 'mone%d' % m) for m in range(nmovers())]
             dxp, dyp = (px - ax) * SC, (py - ay) * SC
             near = c.cstep(sum((c.step(c.clamp1((MWAKE - d) * 0.01), S=1e3) for d in (dxp, -dxp, dyp, -dyp)), lit(0.0)) - 3.5, S=100)
-            see = float(thk.SID[thk.MOBJ[3001]['see']])
-            T = thk.step(c, ismon, mst, mtics, lambda T: [(c.cstep(thk.action(c, T['act'], 'look') + near - 1.5, S=100), see)])
+            adx, ady = c.relu(dxp) + c.relu(-dxp), c.relu(dyp) + c.relu(-dyp)
+            dist = adx + ady - 0.5 * (adx - c.relu(adx - ady))         # P_AproxDistance
+            melee = c.cstep(MELEE - dist, S=100)
+            mi = sum((mone[m] * float(m) for m in range(1, len(mone))), lit(0.0))
+            ri = ct.inp(c, 'prnd') + 20.0 + mi; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
+            rr = thk.read(c, 'rnd', ri, ismon, ['v', 'v15'])
+            dd = c.relu(dist - 64.0); dd = dd - c.relu(dd - 200.0)
+            mcnt = ct.inp(c, 'mcnt'); out_ = c.cstep(0.5 - mcnt, S=100)       # movecount ran out
+            info = thk.MOBJ[3001]; A_ = {}
+            def jumps(T):
+                A_['chase'] = thk.action(c, T['act'], 'chase')
+                A_['att'] = c.cstep(A_['chase'] + c.on(isimp, out_) + c.cstep(melee + c.cstep(rr['v'] - dd + 1e-3, S=100) - 0.5, S=100) - 2.5, S=100)
+                return [(c.cstep(thk.action(c, T['act'], 'look') + near + isimp - 2.5, S=100), float(thk.SID[info['see']])),
+                        (A_['att'], float(thk.SID[info['missile']]))]
+            T = thk.step(c, ismon, mst, mtics, jumps)
             if not control: c.output('nmst', T['st']); c.output('nmtics', T['tics'])   # (else: damage first, monster_stage)
-            c.mon = dict(chase=thk.action(c, T['act'], 'chase'), st=T['st'], tics=T['tics'])
+            chase = c.cstep(A_['chase'] - A_['att'] - 0.5, S=100)    # a step (not an attack)
+            nmcnt = mcnt + c.sel(A_['chase'], c.sel(out_, rr['v15'] - mcnt) + c.sel(1.0 - out_, lit(-1.0)))
+            # aim (A_FaceTarget, A_TroopAttack): the unit vector to the player: divided by Doom's approximate distance
+            # (within 8%; control.recip_: ramps that never cancel big terms), then two Newton steps to length 1
+            inv = ct.recip_(c, dist, 16.0, 4096.0)
+            ux, uy = c.mul(inv, dxp), c.mul(inv, dyp)
+            for _ in range(2):
+                k_ = 1.5 - 0.5 * (c.mul(ux, ux) + c.mul(uy, uy)); ux, uy = c.mul(k_, ux), c.mul(k_, uy)
+            fly = sum((c.cstep(mst - thk.SID[n_] + 0.5, S=100) - c.cstep(mst - thk.SID[n_] - 0.5, S=100) for n_ in ('BAL1', 'BAL2')), lit(0.0))
+            c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], mcnt=nmcnt, troop=thk.action(c, T['act'], 'troopattack'),
+                         face=c.cstep(thk.action(c, T['act'], 'facetarget') + thk.action(c, T['act'], 'troopattack') - 0.5, S=100),
+                         melee=melee, ux=ux, uy=uy, fly=fly, isball=isball, mone=mone)
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
             wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
             # Doom: rotation = (angle - facing + 202.5 deg) / 45, rounded down, mod 8 (0: facing the camera). Turn by
@@ -112,10 +141,10 @@ def _compile_vis(tex=False, control=False):
             # the image: row frame * 8 + rotation of the sprite table (spr_rows: texture id, size, offsets, mirroring
             # as the fields below need them), the frame from the state (A = 0)
             rot = sum((ro[k] * float(k) for k in range(1, 8)), lit(0.0))
-            g = thk.read(c, 'spr', T['frm'] * 8.0 + rot, ismon)
+            g = thk.read(c, 'spr', ct.inp(c, 'msb') + T['frm'] * 8.0 + rot, ismon)   # msb: the type's first row
             g = {k: c.on(ismon, v_) for k, v_ in g.items()}         # exactly 0 on every other token
-            mon_f = {17: g['tid'], 20: g['sw'], 21: g['sh'], 8: g['fl8'], 9: g['fl9']}
-            mon_dep = {'k18': g['k18'], 'k19': g['k19']}
+            mon_f = {17: g['tid'], 20: g['sw'], 21: g['sh'], 8: g['fl8'], 9: g['fl9'], 22: g['pres']}
+            mon_dep = {'k18': g['k18'] + c.on(isball, ct.inp(c, 'mz')), 'k19': g['k19']}   # (a fireball's height: its own)
             mon_off = (g['aoff'], g['boff'])                   # sprite ends
 
         def from_sectors(own, bk, pf):
@@ -526,21 +555,28 @@ def _compile_vis(tex=False, control=False):
     if control: ct.control_stage(c)
     if hud: shot_stage(c)
     if control and tex: monster_stage(c, SR[0])
+    if hud and hasattr(c, 'pdmg'): player_stage(c)
     return c.finish()
 
 
 MSPEED, MR, MHT, MSTOP = 8.0, 20.0, 56.0, 40.0             # imp: speed, radius, height; stop this close (each axis)
+MELEE = 60.0                                                # Doom's melee range: 64 - 20 + the player's radius 16
 MWAKE = 512.0                                               # wakes when the player is this close (each axis)
 
 
 def monster_stage(c, mfloor):
-    """Monsters walk (4b MVP). On A_Chase tics each imp's token proposes Doom's chase step towards the player (8 directions, speed 8;
-    then x only, then y only) and publishes it in its own channels; the line copies (after everything the imps need)
-    test each proposal's 20-unit box against themselves; one decision token per imp (after the final token) reads
-    "blocked?" for its three proposals and outputs its next position and facing, which the host copies back into the
-    imp's token. mfloor: the imp's sector floor (map units), read by id like every sprite's."""
+    """Movers: the monsters and their fireballs (one slot per imp). Each mover's token proposes its move: an imp, on
+    its A_Chase tics, Doom's chase step towards the player (8 directions, speed 8; then x only, then y only); a
+    fireball in flight, its velocity (speed 10 along its aim). Each publishes its proposals in its own channels; the
+    line copies (after everything the movers need) test each proposal's box against themselves (an imp: blocking
+    and monster-blocking lines, opening, step 24, headroom 56; a fireball, Doom's missile rule: blocking flags do not
+    stop it, too low an opening or a floor more than 24 over it does). One decision token per mover (after the final
+    token) reads "blocked?" per proposal and decides: an imp moves, takes its damage (pain, death), faces its target
+    when attacking and on A_TroopAttack scratches (melee range) or throws its fireball; a fireball takes its owner's
+    throw, flies, and explodes on a wall or on the player. The host copies each decision back into the mover's token.
+    mfloor: the mover's sector floor (map units), read by id like every sprite's."""
     I = lambda n: ct.inp(c, n)
-    NM = sum('mon' in o for o in tex_data()[3])
+    NM, NI = nmovers(), nmovers('imp')
     if NM == 0: return
     EPS, EH = ct.EPS, ct.EH
     gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
@@ -548,13 +584,15 @@ def monster_stage(c, mfloor):
     AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
     OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
     pmul = lambda u, b: c.mul(c.relu(u), b) - c.mul(c.relu(-u), b)
+    M = c.mon; isball, mone = M['isball'], M['mone']
     ismon, lcopy = I('ismon'), I('lcopy')
-    mone = [I('mone%d' % m) for m in range(NM)]; mdq = [I('mdq%d' % m) for m in range(NM)]
-    # ---- on each imp's token: where it would step (map units)
+    mdq = [I('mdq%d' % m) for m in range(NM)]
+    BI = thk.MOBJ[thk.BALL]; BR, BH, BS = BI['radius'], BI['height'], BI['speed']
+    on_i = lambda v: c.on(1.0 - isball, v); on_b = lambda v: c.on(isball, v)
+    # ---- on each mover's token: where it would go (map units)
     MX, MY = I('ax') * SC, I('ay') * SC
     dxp, dyp = I('px') * SC - MX, I('py') * SC - MY
-    # a step only on the tics A_Chase runs (its thinker entered a walk row: every 3 tics); asleep, it never does
-    awake = c.mon['chase']
+    awake = M['chase']                                         # an imp steps only on its A_Chase tics (every 3)
     sxp, sxn = AND(gt(dxp - MSTOP), awake), AND(gt(-dxp - MSTOP), awake)
     syp, syn = AND(gt(dyp - MSTOP), awake), AND(gt(-dyp - MSTOP), awake)
     sx, sy = sxp - sxn, syp - syn
@@ -562,80 +600,122 @@ def monster_stage(c, mfloor):
     D = 47000 / 65536                                          # Doom's diagonal speed factor
     c0x = c.sel(both, D * MSPEED * sx) + c.sel(1.0 - both, MSPEED * sx)
     c0y = c.sel(both, D * MSPEED * sy) + c.sel(1.0 - both, MSPEED * sy)
-    cands = [(c0x, c0y), (MSPEED * sx, lit(0.0)), (lit(0.0), MSPEED * sy)]
+    mca, msa = I('mca'), I('msa')
+    bvx, bvy = c.sel(M['fly'], BS * mca), c.sel(M['fly'], BS * msa)   # a fireball: along its aim, while flying
+    cands = [(on_i(c0x) + on_b(bvx), on_i(c0y) + on_b(bvy)), (on_i(MSPEED * sx) + on_b(bvx), on_b(bvy)),
+             (on_b(bvx), on_i(MSPEED * sy) + on_b(bvy))]
+    mz = on_i(mfloor) + on_b(I('mz'))                          # the mover's bottom height
     priv = []
     for m in range(NM):
         for cx, cy in cands: priv += [c.on(mone[m], MX + cx), c.on(mone[m], MY + cy)]
-        priv.append(c.on(mone[m], mfloor))
-    # ---- on the line copies: every imp's proposals (one equal-weight read), each box tested against this line
+        priv.append(c.on(mone[m], mz))
+    # ---- on the line copies: every mover's proposals (one equal-weight read), each box tested against this line
     got = c.attend([lcopy], [ismon], priv, lcopy * 50.0 - 25.0, beta=1e3, share=float(NM))
     got = [g * float(NM) for g in got]
     L = {k: I(k) for k in ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop',
                            'lbot', 'lff', 'lbf', 'lw')}
-    dz = L['lff'] - L['lbf']
-    # one-sided, flagged blocking (players or monsters), too low an opening, or a dropoff / step over 24 either way
-    wall = OR(1.0 - L['l2s'], L['lblk'], L['lbm'], gt(MHT - (L['ltop'] - L['lbot']), EH), gt(c.relu(dz) + c.relu(-dz) - 24.0, EH))
-    lrm = L['lr'] * (MR / ct.R)                               # half the box's extent across the line
+    dz = L['lff'] - L['lbf']; gap = L['ltop'] - L['lbot']
+    # an imp: one-sided, flagged blocking (players or monsters), too low an opening, or a dropoff / step over 24
+    wall = OR(1.0 - L['l2s'], L['lblk'], L['lbm'], gt(MHT - gap, EH), gt(c.relu(dz) + c.relu(-dz) - 24.0, EH))
     blk = []
     for m in range(NM):
+        ball = m >= NI; r_ = BR if ball else MR
+        lrm = L['lr'] * (r_ / ct.R)                           # half the box's extent across the line
         zm = got[7 * m + 6]; row = []
-        for j in range(3):
+        for j in range(1 if ball else 3):
             qx, qy = got[7 * m + 2 * j], got[7 * m + 2 * j + 1]
             sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
-            bb = [gt(qx + MR - L['lx0']), gt(L['lx1'] - qx + MR), gt(qy + MR - L['ly0']), gt(L['ly1'] - qy + MR)]
+            bb = [gt(qx + r_ - L['lx0']), gt(L['lx1'] - qx + r_), gt(qy + r_ - L['ly0']), gt(L['ly1'] - qy + r_)]
             tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
-            row.append(AND(tch, OR(wall, gt(L['lbot'] - zm - 24.0, EH))))
-        blk.append(row)
-    # ---- one decision token per imp: its own state by id, and per proposal "does any copy block it?" (a blocking
+            if ball:
+                hit = OR(1.0 - L['l2s'], gt(BH - gap, EH), gt(zm + BH - L['ltop'], EH), gt(L['lbot'] - zm - 24.0, EH))
+            else:
+                hit = OR(wall, gt(L['lbot'] - zm - 24.0, EH))
+            row.append(AND(tch, hit))
+        blk.append(row * 3 if ball else row)
+    # ---- one decision token per mover: its own state by id, and per proposal "does any copy block it?" (a blocking
     # copy scores 2, the token's own key 1: three heads side by side)
-    isdec = sum(mdq[1:], mdq[0])
-    mca, msa = I('mca'), I('msa')
-    own = c.attend(mdq, mone, [MX, MY, c0x, c0y, MSPEED * sx, MSPEED * sy, sx, sy, both, mca, msa],
-                   isdec * 50.0 - 25.0, beta=1e3)
-    oX, oY, o0x, o0y, o1x, o2y, osx, osy, oboth, omca, omsa = own
+    isdec = sum(mdq[1:], mdq[0]); isbd = I('isbdec')
+    own = c.attend(mdq, mone, [MX, MY, cands[0][0], cands[0][1], cands[1][0], cands[2][1], sx, sy, both, mca, msa,
+                               M['st'], M['tics'], I('mhp'), M['mcnt'], M['troop'], M['face'], M['melee'], M['ux'], M['uy'],
+                               M['fly'], mz], isdec * 50.0 - 25.0, beta=1e3)
+    (oX, oY, o0x, o0y, o1x, o2y, osx, osy, oboth, omca, omsa, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy,
+     ofly, oz) = own
     bj = []
     for j in range(3):
         key = [c.on(lcopy, blk[m][j]) * 2.0 + mdq[m] for m in range(NM)]
-        bj.append(c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3)[0] - 0.5, S=100))
+        bj.append(c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100))
     ok0 = 1.0 - bj[0]; ok1 = AND(bj[0], 1.0 - bj[1]); ok2 = AND(bj[0], bj[1], 1.0 - bj[2])
+    prnd = I('prnd'); mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))   # which mover
+    wrap = lambda r: r - 256.0 * c.cstep(r - 255.5, S=100)
+    roll = lambda off, f: thk.read(c, 'rnd', wrap(prnd + off + mi), isdec, [f])[f]
+    PX, PY = I('px') * SC, I('py') * SC
+    # ======== an imp
     nx = oX + c.sel(ok0, o0x) + c.sel(ok1, o1x)
     ny = oY + c.sel(ok0, o0y) + c.sel(ok2, o2y)
-    # face the way it heads (towards the player, 8 directions); keep the old facing when it has nowhere to go
+    # face the way it heads (towards the player, 8 directions); keep the old facing when it has nowhere to go; while
+    # attacking (A_FaceTarget, A_TroopAttack) face the player exactly
     osx, osy, oboth = (c.cstep(v * 1.0 - 0.5, S=100) - c.cstep(-v - 0.5, S=100) if i < 2 else c.cstep(v - 0.5, S=100)
                        for i, v in enumerate((osx, osy, oboth)))
     fx = c.sel(oboth, 0.70710678 * osx) + c.sel(1.0 - oboth, osx)
     fy = c.sel(oboth, 0.70710678 * osy) + c.sel(1.0 - oboth, osy)
     heads = OR(c.relu(osx) + c.relu(-osx), c.relu(osy) + c.relu(-osy))
-    c.output('nmx', nx / SC); c.output('nmy', ny / SC)
-    c.output('nmca', omca + c.sel(heads, fx - omca)); c.output('nmsa', omsa + c.sel(heads, fy - omsa))
-    for j in range(3): c.output('dbg_mb%d' % j, bj[j])
-    # ---- damage (Doom's P_DamageMobj): the sum of what every source dealt this imp (thinker.sum_read), then health,
-    # and a jump to the pain row (P_Random() < painchance) or the death row (health <= 0), taken next tic
-    if not hasattr(c, 'shot'): c.output('nmst', c.mon['st']); c.output('nmtics', c.mon['tics']); return
-    is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
-    ost, otics, ohp = c.attend(mdq, mone, [c.mon['st'], c.mon['tics'], I('mhp')], isdec * 50.0 - 25.0, beta=1e3)
-    dsum = thk.sum_read(c, mdq, [c.shot['h'][m] for m in range(NM)], c.shot['dmg'], c.shot['who'])
+    ica = omca + c.sel(heads, fx - omca); isa = omsa + c.sel(heads, fy - omsa)
+    ica = ica + c.sel(oface, oux - ica); isa = isa + c.sel(oface, ouy - isa)
+    # damage taken (Doom's P_DamageMobj): the sum of every hit on it (thinker.sum_read), then health, and a jump to
+    # the pain row (P_Random() < painchance) or the death row (health <= 0), taken next tic
+    if hasattr(c, 'shot'):
+        dsum = thk.sum_read(c, mdq, [c.shot['h'][m] if m < NI else lit(0.0) for m in range(NM)], c.shot['dmg'], c.shot['who'])
+    else: dsum = lit(0.0)
     alive = c.cstep(ohp - 0.5, S=100)
-    hit = AND(alive, c.cstep(dsum - 0.5, S=100))
+    hurt = AND(alive, c.cstep(dsum - 0.5, S=100))
     nhp = ohp - c.sel(alive, dsum)
     dies = AND(alive, c.cstep(0.5 - nhp, S=100))
-    mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))      # which imp: its own random draw
-    ri = I('prnd') + 1.0 + mi; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
-    roll = thk.read(c, 'rnd', ri, isdec, ['v'])['v']
     info = thk.MOBJ[3001]
-    pain = AND(hit, 1.0 - dies, c.cstep(info['painchance'] - 0.5 - roll, S=100))
-    jump = dies + pain
-    nst = ost + c.sel(dies, thk.SID[info['death']] - ost) + c.sel(pain, thk.SID[info['pain']] - ost)
-    c.output('nmst', nst); c.output('nmtics', otics + c.sel(jump, -otics)); c.output('nmhp', nhp)
+    pain = AND(hurt, 1.0 - dies, c.cstep(info['painchance'] - 0.5 - roll(1.0, 'v'), S=100))
+    ist = ost + c.sel(dies, thk.SID[info['death']] - ost) + c.sel(pain, thk.SID[info['pain']] - ost)
+    itics = otics + c.sel(dies + pain, -otics)
+    # A_TroopAttack: in melee range a scratch, (P_Random() % 8 + 1) * 3, else the fireball (thrown below)
+    scratch = AND(otroop, omelee, alive); throw = AND(otroop, 1.0 - omelee, alive)
+    dmg = (roll(40.0, 'v8') + 1.0) * 3.0
+    # ======== a fireball: its owner's throw (P_SpawnMissile: at the imp, 32 up, half a step out), else its flight
+    mob = [I('mob%d' % m) for m in range(NI)]
+    sp = c.attend(mob, mdq[:NI], [throw, oX + 5.0 * oux, oY + 5.0 * ouy, oz + 32.0, oux, ouy], isbd * 50.0 - 25.0, beta=1e3)
+    spawn = c.cstep(sp[0] - 0.5, S=100)
+    bnx, bny = oX + c.sel(ok0, o0x), oY + c.sel(ok0, o0y)      # where it flies to (if nothing is in the way)
+    PZ = I('pz')
+    touch = AND(c.cstep(BR + ct.R - (c.relu(bnx - PX) + c.relu(PX - bnx)), S=100),
+                c.cstep(BR + ct.R - (c.relu(bny - PY) + c.relu(PY - bny)), S=100),
+                c.cstep(PZ + ct.HT_ - oz, S=100), c.cstep(oz + BH - PZ, S=100))
+    phit = AND(ofly, touch)
+    boom = AND(ofly, OR(bj[0], touch), 1.0 - spawn)
+    fly_on = AND(ofly, 1.0 - boom, 1.0 - spawn)
+    bst = ost + c.sel(spawn, thk.SID[BI['fly']] - ost) + c.sel(boom, thk.SID[BI['death']] - ost)
+    btics = otics + c.sel(spawn + boom, -otics)
+    bxx = oX + c.sel(fly_on, o0x) + c.sel(spawn, sp[1] - oX); byy = oY + c.sel(fly_on, o0y) + c.sel(spawn, sp[2] - oY)
+    bca = omca + c.sel(spawn, sp[4] - omca); bsa = omsa + c.sel(spawn, sp[5] - omsa)
+    bz = oz + c.sel(spawn, sp[3] - oz)
+    # ======== the decision, by kind (isbdec: a fireball's decision token)
+    pick = lambda b_, i_: c.on(isbd, b_) + c.on(1.0 - isbd, i_)
+    c.output('nmst', pick(bst, ist)); c.output('nmtics', pick(btics, itics))
+    c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
+    c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
+    c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), omcnt)); c.output('nmz', pick(bz, lit(0.0)))
+    for j in range(3): c.output('dbg_mb%d' % j, bj[j])
     c.output('dbg_dsum', dsum)
+    # what hurts the player this tic (summed on the player's last token): a scratch or a fireball's hit, from where
+    hitp = pick(phit, scratch)
+    c.pdmg = dict(hit=c.on(isdec, hitp), dmg=c.on(isdec, c.sel(hitp, dmg)), dx=c.on(isdec, c.sel(hitp, oX - PX)),
+                  dy=c.on(isdec, c.sel(hitp, oY - PY)), src=isdec)
 
 
 def shot_stage(c):
     """The player's weapon (MVP: the pistol), on one shot token after the pixels. Its thinker runs Doom's pistol rows:
-    A_WeaponReady and A_ReFire start the attack rows while fire is held (and there is ammo); A_FirePistol (once per
-    shot, 4 tics after the press) spends a bullet and fires along the view: the target is whatever the crosshair
-    pixel shows (the renderer already decided that, see-through gaps included), so a hitscan shot is a pixel query.
-    Damage 5 * (P_Random() % 3 + 1). Sets c.shot: per imp a flag "this shot hit it", the damage, and the token."""
+    A_WeaponReady and A_ReFire start the attack rows while fire is held (and there is ammo, and the player lives);
+    A_FirePistol (once per shot, 4 tics after the press) spends a bullet and fires along the view: the target is
+    whatever the crosshair pixel shows (the renderer already decided that, see-through gaps included), so a hitscan
+    shot is a pixel query. Damage 5 * (P_Random() % 3 + 1). Sets c.shot: per imp a flag "this shot hit it", the
+    damage, and the token."""
     I = lambda n: ct.inp(c, n)
     isshot = I('isshot')
     AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
@@ -644,7 +724,7 @@ def shot_stage(c):
     am, fire_b = I('am'), I('bfire')
     def jumps(T):
         ready = OR(thk.action(c, T['act'], 'weaponready'), thk.action(c, T['act'], 'refire'))
-        return [(AND(ready, fire_b, c.cstep(am - 0.5, S=100)), float(thk.SID['PISTOL1']))]
+        return [(AND(ready, fire_b, c.cstep(am - 0.5, S=100), c.cstep(I('hp') - 0.5, S=100)), float(thk.SID['PISTOL1']))]
     T = thk.step(c, isshot, I('wst'), I('wtics'), jumps)
     fire = thk.action(c, T['act'], 'firepistol')
     # the flash: its own thinker, set going by A_FirePistol (P_SetPsprite(ps_flash)); lit while in its flash row
@@ -656,27 +736,88 @@ def shot_stage(c):
     dmg = c.on(isshot, c.sel(fire, 5.0 * (v3 + 1.0)))
     shid = c.attend([lit(1.0)], [I('iscross')], [c.outputs['shid']], isshot * 50.0 - 25.0, beta=1e3)[0]
     spr = tex_data()[3]
-    ids = [NL + j + 1 for j, o in enumerate(spr) if 'mon' in o]           # each imp's sprite id (as the walls' digits)
+    ids = [NL + j + 1 for j, o in enumerate(spr) if o.get('mon', thk.BALL) != thk.BALL]   # each imp's sprite id (as the walls' digits)
     h = [c.on(isshot, c.sel(fire, is_(shid, float(i)))) for i in ids]
     c.shot = dict(h=h, dmg=dmg, who=isshot)
     c.output('nwst', T['st']); c.output('nwtics', T['tics']); c.output('nam', am - fire)
     c.output('nfst', F['st']); c.output('nftics', F['tics']); c.output('nwtid', wtid); c.output('nxlight', flash)
     c.output('nprnd', prnd + 1.0 - 256.0 * c.cstep(prnd - 254.5, S=100))
-    # ---- the face (Doom's ST_updateFaceWidget, the parts we have): dead; rampage after fire held 70 tics; else it
-    # looks straight, right or left (P_Random % 3: Doom's M_Random) for 17 tics at a time. The pain level (0 healthy
-    # .. 4) from health: 4 - floor(min(health, 100) * 5 / 101). (Damage reactions: with the imps' attacks.)
-    hp = I('hp')
-    lvl = 4.0 - sum((c.cstep(hp - t + 0.5, S=100) for t in (21.0, 41.0, 61.0, 81.0)), lit(0.0))
-    cnt = I('fcnt'); again = c.cstep(0.5 - cnt, S=100)
-    ri = prnd + 100.0; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
-    look = I('flook') + c.sel(again, thk.read(c, 'rnd', ri, isshot, ['v3'])['v3'] - I('flook'))
-    rage = I('frage') + 1.0; rage = c.sel(fire_b, rage - c.relu(rage - 70.0))
-    dead = c.cstep(0.5 - hp, S=100); ramp = c.cstep(rage - 69.5, S=100)
-    idx = 41.0 * dead + c.sel(1.0 - dead, 8.0 * lvl + 7.0 * ramp + c.sel(1.0 - ramp, look))
-    fc = thk.read(c, 'face', idx, isshot)
-    c.output('nflook', look); c.output('nfcnt', cnt - 1.0 + c.sel(again, 18.0 - cnt)); c.output('nfrage', rage)
-    c.output('nftid', fc['tid']); c.output('nfu0', fc['u0']); c.output('nfv0', fc['v0'])
     c.output('dbg_fire', fire); c.output('dbg_shid', shid)
+
+
+def player_stage(c):
+    """The player's last token (after every mover's decision): the damage it took this tic (thinker.sum_read over
+    the scratches and fireball hits), its health, and the status bar face (Doom's ST_updateFaceWidget, the parts we
+    have): dead; hurt: ouch for over 20, else turned towards where the hit came from (head-on: the rampage face) for
+    35 tics; rampage after fire held 70 tics; else looking straight, right or left (P_Random % 3, Doom's M_Random)
+    for 17 tics at a time. The pain level (0 healthy .. 4): 4 - floor(min(health, 100) * 5 / 101)."""
+    I = lambda n: ct.inp(c, n)
+    ispend = I('ispend'); P = c.pdmg
+    d, sx, sy = thk.sum_read(c, [ispend], [P['hit']], [P['dmg'], P['dx'], P['dy']], P['src'])
+    hp = c.relu(I('hp') - d)
+    hurt = c.cstep(d - 0.5, S=100); big = c.cstep(d - 20.5, S=100)
+    ca, sa = I('ca'), I('sa')
+    fwd = c.mul(sx, ca) + c.mul(sy, sa); side = c.mul(sy, ca) - c.mul(sx, sa)     # where it came from: ahead, left
+    ahead = c.cstep(fwd - c.relu(side) - c.relu(-side), S=100)                   # within 45 degrees of ahead
+    left = c.cstep(side, S=100)
+    react = c.sel(big, lit(5.0)) + c.sel(1.0 - big, c.sel(ahead, lit(7.0)) + c.sel(1.0 - ahead, 4.0 * left + 3.0 * (1.0 - left)))
+    lvl = 4.0 - sum((c.cstep(hp - t + 0.5, S=100) for t in (21.0, 41.0, 61.0, 81.0)), lit(0.0))
+    prnd = I('prnd'); cnt = I('fcnt'); again = c.cstep(0.5 - cnt, S=100)
+    ri = prnd + 100.0; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
+    look = I('flook') + c.sel(again, thk.read(c, 'rnd', ri, ispend, ['v3'])['v3'] - I('flook'))
+    ncnt = cnt - 1.0 + c.sel(again, 18.0 - cnt)
+    look = look + c.sel(hurt, react - look); ncnt = ncnt + c.sel(hurt, 35.0 - ncnt)
+    rage = I('frage') + 1.0; rage = c.sel(I('bfire'), rage - c.relu(rage - 70.0))
+    dead = c.cstep(0.5 - hp, S=100)
+    ramp = c.cstep(rage - 69.5 - 100.0 * c.cstep(ncnt - 17.5, S=100), S=100)    # (a hurt face, 35 tics, wins)
+    idx = 41.0 * dead + c.sel(1.0 - dead, 8.0 * lvl + 7.0 * ramp + c.sel(1.0 - ramp, look))
+    fc = thk.read(c, 'face', idx, ispend)
+    c.output('nhp', hp); c.output('nflook', look); c.output('nfcnt', ncnt); c.output('nfrage', rage)
+    c.output('nftid', fc['tid']); c.output('nfu0', fc['u0']); c.output('nfv0', fc['v0']); c.output('dbg_pdmg', d)
+
+
+# ---- the game loop's feedback: what the host copies from outputs into inputs each tic. It computes nothing: it
+# copies, and rounds the whole-number state (the network's outputs are whole to ~1e-4). (from token, to tokens,
+# {input: output}); '-' negates (a sprite's cwx, cwy are minus its position).
+FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz',
+                                 pvz='npvz', pfz='npfz', psf='npsf', psc='npsc', pth='npth')),
+        ('shot', 'player', dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd', fst='nfst', ftics='nftics',
+                                wtid='nwtid', xlight='nxlight')),
+        ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0')),
+        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', ax='nmx', bx='nmx',
+                                ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa'))]
+WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
+         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz'}
+
+
+class Feedback:
+    """The host's copy-back for circuit c and input x (rows from layout). outs: the output names to ask the engine
+    for (after any others: start = their first column in eng(x, OC)); rows: the rows to plan for; apply(x, o): copy
+    one tic's outputs (o scaled, columns as asked) into x. Only names the circuit has are used."""
+    def __init__(s, c, x, start):
+        import torch
+        lay = layout(c); s.c = c
+        mov = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten() if 'ismon' in c.inputs else torch.zeros(0, dtype=torch.long)
+        s.groups = {'player': torch.tensor([lay['player']]), 'movers': mov}
+        frm = lambda k: torch.arange(lay['mdec'], lay['mdec'] + len(mov)) if k == 'mdec' else torch.tensor([lay[k]])
+        s.items, s.outs, s.rows = [], [], []
+        for src, dst, mp_ in FEED:
+            if src not in lay: continue
+            pairs = [(i, o_) for i, o_ in mp_.items() if i in c.inputs and o_.lstrip('-') in c.outputs]
+            if not pairs: continue
+            rs = frm(src).to(x.device); s.rows += rs.tolist()
+            for i, o_ in pairs:
+                if o_.lstrip('-') not in s.outs: s.outs.append(o_.lstrip('-'))
+            s.items.append((rs, s.groups[dst].to(x.device), pairs))
+        s.OC = [next(iter(c.outputs[k])) for k in s.outs]; s.col = {k: start + j for j, k in enumerate(s.outs)}
+
+    def apply(s, x, o):
+        import torch
+        for rs, dst, pairs in s.items:
+            for i, o_ in pairs:
+                v = o[rs, s.col[o_.lstrip('-')]] * (-1.0 if o_.startswith('-') else 1.0)
+                if i in WHOLE: v = torch.round(v)
+                x[dst, s.c.inputs[i]] = v.to(x.dtype)
 
 
 _cols = {}
@@ -724,14 +865,29 @@ GAME = dict(wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), bfire=[0.0, 
             flook=(0.0, 2.0), fcnt=(0.0, 17.0), frage=(0.0, 70.0), ftid=(0.0, 1024.0), fu0=(0.0, 128.0), fv0=(0.0, 128.0))
 # (the face: where it looks, tics until it looks again, tics fire has been held; and its picture, copied back)
 def spr_rows():
-    """The sprite table (thinker.TABLES['spr']): row frame * 8 + rotation of the (one) monster type: e = (texture id,
-    width, height, left offset, top offset, mirrored) as the sprite's fields."""
-    tab = next(iter(tex_data()[9].values())); E_ = [e for row in tab for e in row]
+    """The sprite table (thinker.TABLES['spr']): per monster type (texdata.MONTYPES, in order; spr_base) its rows frame
+    * 8 + rotation, e = (texture id, width, height, left offset, top offset, mirrored, present) as the fields."""
+    E_ = [e for tab in tex_data()[9].values() for row in tab for e in row]
     col = lambda fn: np.array([float(fn(e)) for e in E_])
     return dict(tid=col(lambda e: e[0]), sw=col(lambda e: TS / e[1]), sh=col(lambda e: TS / e[2]),
                 fl8=col(lambda e: e[1] if e[5] else 0.0), fl9=col(lambda e: -1.0 if e[5] else 1.0),
                 k18=col(lambda e: e[4]), k19=col(lambda e: -e[2]), aoff=col(lambda e: -e[3] / SC),
-                boff=col(lambda e: (e[1] - e[3]) / SC))
+                boff=col(lambda e: (e[1] - e[3]) / SC), pres=col(lambda e: e[6]))
+
+
+def spr_base():
+    """Each monster type's first row in the sprite table."""
+    out, n = {}, 0
+    for t, tab in tex_data()[9].items(): out[t] = n; n += 8 * len(tab)
+    return out
+
+
+def nmovers(kind=None):
+    """Movers: the monsters (kind 'imp') and their fireball slots (kind 'ball'), in sprite order."""
+    spr = tex_data()[3]
+    return sum('mon' in o and (kind is None or (o['mon'] == thk.BALL) == (kind == 'ball')) for o in spr)
+
+
 thk.TABLES['spr'] = spr_rows
 
 
@@ -786,8 +942,10 @@ def layout(c):
         o['n'] = o['final'] + 1
         if 'isshot' in c.inputs:                              # the shot (after the pixels: it reads the crosshair's)
             o['shot'] = o['n']; o['n'] += 1
-        if 'mdq0' in c.inputs:                                # monsters' decision tokens
-            o['mdec'] = o['n']; o['n'] += sum('mon' in t for t in tex_data()[3])
+        if 'mdq0' in c.inputs:                                # the movers' decision tokens
+            o['mdec'] = o['n']; o['n'] += nmovers()
+        if 'ispend' in c.inputs:                              # the player's last token (damage, health, face)
+            o['pend'] = o['n']; o['n'] += 1
     # the prefix (periods, texture tokens) is cached by the engine (prefix_inputs, engine()): positions count from the
     # first frame token, the prefix's are negative, and embed() returns the frame tokens only
     P = o['sec']; o['N'] = o['n']; o = {k: (v - P if k != 'N' else v) for k, v in o.items()}; o['P'] = P
@@ -893,6 +1051,13 @@ def engine(c, dtype=None):
     import torch
     from engine import Engine
     eng = Engine(build_attn(c, lazy='cuda'), dtype or torch.float32)
+    # heads with declared key tokens (compiler.attend's keyon), by (layer, head) as stock.build_attn numbers them
+    eng.keyon, per = {}, {}
+    for a in c.attns:
+        h = per.get(a['layer'], 0); per[a['layer']] = h + 1
+        if a.get('keyon'):
+            assert max(a['keyon']) < c.H, 'keyon: channel ids after compiler.finish'
+            eng.keyon[(a['layer'] - 1, h)] = torch.tensor(a['keyon'], device='cuda')
     if 'pk1' in c.inputs: eng.set_prefix(*prefix_inputs(c))
     return eng
 
@@ -951,11 +1116,20 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         if mrow.any():
             mr = np.arange(w0 + NL, w0 + NW)[mrow]; ang_ = np.radians([o['ang'] for o in spr if 'mon' in o])
             vals['ismon'][mr] = 1.0; vals['mca'][mr], vals['msa'][mr] = np.cos(ang_), np.sin(ang_)
-            # Doom's spawn: the spawn state, its tics drawn 1..10 (P_SpawnMapThing); here a fixed stagger
-            vals['mst'][mr] = thk.SID[thk.MOBJ[3001]['spawn']]; vals['mtics'][mr] = 1 + (np.arange(len(mr)) * 3) % 10
-            if 'mhp' in vals: vals['mhp'][mr] = thk.MOBJ[3001]['health']
+            ball = np.array([o['mon'] == thk.BALL for o in spr if 'mon' in o]); imp = ~ball; NI_ = int(imp.sum())
+            vals['isball'][mr[ball]] = 1.0
+            base = spr_base(); vals['msb'][mr] = [base[o['mon']] for o in spr if 'mon' in o]   # its sprite table rows
+            # Doom's spawn: the spawn state, its tics drawn 1..10 (P_SpawnMapThing); here a fixed stagger. A fireball
+            # slot starts empty (no picture, forever)
+            vals['mst'][mr[imp]] = thk.SID[thk.MOBJ[3001]['spawn']]; vals['mtics'][mr[imp]] = 1 + (np.arange(NI_) * 3) % 10
+            vals['mst'][mr[ball]] = thk.SID[thk.MOBJ[thk.BALL]['spawn']]; vals['mtics'][mr[ball]] = -1.0
+            if 'mhp' in vals: vals['mhp'][mr[imp]] = thk.MOBJ[3001]['health']
+            if 'mcnt' in vals: vals['mcnt'][mr[imp]] = (np.arange(NI_) * 5) % 16
+            for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0
             if 'mdq0' in vals:
-                for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0; vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0
+                for m_ in range(len(mr)): vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0
+                for j in range(len(mr) - NI_):                   # fireball j belongs to imp j
+                    vals['isbdec'][lay['mdec'] + NI_ + j] = 1.0; vals['mob%d' % j][lay['mdec'] + NI_ + j] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]
@@ -997,6 +1171,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['ftid'][pl], vals['fu0'][pl], vals['fv0'][pl] = ui['face'][0]            # looking straight, healthy
         vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
         vals['isshot'][lay['shot']] = 1.0
+        if 'ispend' in vals: vals['ispend'][lay['pend']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)

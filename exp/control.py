@@ -36,13 +36,28 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0))   # every other input is a flag (ranges.py)
+              mhp=(-200.0, 200.0), mz=HGT, mcnt=(0.0, 15.0), msb=(0.0, 1024.0))   # every other input is a flag (ranges.py)
 
 
 def inp(c, name):
     """An input, or what the circuit has in its place (c.shared: the player token's values, read by every token)."""
     if name in getattr(c, 'shared', {}): return c.shared[name]
     return E({c.inputs[name]: 1.0}) if name in c.inputs else c.input(name, RANGES.get(name, FLAG))
+
+
+def recip_(c, a, lo, hi, n=48):
+    """1 / a for a in [lo, hi]: ramps relu(k - a) that switch off above their knot, so no term is ever much larger
+    than the result (the usual sum of relu(a - k) cancels huge terms when the range is wide), then two Newton steps."""
+    a = c.pwl(a, [lo, hi], [lo, hi])
+    kn = np.geomspace(lo, hi, n); fv = 1 / kn; sl = np.diff(fv) / np.diff(kn)       # segment slopes (negative)
+    r = lit(fv[-1])
+    nxt = 0.0
+    for i in range(n - 1, 0, -1):                  # on [k_{i-1}, k_i] the slope is sl[i-1]
+        r = r + c.relu(kn[i] - a) * float(nxt - sl[i - 1]); nxt = sl[i - 1]
+    r = c.assume(r, 1 / hi, 1.02 / lo)              # the chords lie above 1/a by under 2%
+    for _ in range(2):                               # r on the gate side: a large up factor would cancel (K b)
+        r = c.assume(c.mul(r, 2.0 - c.assume(c.mul(r, a), 0.98, 1.02)), 0.98 / hi, 1.02 / lo)
+    return r
 
 
 def control_stage(c):
@@ -53,19 +68,7 @@ def control_stage(c):
     ge = lambda a, eps=EPS: c.step(c.clamp1((a + eps) * 100.0), S=1e3)   # a >= 0
     AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
     OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
-    def recip(a, lo, hi, n=48):
-        """1 / a for a in [lo, hi]: ramps relu(k - a) that switch off above their knot, so no term is ever much larger
-        than the result (the usual sum of relu(a - k) cancels huge terms when the range is wide), then two Newton steps."""
-        a = c.pwl(a, [lo, hi], [lo, hi])
-        kn = np.geomspace(lo, hi, n); fv = 1 / kn; sl = np.diff(fv) / np.diff(kn)       # segment slopes (negative)
-        r = lit(fv[-1])
-        nxt = 0.0
-        for i in range(n - 1, 0, -1):                  # on [k_{i-1}, k_i] the slope is sl[i-1]
-            r = r + c.relu(kn[i] - a) * float(nxt - sl[i - 1]); nxt = sl[i - 1]
-        r = c.assume(r, 1 / hi, 1.02 / lo)              # the chords lie above 1/a by under 2%
-        for _ in range(2):                               # r on the gate side: a large up factor would cancel (K b)
-            r = c.assume(c.mul(r, 2.0 - c.assume(c.mul(r, a), 0.98, 1.02)), 0.98 / hi, 1.02 / lo)
-        return r
+    recip = lambda a, lo, hi, n=48: recip_(c, a, lo, hi, n)
 
     def pmul(u, b):                                                    # u (any size, any sign) * b, exact to fp32
         return c.mul(c.relu(u), b) - c.mul(c.relu(-u), b)
