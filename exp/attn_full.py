@@ -434,7 +434,91 @@ def compile_vis(tex=False, control=False):
         colour = [c.sel(opw, 0.85 * tex_w[i]) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     if control: ct.control_stage(c)
+    if control and tex: monster_stage(c, SR[0])
     return c.finish()
+
+
+MSPEED, MR, MHT, MSTOP = 8.0, 20.0, 56.0, 40.0             # imp: speed, radius, height; stop this close (each axis)
+MWAKE = 512.0                                               # wakes when the player is this close (each axis)
+
+
+def monster_stage(c, mfloor):
+    """Monsters walk (4b MVP). Each imp's token proposes Doom's chase step towards the player (8 directions, speed 8;
+    then x only, then y only) and publishes it in its own channels; the line copies (after everything the imps need)
+    test each proposal's 20-unit box against themselves; one decision token per imp (after the final token) reads
+    "blocked?" for its three proposals and outputs its next position and facing, which the host copies back into the
+    imp's token. mfloor: the imp's sector floor (map units), read by id like every sprite's."""
+    I = lambda n: ct.inp(c, n)
+    NM = sum('mon' in o for o in tex_data()[3])
+    if NM == 0: return
+    EPS, EH = ct.EPS, ct.EH
+    gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
+    ge = lambda a, eps=EPS: c.step(c.clamp1((a + eps) * 100.0), S=1e3)   # a >= 0
+    AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+    OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
+    pmul = lambda u, b: c.mul(c.relu(u), b) - c.mul(c.relu(-u), b)
+    ismon, lcopy = I('ismon'), I('lcopy')
+    mone = [I('mone%d' % m) for m in range(NM)]; mdq = [I('mdq%d' % m) for m in range(NM)]
+    # ---- on each imp's token: where it would step (map units)
+    MX, MY = I('ax') * SC, I('ay') * SC
+    dxp, dyp = I('px') * SC - MX, I('py') * SC - MY
+    # asleep until the player comes within MWAKE on both axes (a stand-in for Doom's sight and sound), then awake
+    awake = OR(I('mawake'), AND(gt(MWAKE - dxp), gt(MWAKE + dxp), gt(MWAKE - dyp), gt(MWAKE + dyp)))
+    c.output('nmawake', awake)
+    sxp, sxn = AND(gt(dxp - MSTOP), awake), AND(gt(-dxp - MSTOP), awake)
+    syp, syn = AND(gt(dyp - MSTOP), awake), AND(gt(-dyp - MSTOP), awake)
+    sx, sy = sxp - sxn, syp - syn
+    both = AND(OR(sxp, sxn), OR(syp, syn))
+    D = 47000 / 65536                                          # Doom's diagonal speed factor
+    c0x = c.sel(both, D * MSPEED * sx) + c.sel(1.0 - both, MSPEED * sx)
+    c0y = c.sel(both, D * MSPEED * sy) + c.sel(1.0 - both, MSPEED * sy)
+    cands = [(c0x, c0y), (MSPEED * sx, lit(0.0)), (lit(0.0), MSPEED * sy)]
+    priv = []
+    for m in range(NM):
+        for cx, cy in cands: priv += [c.on(mone[m], MX + cx), c.on(mone[m], MY + cy)]
+        priv.append(c.on(mone[m], mfloor))
+    # ---- on the line copies: every imp's proposals (one equal-weight read), each box tested against this line
+    got = c.attend([lcopy], [ismon], priv, lcopy * 50.0 - 25.0, beta=1e3, share=float(NM))
+    got = [g * float(NM) for g in got]
+    L = {k: I(k) for k in ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop',
+                           'lbot', 'lff', 'lbf', 'lw')}
+    dz = L['lff'] - L['lbf']
+    # one-sided, flagged blocking (players or monsters), too low an opening, or a dropoff / step over 24 either way
+    wall = OR(1.0 - L['l2s'], L['lblk'], L['lbm'], gt(MHT - (L['ltop'] - L['lbot']), EH), gt(c.relu(dz) + c.relu(-dz) - 24.0, EH))
+    lrm = L['lr'] * (MR / ct.R)                               # half the box's extent across the line
+    blk = []
+    for m in range(NM):
+        zm = got[7 * m + 6]; row = []
+        for j in range(3):
+            qx, qy = got[7 * m + 2 * j], got[7 * m + 2 * j + 1]
+            sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
+            bb = [gt(qx + MR - L['lx0']), gt(L['lx1'] - qx + MR), gt(qy + MR - L['ly0']), gt(L['ly1'] - qy + MR)]
+            tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
+            row.append(AND(tch, OR(wall, gt(L['lbot'] - zm - 24.0, EH))))
+        blk.append(row)
+    # ---- one decision token per imp: its own state by id, and per proposal "does any copy block it?" (a blocking
+    # copy scores 2, the token's own key 1: three heads side by side)
+    isdec = sum(mdq[1:], mdq[0])
+    mca, msa = I('mca'), I('msa')
+    own = c.attend(mdq, mone, [MX, MY, c0x, c0y, MSPEED * sx, MSPEED * sy, sx, sy, both, mca, msa],
+                   isdec * 50.0 - 25.0, beta=1e3)
+    oX, oY, o0x, o0y, o1x, o2y, osx, osy, oboth, omca, omsa = own
+    bj = []
+    for j in range(3):
+        key = [c.on(lcopy, blk[m][j]) * 2.0 + mdq[m] for m in range(NM)]
+        bj.append(c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3)[0] - 0.5, S=100))
+    ok0 = 1.0 - bj[0]; ok1 = AND(bj[0], 1.0 - bj[1]); ok2 = AND(bj[0], bj[1], 1.0 - bj[2])
+    nx = oX + c.sel(ok0, o0x) + c.sel(ok1, o1x)
+    ny = oY + c.sel(ok0, o0y) + c.sel(ok2, o2y)
+    # face the way it heads (towards the player, 8 directions); keep the old facing when it has nowhere to go
+    osx, osy, oboth = (c.cstep(v * 1.0 - 0.5, S=100) - c.cstep(-v - 0.5, S=100) if i < 2 else c.cstep(v - 0.5, S=100)
+                       for i, v in enumerate((osx, osy, oboth)))
+    fx = c.sel(oboth, 0.70710678 * osx) + c.sel(1.0 - oboth, osx)
+    fy = c.sel(oboth, 0.70710678 * osy) + c.sel(1.0 - oboth, osy)
+    heads = OR(c.relu(osx) + c.relu(-osx), c.relu(osy) + c.relu(-osy))
+    c.output('nmx', nx / SC); c.output('nmy', ny / SC)
+    c.output('nmca', omca + c.sel(heads, fx - omca)); c.output('nmsa', omsa + c.sel(heads, fy - omsa))
+    for j in range(3): c.output('dbg_mb%d' % j, bj[j])
 
 
 _cols = {}
@@ -498,6 +582,8 @@ def layout(c):
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
         o['n'] = o['final'] + 1
+        if 'mdq0' in c.inputs:                                # monsters' decision tokens
+            o['mdec'] = o['n']; o['n'] += sum('mon' in t for t in tex_data()[3])
     return o
 
 
@@ -556,6 +642,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             mr = np.arange(w0 + NL, w0 + NW)[mrow]; ang_ = np.radians([o['ang'] for o in spr if 'mon' in o])
             vals['ismon'][mr] = 1.0; vals['mca'][mr], vals['msa'][mr] = np.cos(ang_), np.sin(ang_)
             vals['mtic'][mr] = (np.arange(len(mr)) * 5) % 24
+            if 'mdq0' in vals:
+                for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0; vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]

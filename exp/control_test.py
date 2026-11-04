@@ -33,6 +33,7 @@ def embed(c, s, b, lines):
     for k, v in list(ct.state_inputs(s).items()) + list(ct.button_inputs(*b).items()):
         if k in vals: vals[k][:] = v
     for k, v in lines.items():
+        if k not in vals: continue                             # (line fields only other stages read)
         vals[k][0:NL] = v; vals[k][lay['copies']:lay['copies'] + NL] = v
     vals['lcopy'][lay['copies']:lay['copies'] + NL] = 1.0; vals['rdhit'][lay['copies']:lay['copies'] + NL] = 1.0
     for i in range(ct.NA): vals['qa%d' % i][lay['qa'] + i] = 1.0

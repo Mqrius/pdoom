@@ -283,7 +283,7 @@ def line_data(mp, ml, bmap_w=None, mapname='E1M1'):
     v = dict(lax=m.A[:, 0], lay=m.A[:, 1], lbx=m.B[:, 0], lby=m.B[:, 1], ldx=d[:, 0], ldy=d[:, 1],
              lr=R * (np.abs(d[:, 0]) + np.abs(d[:, 1])), lx0=m.lo[:, 0], lx1=m.hi[:, 0], ly0=m.lo[:, 1], ly1=m.hi[:, 1],
              lcx0=m.c0[:, 0], lcx1=m.c1[:, 0], lcy0=m.c0[:, 1], lcy1=m.c1[:, 1], l2s=two * 1.0,
-             lblk=(m.flags & 1) * 1.0, ltop=np.where(two, top, 0.0), lbot=np.where(two, bot, 0.0),
+             lblk=(m.flags & 1) * 1.0, lbm=((m.flags & 2) > 0) * 1.0, ltop=np.where(two, top, 0.0), lbot=np.where(two, bot, 0.0),
              lff=m.ff, lfc=m.fc, lbf=np.where(two, m.bf, m.ff), lbc=np.where(two, m.bc, m.fc),
              lhor=(m.E[:, 1] == 0) * 1.0, lver=(m.E[:, 0] == 0) * 1.0, lw=np.ones(m.NL), ltb=np.arange(m.NL) % 8 * 1.0)
     return v

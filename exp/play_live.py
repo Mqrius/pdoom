@@ -22,12 +22,16 @@ model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cud
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
+MOUT = ['nmawake', 'nmtic', 'nmx', 'nmy', 'nmca', 'nmsa']   # monsters: awake, walk cycle (their tokens), position, facing
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()] + \
-     [next(iter(c.outputs['nmtic']))]                       # monsters: their walk cycle, also copied back
+     [next(iter(c.outputs[k])) for k in MOUT]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist(), OC)
+drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
+mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
+if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
@@ -36,8 +40,9 @@ S = 4; size = (af.W * S, int(af.HT * S * 1.2))
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
 pygame.event.set_grab(True); pygame.mouse.set_visible(False)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
-running, t_last = True, time.time()
+running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
 while running:
+    nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE): running = False
     k = pygame.key.get_pressed()
@@ -52,12 +57,17 @@ while running:
     o = eng(x, OC)
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
-    nxt = o[lay['final'], 4:-1] * sc[lay['final']]
+    nxt = o[lay['final'], 4:-6] * sc[lay['final']]
     nxt[-1] = torch.round(nxt[-1])                             # pth: a whole number of tics (as play_net)
     x[pl, sidx] = nxt.to(x.dtype)                              # the next state, copied back
-    x[mrows, mtic] = torch.round(o[mrows, -1] * sc[mrows]).to(x.dtype)
+    x[mrows, mtic] = torch.round(o[mrows, -5] * sc[mrows]).to(x.dtype)
+    x[mrows, mwk] = torch.round(o[mrows, -6] * sc[mrows]).to(x.dtype)
+    d = o[drows, -4:] * sc[drows, None]                        # each imp's next position and facing
+    for k, v in (('ax', d[:, 0]), ('bx', d[:, 0]), ('ay', d[:, 1]), ('by', d[:, 1]), ('cwx', -d[:, 0]), ('cwy', -d[:, 1]),
+                 ('mca', d[:, 2]), ('msa', d[:, 3])): x[mrows, mch[k]] = v.to(x.dtype)
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
     surf = pygame.surfarray.make_surface(a.transpose(1, 0, 2))
     screen.blit(pygame.transform.scale(surf, size), (0, 0)); pygame.display.flip()
     t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
 pygame.quit()
+if MAXF: print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])

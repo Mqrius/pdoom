@@ -318,6 +318,26 @@ Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` 
      u = width - along. Output `nmtic` is the next counter; the host copies it back (`play_live.py`, `IMP=1` puts an
      imp in front of the start). `exp/imp_test.py`: 8 facings and the 4 frames (`exp/imp_test.png`); rotation 8
      checked by hand against Doom's formula.
+   - **4b (walking) DONE as an MVP** (`monster_stage` in attn_full.py, `exp/imp_walk.py`): an imp in the start
+     room walks diagonally (Doom's 47000/65536 factor: 5.74 a tic per axis), straight once within 40 on one axis,
+     and stops within 40 on both. Behind the start view's grate it was blocked (diagonal and x-only), stepped
+     south, then went through the gap between the two grate panels into the room. Live play: `IMP=1` (the demo
+     imp starts awake), `FRAMES=n SDL_VIDEODRIVER=dummy` runs headless and prints where the imps ended up.
+     Decisions (for review): proposals are only Doom's first three tries (towards the player diagonally, then x,
+     then y), no random turns, no movecount, and no sector change on crossing a line (an imp keeps its sector's
+     floor for rendering); monsters sleep until the player is within 512 on both axes (`MWAKE`, a stand-in for
+     sight and sound) and then stay awake (`nmawake`, copied back); imps are not solid for the player yet; the gap
+     between the grate panels was not checked against the player's collision (is it really open?). ~183 ms a frame
+     (more with the 10 imps' rows kept in the plan, as play_live does). Snap vs `sl`: 159-246 tie pixels.
+   - **4b plan (as built):** imps are sprite tokens, after the line tokens, so lines cannot see their
+     moves in the same frame; the line *copies* (after the pixels, used by the player's round B) can. (1) each imp
+     token computes its candidate steps (Doom's 8 directions towards the player, speed 8; then the two one-axis
+     moves) and writes them into private channels (slot m per imp); (2) the copies read all of them with one
+     equal-weight attention (the final token's trick) and test each candidate's 20-unit box against themselves (one-
+     sided / blocking / monster-blocking lines, opening, step 24, headroom 56); (3) one decision token per imp after
+     the copies takes "any copy blocks candidate j of imp m" by attention and outputs the first passing candidate's
+     position; the host copies it back into the imp's token (as for the player). Sector changes when crossing a
+     line (rendering reads the imp's sector by id) come after.
    - Not yet: walking (needs the mover stage with collision: Monsters step 2 design above), the player walks
      through imps (not in `move_ref.SOLID`), other monster types, attacks.
    - 58 layers, ~165 ms a frame with graphs. Snap vs `sl`: ~220 tie pixels a view (the hidden size changed, so fp
