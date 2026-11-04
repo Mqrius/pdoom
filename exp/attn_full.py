@@ -209,6 +209,9 @@ def _compile_vis(tex=False, control=False):
             for _ in range(2): rh = c.mul(rh, 2.0 - c.mul(ah, rh))
             payload.append(rh)
         payload += th(sfx[18], False) + th(sfx[19], False)    # see-through layer: top and bottom
+        # its length (walls: an input; sprites: their width, boff - aoff, per rotation frame for monsters): a hit is
+        # clamped onto the entry it belongs to (last in the payload, so earlier indices stay put)
+        payload.append(I('wlen') + boff - aoff); WLEN = len(payload) - 1
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
@@ -293,6 +296,11 @@ def _compile_vis(tex=False, control=False):
         for _ in range(2): t = c.mul(t, 2.0 - c.mul(invc, t))
         f_ = p[16:16 + NF]
         along = p[13] + c.mul(p[14] + c.mul(u, p[15]), t)                   # hit point, along the wall from A
+        if tex:
+            # onto the wall: the list already decided this entry covers the column, so its hit lies on it. At a far,
+            # grazing corner the sum above cancels big numbers in fp32 and came out units off the end (a column of the
+            # wrong texels); clamped, such a column shows the wall's edge texel.
+            along = along - c.relu(along - p[WLEN]) + c.relu(-along)
         uw = f_[8] + c.mul(f_[9], along * SC)                               # Doom texture u (map units, both sides)
         # Doom's wall light: 1280 / distance is 0.3125 * inv, at most 23.5 levels (its light scale tops out at 47)
         dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
@@ -757,7 +765,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     vals['tb'][w] = (np.arange(NL) + 1) / NW
     if tex:
         txs, side, _, spr, see = tex_data()[:5]
-        vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln
+        vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln; vals['wlen'][w] = ln / SC
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
         for s_i, pf in ((0, 'dR'), (1, 'dL')):
             for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_

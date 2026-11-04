@@ -797,6 +797,24 @@ Eight snapshots at 320x200, traced (`snap_trace.py`): three causes.
   the planned engine: start-up 53 -> 9 s at 160x100. `progress.py`: timestamped stage lines to the terminal and
   `logs/progress.log`. Stopping a background job leaves the venv's child python running: kill the process tree.
 
+### Hard picks: a real tiebreaker (2026-11-04)
+Owner: half-texel sampling only makes exact ties rare, it is not a tiebreaker. Second snapshot round showed the rest:
+near-ties still blend (the wrap at u = 64.001 returned 12.998: an 80/20 mix of two periods; a wall list held the same
+wall twice), fp32 loss at far grazing corners (a hit 8 units off its wall's end), and surface ids blended at
+wall/floor edges (id 114.5: an unrelated third texture).
+- **Engine, general:** a head picks hard when >= 99% of the probe's queries have one clear winner (beats the
+  runner-up by > 5 in the exponent, weight > 99.3%, and the zero-score keys): it returns exactly the best key's value,
+  lowest key position on an exact tie, no softmax (fused kernel and torch path, so the float64 checker agrees).
+  Heads that average on purpose (movement's 10 answers) or whose winners are identical copies (a column's 8 block
+  tokens) have margin 0 and stay softmax. 53-55 of 82 heads pick hard; frames slightly faster (17 ms at 160x100).
+  Same weights; differs from stock only where stock blends. Owner: with real tiebreakers the sharps need not be as
+  sharp, which opens mixed precision later (16-bit for lookups, scores, texels; geometry stays fp32: positions to
+  ~4000 have a step of 4 in fp16, and the 2^44 ballast exceeds its range).
+- **Network:** a hit is clamped onto the wall it belongs to (`wlen` input, sprites: their width).
+- Still open: blended surface ids at wall/floor edges (pick one surface's whole id instead); a far black spot where
+  the 16-slot wall list runs out (and holds one wall twice: to check); a 1-column texel streak at an edge-on corner
+  wall (possibly real Doom behaviour: compare with ViZDoom).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

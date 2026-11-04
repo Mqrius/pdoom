@@ -85,8 +85,8 @@ def _buckets(qq, kq, vv, num, den, mm, scale):
     return (bk if ok else None), info
 
 
-def _bucketed(qq, kq, vv, bk, scale):
-    """num, den, m of a bucketed lookup (see _buckets): fixed shapes, no syncs."""
+def _bucketed(qq, kq, vv, bk, scale, hard=False):
+    """num, den, m of a bucketed lookup (see _buckets): fixed shapes, no syncs. hard: the one best key."""
     S, P, bidx, Bmax = bk['S'], bk['P'], bk['bidx'], bk['Bmax']
     kT = torch.cat([kq.T, torch.zeros(1, kq.shape[0], dtype=kq.dtype, device=kq.device)])
     vx = torch.cat([vv, torch.zeros(1, vv.shape[1], dtype=vv.dtype, device=vv.device)])
@@ -96,6 +96,11 @@ def _bucketed(qq, kq, vv, bk, scale):
         idx = bidx[(q_[:, S] @ P.T).argmax(1)]                           # the best pattern's bucket
         sco = torch.einsum('qd,qbd->qb', q_, kT[idx]) * scale
         sco = sco.masked_fill(idx == len(kT) - 1, float('-inf'))
+        if hard:                                                         # the best key; on a tie the lowest position
+            best = sco.max(1, keepdim=True).values
+            kpos = torch.where(sco == best, idx, torch.full_like(idx, len(kT))).min(1).values
+            nums.append(vx[kpos]); dens.append(torch.ones(len(q_), dtype=vv.dtype, device=vv.device)); ms.append(best[:, 0])
+            continue
         tv, ti = sco.topk(min(TOPK, Bmax), 1)
         mm = torch.clamp(tv[:, 0], min=0.0); p = torch.exp(tv - mm[:, None])
         nums.append((p[:, :, None] * vx[idx.gather(1, ti)]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
@@ -283,7 +288,7 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         const float* K, int nkd, const float* V, int nk, const int* vpos, const int* qi, const int* ki, int nm, float scale,
         int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const int* ip, const int* ig, const float* cnt,
         int nor, const int* orow, const int* op, const int* oj, const float* ov,
-        int ni, const int* ipos, const float* Vc, const float* VP, int cap) {
+        int ni, const int* ipos, const float* Vc, const float* VP, int cap, int hard) {
     extern __shared__ float sh[];
     int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x;
     float* red = sh; int* si = (int*)(red + bd); float* q = (float*)(si + bd); float* o = q + nq; float* pe = o + nv;
@@ -333,6 +338,27 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         return a * scale;
     };
     // all keys fit the list space: each score computed once and kept (ps); else computed again per pass
+    if (hard) {                                        // a hard pick: the best key's value (on a tie the lowest
+        float best = NEG; int bi = 0x7fffffff;          // position), no softmax
+        for (int k = tid; k < n; k += bd) {
+            float v = score(k); int kk = key(k);
+            if (kk < nk && (v > best || (v == best && kk < bi))) { best = v; bi = kk; }
+        }
+        __syncthreads(); red[tid] = best; si[tid] = bi; __syncthreads();
+        for (int s = bd / 2; s > 0; s >>= 1) {
+            if (tid < s && (red[tid + s] > red[tid] || (red[tid + s] == red[tid] && si[tid + s] < si[tid]))) {
+                red[tid] = red[tid + s]; si[tid] = si[tid + s]; }
+            __syncthreads();
+        }
+        int b = si[0]; bool ok = b >= 0 && b < nk;
+        for (int j = tid; j < nv; j += bd) o[j] = ok ? V[(i64)b * nv + j] * Gt[(i64)i * ng + gi[j]] : 0.0f;
+        __syncthreads();
+        for (int r = tid; r < nor; r += bd) {
+            float a = 0.0f; for (int j = op[r]; j < op[r + 1]; j++) a += ov[j] * o[oj[j]];
+            x[(i64)t * H + orow[r]] += a;
+        }
+        return;
+    }
     bool keep = n <= cap; float mx = NEG;
     for (int k = tid; k < n; k += bd) { float v = score(k); if (keep) ps[k] = v; mx = fmaxf(mx, v); }
     auto sc_ = [&](int k) { return keep ? ps[k] : score(k); };
@@ -390,7 +416,7 @@ class FusedHead:
     def __init__(s, eng, L, key, dev):
         _kernels()
         open_, last, cand, vi, inv_ = eng.roles[key]
-        pre = eng._pre.get(key)
+        pre = eng._pre.get(key); s.hard = int(key in eng._hard)
         qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
         s.D, s.eps = float(L['D']), float(eng.eps)
         f32 = lambda a: a.float().contiguous(); i32 = lambda a: a.int().contiguous()
@@ -452,7 +478,7 @@ class FusedHead:
 
     def __call__(s, x):
         _kern['att_out'](s.nq, s.BO, x, x.shape[1], s.tok, s.Q, s.q[0], s.Gt, s.g[0], s.gi, s.v[0], s.K, *s.att, *s.bk, s.cnt, *s.o,
-                         *s.inv, s.cap, shared=s.shared)
+                         *s.inv, s.cap, s.hard, shared=s.shared)
 
 
 class Sparse:
@@ -493,7 +519,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
-        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}; s._rst = None; s._buf = None
+        s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}; s._rst = None; s._buf = None; s._hard = set()
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -681,12 +707,13 @@ class Engine:
         nums, dens, ms = [], [], []; big = len(vpos) * vv.shape[1] > 2e6   # by shape: the same every frame
         # planned lookups over many keys (sharp by construction: fetches, peels, the list read) keep only the TOPK best
         # keys; few-key heads (an average of 15 answers) and heads whose zero-score keys matter stay exact
-        planned_big = s.roles is not None and len(vpos) > 256 and not inv_
+        hard = s.roles is not None and key in s._hard and len(vpos) > 0       # a hard pick (see plan)
+        planned_big = s.roles is not None and len(vpos) > 256 and not inv_ and not hard
         if planned_big and key not in s._causal:                       # once per plan: can any visible key come after
             s._causal[key] = bool(vpos.max() > open_.min())            # an open query? (textures first: no)
         bk = s._bucket.get(key) if s.roles is not None else None
         if bk is not None:                                             # a lookup: only the query's own bucket of keys
-            num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5); inv_ = False
+            num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5, hard); inv_ = False
         for i in range(0, len(open_) if bk is None else 0, 4096):     # bounded score matrices
             oq = open_[i:i + 4096]
             sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
@@ -697,6 +724,16 @@ class Engine:
                 mm = torch.clamp(tv[:, 0], min=0.0)                    # softmax is sharp: the rest are 0 in fp32)
                 p = torch.exp(tv - mm[:, None])
                 nums.append((p[:, :, None] * vv[ti]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
+                continue
+            if s._rec is not None:                                     # probe: each query's margin over the runner-up
+                t2 = sco.topk(min(2, sco.shape[1]), 1).values if sco.shape[1] else None
+                gap = (t2[:, 0] - t2[:, 1]) if t2 is not None and t2.shape[1] == 2 else torch.full((len(oq),), float('inf'), device=sco.device)
+                s._rec[key].setdefault('gap', []).append(gap)
+            if hard:                                                   # planned hard pick: the one best key (on an exact
+                best = sco.max(1, keepdim=True).values                 # tie the lowest position), no blend
+                ar = torch.arange(sco.shape[1], device=sco.device).expand_as(sco)
+                kp = torch.where(sco == best, ar, torch.full_like(ar, sco.shape[1])).min(1).values
+                nums.append(vv[kp]); dens.append(torch.ones(len(oq), dtype=vv.dtype, device=vv.device)); ms.append(best[:, 0])
                 continue
             # (no visible key in this frame: every key scores 0, the zero-score share below is all there is)
             mm = torch.clamp(sco.max(1).values, min=0.0) if sco.shape[1] else torch.zeros(len(oq), dtype=sco.dtype, device=sco.device)
@@ -860,6 +897,18 @@ class Engine:
             b = s.bank[key]; m_ = torch.isin(b['pos'], vi[vi < 0])
             s._pre[key] = (b['k'][m_], b['v'][m_], vi[vi >= 0])
         log('plan: lookups'); s._bucket = {}; s.lookups = {}
+        # Hard picks: heads where >= 99% of the probe's queries have one clear winner (beats the runner-up by > 5 in the
+        # exponent, a weight above 99.3%, and the zero-score keys) return exactly that key's value, on an
+        # exact tie the lowest position. Same result where the softmax was decisive; where it was not (a query on a
+        # boundary: two walls at a corner, two texture periods at a seam) one real answer instead of a blend of two.
+        # Heads that average on purpose (tied winners for most queries) stay softmax.
+        s._hard = set()
+        for key, r in rec.items():
+            if 'gap' not in r or r.get('inv', True) or len(r['open']) == 0: continue
+            gap = torch.cat(r['gap']); clear = (gap > 5.0) & (r['m'] >= 104.0); f_ = float(clear.float().mean())
+            if f_ >= 0.99: s._hard.add(key)
+            elif len(r['open']) > 100: log(f'plan: head {key} stays soft: {100 * f_:.1f}% of {len(r["open"])} queries clear')
+        log(f'plan: {len(s._hard)} of {sum(len(r["open"]) > 0 for r in rec.values())} heads pick hard')
         for key, r in rec.items():                                     # lookups by id: bucket the keys (see _buckets)
             if 'kq' not in r: continue
             D = s.layers[key[0]]['heads'][key[1]]['D']
