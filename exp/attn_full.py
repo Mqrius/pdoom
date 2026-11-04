@@ -1015,13 +1015,32 @@ def _key(*extra):
     return h.hexdigest()[:16]
 
 
+CACHE_GB = float(os.environ.get('CACHE_GB', 20))              # the cache keeps its newest entries up to this size
+
+
+def cache_trim(keep_gb=None):
+    """Delete the least recently used cache entries (and stale .tmp files) beyond keep_gb. Every code change makes
+    new keys (engines are 1-5 GB each): unbounded, the cache filled the disk (134 GB, the drive full)."""
+    if not os.path.isdir(CACHE): return
+    keep = (CACHE_GB if keep_gb is None else keep_gb) * 2 ** 30
+    fs = [os.path.join(CACHE, f) for f in os.listdir(CACHE)]
+    for f in fs:
+        if f.endswith('.tmp'): os.remove(f)
+    fs = sorted((f for f in fs if os.path.isfile(f)), key=os.path.getmtime, reverse=True)   # (a load touches it: Windows keeps no access times)
+    tot = 0
+    for f in fs:
+        tot += os.path.getsize(f)
+        if tot > keep: os.remove(f)
+
+
 def _cached(name, key, make, save, load):
     from progress import log
     path = os.path.join(CACHE, f'{name}_{key}')
     if os.path.exists(path):
-        log(f'{name}: loading from the cache'); r = load(path); log(f'{name}: loaded'); return r
+        log(f'{name}: loading from the cache'); r = load(path); os.utime(path); log(f'{name}: loaded'); return r
     log(f'{name}: not cached, building'); r = make(); log(f'{name}: built, saving to the cache')
-    os.makedirs(CACHE, exist_ok=True); save(r, path + '.tmp'); os.replace(path + '.tmp', path); log(f'{name}: saved'); return r
+    os.makedirs(CACHE, exist_ok=True); cache_trim()
+    save(r, path + '.tmp'); os.replace(path + '.tmp', path); log(f'{name}: saved'); return r
 
 
 def compile_vis(tex=False, control=False):
