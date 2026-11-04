@@ -174,7 +174,11 @@ def _compile_vis(tex=False, control=False):
     S_COV, EDGE = 1e6, 2e-6
     # A thing standing on a wall line ties with the wall exactly (seen square-on), and an exact tie blends the two list
     # entries into garbage. Sprites count as a hair nearer (2e-5 of score: ~0.002 map units up close), decisively.
-    sbias = spr * 2e-5 if tex else 0.0
+    # Likewise a solid (one-sided) wall counts as a hair nearer than a two-sided line at the same depth (1e-5: still
+    # behind a sprite on it): where they meet at a corner and the column runs through it, the corner's depth comes out
+    # a hair different through each wall, and a two-sided line listed first let a sliver of the floor behind it show
+    # below the corner (a thin line down the floor). Solid first, the column stops there.
+    sbias = spr * 2e-5 + os * 1e-5 if tex else 0.0
     for x in range(W):
         cA, cB = pA + ucol[x] * qA, pB + ucol[x] * qB
         cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
@@ -364,9 +368,14 @@ def _compile_vis(tex=False, control=False):
     blocked, low, high, fl, ce = [], [], [], [], []
     for k in range(K):
         tlo, thi, tfl, tce = sl[k][3:7]
-        low.append(c.cstep(tlo - v)); high.append(c.cstep(v - thi))
+        # which part of the column this pixel is in (below the wall's bottom, above its top, past the floor or ceiling
+        # stop): sharp, so a pixel on a boundary is decisively one surface (at S 1e4 ~1.6% of boundary pixels were
+        # half wall, half floor, and their texture ids averaged into a third texture). Thresholds reach thousands up
+        # close: clamped to [-1, 1] first (exact near 0), so the sharp step stays exact in fp32.
+        sh = lambda a: c.cstep(c.clamp1(a), S=1e6)
+        low.append(sh(tlo - v)); high.append(sh(v - thi))
         blocked.append(low[-1] + high[-1])
-        fl.append(c.cstep(tfl - v)); ce.append(c.cstep(v - tce))
+        fl.append(sh(tfl - v)); ce.append(sh(v - tce))
     for k in range(K): c.output('dbg_blk%d' % k, blocked[k]); c.output('dbg_sid%d' % k, sl[k][0] * 256 + sl[k][1] * 16 + sl[k][2])
     first = []
     for k in range(K):
