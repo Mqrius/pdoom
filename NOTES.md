@@ -153,6 +153,12 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
   gates, sending the peels down the slow "invisible keys" path (fixed by capping |sC| at 128). Back to 332 ms at
   160x100. **After a structural change, run `exp/frame_time.py W H K [frames] prof`**: it lists the slowest layers,
   and for a few layers which token blocks are open queries and candidate keys.
+- **Live play (`exp/play_live.py`, 2026-11-04): it walks.** Seen by the owner, to hunt later: occasional vertical
+  streaks across a large region, the status bar included, so some pixel-stage values go bad now and then (the bar
+  only runs the texture fetch, so suspect that or a gate opening by norm drift: `frame_time.py ... prof` on a bad
+  frame); and texel-edge ties flicker while standing still. The input is identical frame to frame then, so the likely
+  cause is the engine's `index_add_` (GPU atomics sum in a different order each run): a deterministic tie-breaker in
+  the network, or deterministic sums, would settle it.
 - **Frame time now** (game: textured, movement, status bar; engine, 7900 XT): 160x100 332 ms (3 fps), 80x50 221 ms,
   40x25 208 ms: below 160x100 it is per-layer overhead (~3 ms x 67 layers), not pixels.
 - **Reading a before/after diff:** values arriving through attention instead of as inputs move ~1% of pixels at

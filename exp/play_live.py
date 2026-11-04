@@ -27,7 +27,8 @@ bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k
 
 S = 4; size = (af.W * S, int(af.HT * S * 1.2))
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
-pygame.event.set_grab(True); pygame.mouse.set_visible(False); pygame.mouse.get_rel()
+pygame.event.set_grab(True); pygame.mouse.set_visible(False)
+centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
 running, t_last = True, time.time()
 while running:
     for ev in pygame.event.get():
@@ -36,7 +37,9 @@ while running:
     fwd = int(k[pygame.K_w] or k[pygame.K_UP]) - int(k[pygame.K_s] or k[pygame.K_DOWN])
     side = int(k[pygame.K_d]) - int(k[pygame.K_a])
     turn = int(k[pygame.K_LEFT]) - int(k[pygame.K_RIGHT])
-    mouse = -pygame.mouse.get_rel()[0] * SENS              # right turns right (the angle goes down)
+    # how far the mouse moved from the centre, then back to the centre (so turning never runs into the window edge)
+    mouse = -(pygame.mouse.get_pos()[0] - centre[0]) * SENS  # right turns right (the angle goes down)
+    if pygame.mouse.get_focused(): pygame.mouse.set_pos(centre)
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
     o = eng(x, OC)
