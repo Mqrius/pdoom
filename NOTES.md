@@ -473,6 +473,25 @@ Ideas, roughly in order of size x ease:
 - Estimate with fused kernels, direct lookups, persistent state and the cached prefix: 15-25 ms (40-60 fps);
   plausible, not promised.
 
+### From qwenTPU (github.com/Bobliuuu/qwentpu, read 2026-11-04)
+Same family as DeltaGraph/qwenGPU: a matmul array compiled into stock Qwen3.5 (exact integer arithmetic in bf16 via
+bit planes, DeltaNet heads as RAM, CUDA graphs, Qwen's own layers muted for "chip" tokens). Worth taking:
+- **A power-of-two ballast so RMSNorm is an exact constant.** They put 2^40 in m residual dims with
+  m * B^2 / hidden = 4^k: every norm divides by exactly 2^k, and every other value (|x| <= 2^28) vanishes in the
+  fp32 sum of squares. For us: the per-token scale would be exactly constant, so the engine's float64
+  sum-of-squares bookkeeping goes (`start()`'s nonzero scan, ~16 ms; the fp64 work in every write), and planned
+  frames get exact norms. Our largest live values are ~1e7 < 2^28. Cheap to try (compiler B, rms_ref; engine).
+- **DeltaNet heads as exact RAM for small tables:** one-hot keys (key dim = rows, 128 per head), written by prompt
+  tokens with decay 1 and beta 1 (exact overwrite), read with a one-hot query: q . S, no softmax over N keys.
+  Fits sector tables, Doom's state tables, the random table, digits; and it uses Qwen3.5's linear-attention layers
+  (3 of every 4 in the real model), which we leave empty. Big tables (13k texture columns, texels) need too many
+  rows: those stay softmax lookups (engine-side direct lookup).
+- **A multi-hot read is an exact sum** (their adder tree in one read): the gameplay plan's "many sources onto one
+  target" primitive. Sources write (key = target id, value = damage) into a DeltaNet state; the target reads its
+  row and gets the sum.
+- Their 2D one-hot key AND(row, col) = silu(K(row + col - 1)) is our cstep-AND; their float64 "would bf16
+  reproduce every bit" evaluator is our precision checker. bf16 is not for us (geometry is continuous).
+
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
 few kinds of spatial query. Pattern (already used by player and imps): dynamic state tokens, static tables as
