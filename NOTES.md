@@ -432,6 +432,61 @@ Earlier plan notes:
 - The weapon is a screen-space sprite. Only pixels in its rectangle need its fetch (a static pixel group in the plan).
   Pixels fully covered by the idle weapon could be skipped (needs a plan per weapon pose; small win, later).
 
+## Speed plan towards 50 fps (discussed 2026-11-04, after speed pass 2)
+Where we are: ~170-180 ms, 58 layers at ~2.5 ms each. The real work is ~1 GFLOP a frame; the GPU is mostly idle,
+waiting for hundreds of tiny kernels per layer. Two things set frame time: depth (layers) and per-layer overhead.
+Ideas, roughly in order of size x ease:
+- **Status-bar pixels out of the 3D pipeline** (16% of pixel work): they are the last rows (contiguous, so no group
+  split). Not quite one line: the plan keeps units that reach the outputs r, g, b on every output row, and the 3D
+  colour reaches r, g, b. Either per-row output sets in `Engine.plan` plus bar tokens with their own outputs, or
+  (general) per-group constant propagation: the probe knows `isbar` = 1 for that group, so units gated by
+  `on(1 - isbar, ...)` are exactly 0 there and can go. The general version also prunes monster units on walls etc.
+- **Prefix caching:** the 15.5k texture/period tokens never change; compute their keys/values once.
+- **Direct id lookups:** most attentions are lookups by id (player, sectors, columns, texture columns, periods); the
+  softmax is one 1 and exact zeros. The engine can see that at plan time (keys are one-hot id digits, beta huge)
+  and gather instead of scoring every key: same weights, same result, zeros skipped.
+- **Persistent, dense state:** the host writes only changed tokens into the engine's buffer (no 2 GB copy + scan:
+  16 ms); store each token kind's few hundred live channels instead of 14k mostly-zero ones.
+- **Parallel peels:** split the walls into P interleaved sets, each peeled by its own head (K/P deep), merged by
+  depth in the pixel stage. Exact as long as each set has at most K/P entries before its own first solid wall (the
+  overall first solid wall is never farther than a set's, so everything in front of it is in that set's list):
+  the same kind of budget as now, spread. 16 -> ~9 layers (P = 2) or ~6 (P = 4).
+- **Reciprocals for free via the norms:** attention normalises each key (k_norm). A key carrying (nf, nl, ...)
+  plus a large component C * |dist| comes out of the norm as (nf, nl) / (C |dist|): the inverse depth the peel
+  scores with, without the pwl + Newton chain (~5 layers). Same trick as the per-head beta constant, reversed.
+- **Speculate, then select:** compute per-slot values for every slot in parallel and select once at the end,
+  instead of select-then-compute chains (trades width, which is cheap, for depth).
+- **Make discrete things discrete:** step ladders build one-hots of discrete values (texture id: 30 csteps, the
+  texel row: 63 csteps x 4 channels, ~380 units a pixel; octants; digits). A discrete function of discrete inputs
+  is a table lookup, and a sharp softmax is the most precision-robust step we have. With direct id lookups these
+  become cheap, and the fp32 sharpness problems go with them.
+- **Textures per column entry** (column-and-span): columns fetch each entry's 64-row texture column once; pixels
+  select entry and row (by lookup, not ladder). Floors stay per pixel (a cheap lookup once lookups are direct).
+  Option: Qwen3.5's linear-attention (DeltaNet) layers are key -> value memories: a texture as a head's state is a
+  lookup by one small product (the early `build_tex` did this), still built from editable texture tokens.
+- **Fused kernels** (hiprtc): one GPU program per layer for the sparse MLP of all token groups instead of hundreds
+  of launches: ~2.5 -> ~0.2 ms a layer. The biggest single lever and the most work.
+- Estimate with fused kernels, direct lookups, persistent state and the cached prefix: 15-25 ms (40-60 fps);
+  plausible, not promised.
+
+## Gameplay plan (discussed 2026-11-04)
+Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
+few kinds of spatial query. Pattern (already used by player and imps): dynamic state tokens, static tables as
+tokens, test copies and decision tokens after them, outputs copied back by the host. Build reusable primitives
+instead of per-feature code (owner: valuable, less bug-prone, easier to optimise; but no genericness that costs
+speed or practicality):
+| primitive | status | used by |
+| lookup by id | have | Doom's state tables (sprite, tics, action, next), sectors, random numbers |
+| box against lines | have (player, imps) | movement, pickups, crushing |
+| ray against lines and things, nearest hit | pieces (slide traces, peel) | hitscan, sight, use (doors) |
+| things against the player | missing | pickups, melee, contact |
+| many sources onto one target (sum/count) | missing | damage, sound alerts |
+| per-sector state machines | missing | doors, lifts, flickering lights |
+Then features are mostly data: health and damage, shooting, fireballs, pickups, HUD numbers and face, weapon
+animation (the same state-machine primitive), doors, lifts, lights.
+- **Random numbers: drawn in parallel** (per entity/tic, e.g. a hash of id and tic into the 256 table). Owner: the
+  aim is something that feels like Doom, not bitwise determinism with ViZDoom; Doom's serial draw order is not a goal.
+
 ## Bigger-picture changes (agreed 2026-11-03, after movement)
 1. **World state as tokens, not numbers copied into walls.** Today each wall token carries its sectors' floor and
    ceiling (and movement has its own copy: `ltop`, `lbot`, `lff`...). Instead: one token per sector (floor, ceiling,
