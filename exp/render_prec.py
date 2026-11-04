@@ -7,13 +7,13 @@ from precision import check_engine
 
 P, ang = (np.array([-416.0, 256.0]), 0.0)
 if len(sys.argv) > 4: x_, y_, a_ = map(float, sys.argv[4].split(',')); P, ang = np.array([x_, y_]), np.deg2rad(a_)
-t0 = time.time(); c = af.compile_vis(tex=True, control=True); model = af.build_attn(c)        # only read for its weights; the stock attention over 18k tokens crashes the ROCm driver
+t0 = time.time(); c = af.compile_vis(tex=True, control=True); model = af.build_attn(c, lazy='cuda')   # only read for its weights (layer by layer); the stock attention over 18k tokens crashes the ROCm driver
 lay = af.layout(c); print('built', round(time.time() - t0, 1), 's', c.stats(), 'tokens', lay['n'], flush=True)
 x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, ang); x = x.cuda()
 rows = list(range(lay['sec'], lay['pix'])) + list(range(lay['pix'], lay['n']))
 t0 = time.time(); OUT = ['r', 'g', 'b', 'npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsc', 'npsf', 'npth']
 OC = [0] + [next(iter(c.outputs[k])) for k in OUT]
-g, l, s, h32, h64 = check_engine(c, model.cuda(), x, rows, keep=True, plan=(list(range(lay['pix'], lay['pix'] + af.HT * af.W)) + [lay['final']], OC))
+g, l, s, h32, h64 = check_engine(c, model, x, rows, keep=True, prefix=af.prefix_inputs(c), plan=(list(range(lay['pix'], lay['pix'] + af.HT * af.W)) + [lay['final']], OC))
 print('checked in', round(time.time() - t0, 1), 's')
 
 # pixels: how many change colour between fp32 and fp64, and a picture of where

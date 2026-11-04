@@ -702,9 +702,41 @@ decisions near their threshold become ties (reported as blur, not error).
 - FOV differs slightly from ViZDoom (only matters for pixel-exact comparisons). View 6 reads ~15% brighter than
   ViZDoom (flickering sector?).
 
+## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
+`engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
+it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
+- **Building:** `stock.build_attn(c, lazy='cuda')` makes the dense layers one at a time; `Engine(model)` reads each
+  into sparse form and frees it. Heads: one per attend, own q/gate/k/v slices; per-head beta via the key constant.
+- **Prefix bank** (`set_prefix(P, rows, cols, vals)`): the first P prompt tokens (periods, 144k texel-block tokens)
+  as per-head keys/values at positions -P..-1, built in chunks from compact inputs, plus each head's sum of all
+  prefix values. Assumes pure data: no prefix token opens a head (checked in set_prefix) and none needs a unit
+  (checked in plan: the prefix is a pseudo-token in the dependency analysis). Calls then take the frame tokens only
+  (or a dense full input after `plan(x, prefix=P)`). Editing a prefix token = `set_prefix` + `plan` again.
+- **Constant norm:** with the power-of-two ballast every token's sum of squares is the same constant; plan checks
+  it (start and end of the probe, prefix included) and planned frames skip all norm bookkeeping.
+- **Groups:** tokens grouped by which heads they open and supply visible keys to; per group only the MLP units that
+  reach the requested outputs (`out_rows`, `out_chans`). A token kind that splits a group costs kernels.
+- **Per head, fixed by the plan:** the open queries, the visible keys (keys computed only for them), whether the
+  zero-score keys' values matter (`inv`; their count always goes into the denominator: no 0/0), the masked output
+  weights, whether any visible key follows an open query (else no causal mask).
+- **Lookups** (`_buckets`, `_bucketed`, `eng.lookups` reports): a head with > 1024 visible keys all before its
+  queries whose key "id" dimensions (0 or one same value) bucket the keys; queries score patterns, then their
+  bucket, top-k inside. Enabled only if >= 99% of queries have a unique best pattern and all of those reproduce the
+  probe exactly (a verification over "the cases that apply" must also require that enough cases apply: the peels
+  passed vacuously once). Compiler side: every lookup must have an exact match (`SEE0` for "nothing see-through";
+  blocks start just after their boundary).
+- **Top-k:** other planned heads with > 256 visible keys and no `inv` keep the 8 best keys (`TOPK`); few-key
+  heads (movement's 15-answer average) stay exact.
+- **Graphs:** `capture(x)` after plan records one HIP graph per layer; calls of the same shape replay them.
+- **Where the time goes** (`exp/graph_prof.py`): ~40 layers at a ~2.5 ms floor (kernel count, not work), the
+  post-test layer 12 ms, `start()` copy. Pruning units barely helps until kernels are fused (`nobar` measured 6%).
+- **attn_full side:** `af.engine(c)` = engine + prefix bank; `layout()` positions count from the first frame token
+  (`lay['P']` prefix size, `lay['N']` total); `embed()` returns frame tokens; `prefix_inputs(c)` the prefix.
+
 ## File map
-- `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3). Drivers: `exp/control_test.py N seed stock
-  prec [engine]`, `exp/render_prec.py`; `exp/row_probe.py` prints debug outputs along a pixel row (fp32 and fp64);
+- `precision.py`: fp32 against fp64, per op (see Bigger-picture item 3); `check_engine(..., prefix=...)` takes the
+  prefix bank (render_prec passes `af.prefix_inputs(c)`; 40x25: movement outputs exact to ~1e-9, 14 tie pixels).
+  Drivers: `exp/control_test.py N seed stock prec [engine]`, `exp/render_prec.py`; `exp/row_probe.py` prints debug outputs along a pixel row (fp32 and fp64);
   `exp/engine_vs_stock.py` compares the two runtimes along a walk.
 - `exp/snap.py`: before/after renders for big changes; `exp/edit_demo.py`: edit sector tokens, render.
 - `ranges.py`: compile-time ranges and worst-case fp32 error per op (see Compile-time precision); `exp/ranges_test.py`.
@@ -713,7 +745,7 @@ decisions near their threshold become ties (reported as blur, not error).
 - `stock.py`:
   - `build` / `build_tex`: the old design, DeltaNet reads;
   - `build_attn`: full-attention layers.
-- `engine.py`: the fast engine.
+- `engine.py`: the fast engine (see "The engine as it stands").
 - `world.py`: `Level`, `leaf_at`, `sector_at` (BSP walk), `floor_under`.
 - `wad.py`: the WAD reader.
 - Current experiments, in `exp/`:
@@ -724,7 +756,14 @@ decisions near their threshold become ties (reported as blur, not error).
   - `control.py`: movement and collision; `control_test.py` (the stage alone against move_ref or ViZDoom);
   - `move_ref.py`: movement in Python (the reference); `move_probe.py`, `move_cmp.py`: against ViZDoom;
   - `play_net.py`: closed-loop play beside ViZDoom;
+  - `play_live.py`: the live window (WASD, mouse; `IMP=1` an imp in front; `FRAMES=n` + `SDL_VIDEODRIVER=dummy`
+    headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`;
+  - speed tools: `graph_prof.py` (each layer's graph timed, lookups found), `head_time.py` (each head eager),
+    `pixel_units.py` (a pixel's MLP units by source line), `kernel_prof.py` (torch.profiler: useless on this build);
+  - monsters: `imp_test.py` (8 rotations, 4 walk frames), `imp_walk.py W H K [tics] [x y]` (an imp walking);
+    `stack_test.py W H K [x,y,deg ...]` (see-through stacking: sprites moved into a row);
   - `tex_test.py`, `fps.py`, `engine_test.py`, `engine_prof.py`, `bf16_test.py`, `seams.py`, `show.py`.
+- Snap baselines: `snap.py ... save|cmp NAME`; current `p2` (power-of-two ballast); `GRAPH=1` replays graphs.
 - History, in `exp/`:
   - `attn_walls.py`: the first attention wall-pick test;
   - `attn25d.py`: the hand-wired 2.5D precursor;

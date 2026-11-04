@@ -68,13 +68,16 @@ def check(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, dev64=None):
     return glob, loc, scale
 
 
-def check_engine(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, plan=None, keep=False):
+def check_engine(c, model, x, rows=None, tol=1e-5, show=25, quiet=False, plan=None, keep=False, prefix=None):
     """As check, through engine.Engine in float32 and float64 (sparse and chunked: no long GPU kernels, no dense
     weights). model: the stock module (only read for its weights).
     plan: (out_rows, out_chans): run only the units that can reach those outputs (Engine.plan), so values no output
-    reads (a movement test on a pixel token) are not computed, and not reported."""
+    reads (a movement test on a pixel token) are not computed, and not reported.
+    prefix: (P, rows, cols, vals), the cached prompt (attn_full.prefix_inputs); x is then the frame tokens only, and
+    the prefix (pure data, never run) is not checked."""
     from engine import Engine
     e32, e64 = Engine(model), Engine(model, torch.float64)
+    if prefix is not None: e32.set_prefix(*prefix); e64.set_prefix(*prefix)
     if plan is not None:
         e64.plan(x, *plan); e32.plan(x, *plan)
     rows = torch.arange(len(x), device=x.device) if rows is None else torch.as_tensor(rows, device=x.device)
