@@ -33,6 +33,15 @@ def _chunks(sel, n):
         for i in range(0, len(sel), CHUNK): yield sel[i:i + CHUNK]
 
 
+def _nz(t):
+    """t.nonzero(as_tuple=True) for a 2-D t, in row blocks of at most 2^28 entries: ROCm's nonzero() miscounts past
+    ~2^30 entries and asks for petabytes (seen at 4096 x 524k scores, and at 67k tokens x 16k channels)."""
+    n = max(1, 2 ** 28 // max(1, t.shape[1]))
+    if t.shape[0] <= n: return t.nonzero(as_tuple=True)
+    parts = [t[i:i + n].nonzero(as_tuple=True) for i in range(0, t.shape[0], n)]
+    return (torch.cat([r + i for (r, _), i in zip(parts, range(0, t.shape[0], n))]), torch.cat([c_ for _, c_ in parts]))
+
+
 def _gather(x, t, cols):
     return x[t][:, cols] if isinstance(t, slice) else x[t[:, None], cols[None, :]]
 
@@ -484,7 +493,7 @@ class FusedHead:
 class Sparse:
     """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
     def __init__(s, w, norm=None, dtype=torch.float32):
-        nz = w.nonzero(as_tuple=True)
+        nz = _nz(w)
         s.r, s.c = nz[0], nz[1]; s.v = w[nz].to(dtype); s.n_out = w.shape[0]
         if norm is not None: s.v = s.v * (1.0 + norm[s.c].to(dtype))
         s._index()
@@ -597,7 +606,7 @@ class Engine:
             if getattr(s, '_ss', None) is None or s._ss.shape[0] != x.shape[0]:
                 s._ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device)
             return x, s._ss
-        r_, c_ = x.nonzero(as_tuple=True); v_ = x[r_, c_].double()
+        r_, c_ = _nz(x); v_ = x[r_, c_].double()
         ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
         if getattr(s, '_ss', None) is None or s._ss.shape != ss.shape: s._ss = ss
         else: s._ss.copy_(ss)
@@ -752,7 +761,7 @@ class Engine:
             mm = torch.clamp(sco.max(1).values, min=0.0) if sco.shape[1] else torch.zeros(len(oq), dtype=sco.dtype, device=sco.device)
             p = torch.exp(sco - mm[:, None])
             if big:                                                    # sharp softmax: almost every weight is exactly 0
-                nz = p.nonzero(as_tuple=True)
+                nz = _nz(p)
                 nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
                 nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
             else: nums.append(p @ vv)                                  # small: dense is faster, and needs no sync
@@ -838,7 +847,7 @@ class Engine:
         that can reach out_chans at out_rows. Returns a summary."""
         s._pre = {}; s.prefix_info = None
         if prefix:                                                     # a dense input whose first rows are the prefix
-            r_, c_ = x[:prefix].nonzero(as_tuple=True)
+            r_, c_ = _nz(x[:prefix])
             nb = s.set_prefix(prefix, r_, c_, x[:prefix][r_, c_])
             s._full, s._N = True, x.shape[0]
             out_rows = [r - prefix for r in out_rows]; x = x[prefix:]
