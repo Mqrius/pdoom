@@ -326,8 +326,11 @@ Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` 
      Decisions (for review): proposals are only Doom's first three tries (towards the player diagonally, then x,
      then y), no random turns, no movecount, and no sector change on crossing a line (an imp keeps its sector's
      floor for rendering); monsters sleep until the player is within 512 on both axes (`MWAKE`, a stand-in for
-     sight and sound) and then stay awake (`nmawake`, copied back); imps are not solid for the player yet; the gap
-     between the grate panels was not checked against the player's collision (is it really open?). ~183 ms a frame
+     sight and sound) and then stay awake (`nmawake`, copied back); imps are not solid for the player yet. The gap
+     between the grate panels is a doorway (owner, 2026-11-04): passing it is right.
+     **Texture ids (owner):** go to 3 digits where needed; keep walls and flats on 2 digits and give see-through
+     textures (sprites, monsters, grates) their own id space (they already have their own texture-column tokens and
+     key set, `s`), with 3 digits there. ~183 ms a frame
      (more with the 10 imps' rows kept in the plan, as play_live does). Snap vs `sl`: 159-246 tie pixels.
    - **4b plan (as built):** imps are sprite tokens, after the line tokens, so lines cannot see their
      moves in the same frame; the line *copies* (after the pixels, used by the player's round B) can. (1) each imp
