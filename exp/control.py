@@ -22,7 +22,7 @@ EPS = 1e-4                        # strict tests (fp32 holds map coordinates to 
 VIEW = 41.0
 
 STATE = ['mvx', 'mvy', 'pz', 'pvz', 'pfz', 'psf', 'psc', 'pth']       # besides px, py, e, ca, sa
-BUTTONS = ['bfw', 'bbk', 'bsr', 'bsl', 'btl', 'btr']
+BUTTONS = ['bfw', 'bbk', 'bsr', 'bsl', 'btl', 'btr', 'bmc', 'bms']   # bmc, bms: the mouse's turn this tic (cos, sin)
 LINE = ['lax', 'lay', 'lbx', 'lby', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'lcx0', 'lcx1', 'lcy0', 'lcy1',
         'l2s', 'lblk', 'ltop', 'lbot', 'lff', 'lfc', 'lbf', 'lbc', 'lhor', 'lver', 'lw', 'ltb', 'lcopy', 'rdhit',
         'lthing', 'ltr']                # solid things: position in lax, lay; ltr = radius + 16
@@ -35,7 +35,7 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               mvy=(-32.0, 32.0), pz=HGT, pvz=(-64.0, 0.0), pfz=HGT, psf=HGT, psc=HGT, pth=(0.0, 1e4),
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
-              lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0))   # every other input is a flag (ranges.py)
+              lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0))   # every other input is a flag (ranges.py)
 
 
 def inp(c, name):
@@ -83,6 +83,8 @@ def control_stage(c):
     lf, rf = bt['btl'] - ls, bt['btr'] - rs
     sind = np.sin(TURN / 2) * (ls - rs) + np.sin(TURN) * (lf - rf)
     cosd = 1.0 - (1 - np.cos(TURN / 2)) * (ls + rs) - (1 - np.cos(TURN)) * (lf + rf)
+    # the mouse turns by any angle (ZDoom adds it to the same angle); compose it with the buttons' turn
+    cosd, sind = c.mul(cosd, bt['bmc']) - c.mul(sind, bt['bms']), c.mul(sind, bt['bmc']) + c.mul(cosd, bt['bms'])
     ca1 = c.mul(cosd, ca) - c.mul(sind, sa); sa1 = c.mul(cosd, sa) + c.mul(sind, ca)
     n2 = c.mul(ca1, ca1) + c.mul(sa1, sa1)
     ca2, sa2 = c.mul(1.5 - 0.5 * n2, ca1), c.mul(1.5 - 0.5 * n2, sa1)  # keep unit length
@@ -299,6 +301,7 @@ def state_inputs(s):
                 mvx=s['mx'], mvy=s['my'], pz=s['z'], pvz=s['mz'], pfz=s['floorz'], psf=s['sf'], psc=s['sc'], pth=s['th'])
 
 
-def button_inputs(fwd, side, turn):
+def button_inputs(fwd, side, turn, mouse=0.0):
+    """mouse: the turn from the mouse this tic, radians (left positive)."""
     return dict(bfw=float(fwd == 1), bbk=float(fwd == -1), bsr=float(side == 1), bsl=float(side == -1),
-                btl=float(turn == 1), btr=float(turn == -1))
+                btl=float(turn == 1), btr=float(turn == -1), bmc=float(np.cos(mouse)), bms=float(np.sin(mouse)))
