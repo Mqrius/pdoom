@@ -286,6 +286,27 @@ Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` 
    Checks: snap vs `sl` 8-10 tie pixels (eager and graph alike); movement state from a replay is bit-identical to
    eager; replay vs eager differs in 11 tie pixels.
    Sync-free alone (no graph) changed nothing (359 vs 351 ms): the cost was Python and launches, not syncs.
+2. **Top-k lookups (DONE): 192 -> ~170 ms, 5.8 fps.** Planned heads with > 256 visible keys that are not
+   "zero-score keys matter" heads (fetches, peels, the list read: sharp by construction) take `topk(TOPK=8)` of the
+   raw scores and exp/sum only those, and skip the causal mask when no visible key comes after an open query
+   (textures first: true for the fetches). The main fetch 33 -> 19 ms; the dense 16000x2432 fetches stop paying
+   for fp32 GEMMs. Few-key heads (movement's 15-answer average) stay exact. Snap vs `sl`: 2-9 tie pixels; movement
+   state bit-identical.
+3. **Tried, not kept (numbers for later):**
+   - gating the weapon fetch to its rectangle: *slower* (192 -> 203 ms): the plan groups tokens by the heads they
+     open, so it split the pixels into two index groups and every pixel MLP layer paid for it. Rule: per-pixel
+     gates that split the pixel group cost more than they save, unless the engine learns to merge groups.
+   - the residual stream channel-major (H, N) inside the engine: gathers 6x and writes 3.6x faster in isolation,
+     but 169 -> 167 ms in practice (and the per-frame transpose costs 14.5 ms vs 6 for the copy). Kept aside in
+     the session; worth it with fused kernels.
+   - one chunk for the pixel group (`CHUNK=32768`): no change. fp32 sum of squares in `start()`: saves 6 ms at a
+     3e-7 relative scale error; not taken (the engine keeps float64 bookkeeping).
+   - torch.profiler on this Windows ROCm build attributes GPU time to view ops and adds 2 s a frame: useless.
+     `exp/graph_prof.py` (each layer's graph timed alone) is the tool that works.
+   **Where the ~170 ms is now:** ~2.5-3 ms per layer for most of the 58 layers whatever they hold (kernel count x
+   a few us each, even in graphs), plus the main fetch (19), the list read with post tests (16), start() (16: copy
+   + nonzero). Next levers, both structural: fewer layers (compiler fusion of op chains) and fused kernels
+   (hiprtc, as in the ROCm notes) for the sparse MLP; then prefix caching of the static tokens.
 4. Monsters: state tokens, 8 rotations, walking.
 
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP

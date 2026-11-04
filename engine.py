@@ -19,8 +19,8 @@ import torch
 import torch.nn.functional as F
 
 GATE_SHUT = -20.0          # sigmoid(-20) = 2e-9: such a token's attention output is dropped
-CHUNK = 8192               # tokens per chunk for sparse products
-TOPK = 8                   # planned big heads: weights kept per query (the softmax is sharp)
+CHUNK = int(__import__('os').environ.get('CHUNK', 8192))   # tokens per chunk for sparse products
+TOPK = int(__import__('os').environ.get('TOPK', 8))   # planned big heads: weights kept per query (the softmax is sharp)
 
 
 def _chunks(sel, n):
@@ -77,7 +77,7 @@ class Engine:
         cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
-        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}
+        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -222,20 +222,28 @@ class Engine:
             k = knorm(ks(x, sc, vi, compact=True).to(s.dt))
         kq = k[:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
         nums, dens, ms = [], [], []; big = len(vi) * vv.shape[1] > 2e6   # by shape: the same every frame
+        # planned lookups over many keys (sharp by construction: fetches, peels, the list read) keep only the TOPK best
+        # keys; few-key heads (an average of 15 answers) and heads whose zero-score keys matter stay exact
+        planned_big = s.roles is not None and len(vi) > 256 and not inv_
+        if planned_big and key not in s._causal:                       # once per plan: can any visible key come after
+            s._causal[key] = bool(vi.max() > open_.min())              # an open query? (textures first: no)
         for i in range(0, len(open_), 4096):                           # bounded score matrices
             oq = open_[i:i + 4096]
             sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
-            sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
+            if not planned_big or s._causal[key]:
+                sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
+            if planned_big:                                            # planned: a fixed size (no sync), and only the
+                tv, ti = sco.topk(TOPK, 1)                             # TOPK best keys per query get exp and sum (the
+                mm = torch.clamp(tv[:, 0], min=0.0)                    # softmax is sharp: the rest are 0 in fp32)
+                p = torch.exp(tv - mm[:, None])
+                nums.append((p[:, :, None] * vv[ti]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
+                continue
             mm = torch.clamp(sco.max(1).values, min=0.0)
             p = torch.exp(sco - mm[:, None])
             if big:                                                    # sharp softmax: almost every weight is exactly 0
-                if s.roles is not None:                                # planned: a fixed size (no sync): the 8 largest
-                    tv, ti = p.topk(TOPK, 1)                           # weights per row (the rest are 0 in fp32)
-                    nums.append((tv[:, :, None] * vv[ti]).sum(1))
-                else:
-                    nz = p.nonzero(as_tuple=True)
-                    nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
-                    nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
+                nz = p.nonzero(as_tuple=True)
+                nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
+                nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
             else: nums.append(p @ vv)                                  # small: dense is faster, and needs no sync
             dens.append(p.sum(1)); ms.append(mm)
         num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
@@ -313,7 +321,7 @@ class Engine:
                         for gi in range(G):
                             if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
         s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis'), r.get('inv', False)) for li, r in rec.items()}
-        s._graph = None; s._invc = {}
+        s._graph = None; s._invc = {}; s._causal = {}
         s.groups = []
         for gi in range(G):
             mem = members[gi]

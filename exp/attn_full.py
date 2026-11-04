@@ -201,8 +201,8 @@ def compile_vis(tex=False, control=False):
             return c.attend(oh_hi + oh_lo + [u_t, lit(1.0), lit(QC), lit(0.0)], [z * 100.0 for z in th_ + tl_] + [tk1, tk2, lit(0.0), tkp],
                             vals, who * 50.0 - 25.0, beta=1e5)
 
-        def fetch(tid, u_t, v_t, alpha=False):
-            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix)
+        def fetch(tid, u_t, v_t, alpha=False, who=None):
+            colv = column_of(tid, u_t, txl + (tal if alpha else []), alpha, ispix if who is None else who)
             rows = [colv[3 * r:3 * r + 3] + ([colv[192 + r]] if alpha else []) for r in range(64)]
             # pick the row as a running sum: row 0, plus each step "v >= r" times the change from row r-1 to r. A pixel
             # exactly on a row boundary (step = 0.5, which sel() maps to 0) keeps the row below instead of turning black.
@@ -400,7 +400,7 @@ def compile_vis(tex=False, control=False):
         colour = [c.on(1.0 - isbar, colour[i]) + c.on(isbar, texel[i]) for i in range(3)]   # the bar is unlit
         # ---- weapon: one more see-through layer on top, at a static place on the screen
         isw = I('isweap')
-        tex_w = fetch(lit(float(ui['wpn'])), I('wu'), I('wv'), alpha=True)
+        tex_w = fetch(lit(float(ui['wpn'])), I('wu'), I('wv'), alpha=True)   # every pixel asks: gating it to the gun's rectangle split the pixel group (slower)
         opw = c.cstep(isw + tex_w[3] - 1.5, S=100)
         colour = [c.sel(opw, 0.85 * tex_w[i]) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
