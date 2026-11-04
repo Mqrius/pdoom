@@ -765,6 +765,19 @@ First full-res run (fused, dirty rows): 65 ms (torch graphs: 728 ms), state exac
   wall lists ~0.6-1 ms each), restore 3.7 ms (180M written elements), full copy 14-18 ms (4.4 GB input).
 - `play_live.py 320 200 16` runs full res (window scale 2).
 
+### Snapshots for rendering bugs (2026-11-04)
+- In `play_live.py`, **Tab** freezes the game: left-click marks pixels (right-click undoes), typing adds a note,
+  Enter saves `exp/snaps/snap_<time>.npz/.png` (the picture with marks, the note, the displayed frame's player and
+  monster input rows), Tab/Esc goes back.
+- `exp/snap_trace.py [snap.npz | last]` rebuilds that exact frame (checked: 0/255 against what was shown), runs it
+  in fp32 and float64, prints per mark the colours and every `dbg_` output (texture id, u/v, wraps, per-slot
+  blocked/ids), and writes `<snap>_trace.png`: zoomed crops (shown | fp32 | float64 | differs) and the frame's
+  fp32-vs-float64 difference map.
+- First look (start view, 160x100): fp32 and float64 differ on 2.4% of pixels; the texture coordinate u is off by
+  0.01-0.024 texels in fp32 (relative ~2e-5 in the wall-distance maths), enough to cross texel edges; differences
+  cluster on floor/wall edge rows and the status bar (positions exactly on texel edges). Suspect for "panel gaps":
+  the mod-64 wrap's soft step at texture seams gives an in-between coordinate (a column from mid-texture).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

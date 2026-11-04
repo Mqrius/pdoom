@@ -1,5 +1,8 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
 play_live.py [W H K]   (default 160 100 16; IMP=1: an imp in front of the start)
+Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
+note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
+exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
 shows its pixels, and copies the final token's next-state outputs back into the player token (it computes nothing).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
@@ -41,11 +44,54 @@ S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window 
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
 pygame.event.set_grab(True); pygame.mouse.set_visible(False)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
+SNAPS = os.path.join('exp', 'snaps')
+
+
+def inspect(a):
+    """The frozen frame a (H, W, 3 bytes): mark pixels, write a note; saves on Enter. Returns when back to the game."""
+    pygame.event.set_grab(False); pygame.mouse.set_visible(True)
+    marks, note, base = [], '', pygame.transform.scale(pygame.surfarray.make_surface(a.transpose(1, 0, 2)), size)
+    font = pygame.font.SysFont('consolas', 16)
+    while True:
+        scr = base.copy()
+        for i, (mx, my) in enumerate(marks):                       # a ring around each marked pixel, and its number
+            cx, cy = int((mx + 0.5) * S), int((my + 0.5) * S * 1.2)
+            pygame.draw.circle(scr, (255, 0, 255), (cx, cy), max(6, 2 * S), 2)
+            scr.blit(font.render(str(i + 1), True, (255, 0, 255)), (cx + 2 * S, cy - 2 * S))
+        msg = f'INSPECT  click: mark  right: undo  Enter: save  Tab/Esc: back   note: {note}_'
+        scr.blit(font.render(msg, True, (255, 255, 0), (0, 0, 0)), (4, 4))
+        screen.blit(scr, (0, 0)); pygame.display.flip()
+        ev = pygame.event.wait()
+        if ev.type == pygame.QUIT: return False
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            marks.append((min(af.W - 1, int(ev.pos[0] / S)), min(af.HT - 1, int(ev.pos[1] / (S * 1.2)))))
+        elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 3 and marks: marks.pop()
+        elif ev.type == pygame.KEYDOWN:
+            if ev.key in (pygame.K_TAB, pygame.K_ESCAPE): break
+            if ev.key == pygame.K_RETURN:
+                os.makedirs(SNAPS, exist_ok=True); name = os.path.join(SNAPS, time.strftime('snap_%Y%m%d_%H%M%S'))
+                ch = {k: float(shown[0][c.inputs[k]]) for k in ('px', 'py', 'ca', 'sa', 'e')}
+                np.savez(name + '.npz', img=a, marks=np.array(marks, int).reshape(-1, 2), note=note, W=af.W, H=af.HT,
+                         K=af.K, imp=bool(os.environ.get('IMP')), pl=pl, prow=shown[0].cpu().numpy(),
+                         mrows=mrows.cpu().numpy(), mvals=shown[1].cpu().numpy(), frame=nf)
+                pygame.image.save(scr, name + '.png')
+                print(f'saved {name}: {len(marks)} marks, note "{note}", at ({ch["px"] * af.SC:.1f}, {ch["py"] * af.SC:.1f}) '
+                      f'facing {np.degrees(np.arctan2(ch["sa"], ch["ca"])):.1f} deg', flush=True)
+                break
+            if ev.key == pygame.K_BACKSPACE: note = note[:-1]
+            elif ev.unicode and ev.unicode.isprintable(): note += ev.unicode
+    pygame.event.set_grab(True); pygame.mouse.set_visible(False); pygame.mouse.set_pos(centre); pygame.event.clear()
+    return True
+
+
+a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
 while running:
     nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE): running = False
+        if ev.type == pygame.KEYDOWN and ev.key == pygame.K_TAB and a is not None:
+            running = inspect(a) and running; t_last = time.time()
     k = pygame.key.get_pressed()
     fwd = int(k[pygame.K_w] or k[pygame.K_UP]) - int(k[pygame.K_s] or k[pygame.K_DOWN])
     side = int(k[pygame.K_d]) - int(k[pygame.K_a])
@@ -55,6 +101,7 @@ while running:
     if pygame.mouse.get_focused(): pygame.mouse.set_pos(centre)
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
+    shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)

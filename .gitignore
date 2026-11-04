@@ -6,3 +6,4 @@ __pycache__/
 *.npz
 *.log
 _vizdoom.ini
+exp/snaps/snap_test*
