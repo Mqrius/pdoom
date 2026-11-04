@@ -877,6 +877,18 @@ wall/floor edges (id 114.5: an unrelated third texture).
 - Probe speed: at 128 textures the probe frame takes ~100 s at full res (64000 pixels scored against 578k texture
   tokens, unpruned); the cache skips it on later starts.
 
+### Where things stand (2026-11-04, before a compact)
+- Speed: 160x100 ~19 ms a frame (~50 fps), 320x200 ~52 ms (~19 fps; owner plays it at ~17 fps), 128x128 textures.
+- Rendering correctness: snapshots (Tab in play_live) + `snap_trace.py` (fp32, float64, REAL=1 real Doom at the
+  rounded pose) are the loop. Tie rules: hard picks in the engine, decide once and derive (block number, wall clamp),
+  sharp steps on clamp1'd values, back faces culled, near lines only dropped through the eye, score cap below LAM.
+- Open, tabled: per-column and per-row spans together (pixel cost independent of K: lets K grow, the far black boxes
+  through grates go); the orange-black column near an edge-on step edge; a "panel gap of a sort"; the black band at
+  a floor/wall boundary; the probe frame's ~100 s at full res (cached); planning overflow at hidden 32768.
+- **Next (agreed): the gameplay primitives** (see "Gameplay plan": things against the player, many sources onto one
+  target, per-sector state machines, ray against lines and things), then features as data. Robust tiebreakers are
+  the base they need. Channel pools (`c.pool`) for any new stage on few tokens.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
