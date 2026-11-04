@@ -239,7 +239,7 @@ def build(lv, mp, ml, monsters=False):
         if t not in MONTYPES or not fl & SKILL or fl & 16: continue
         sec = lv.sector_at(x, y); sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
         st = mon[t][0][0][0]
-        dep = {k: 0.0 for k in DEP}; dep['g12'] = 1.0; dep['af18'] = 1.0   # top and height come from the network
+        dep = {k: 0.0 for k in DEP}; dep['g12'] = 1.0   # top and height come from the network (its floor: mz, Doom's floorz)
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 0.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
               sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         spr.append(dict(x=x, y=y, t=t, aoff=0.0, boff=0.0, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid,

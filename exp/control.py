@@ -33,10 +33,10 @@ FLAG = [0.0, 1.0]
 MAP, HGT = (-4096.0, 4096.0), (-1024.0, 1024.0)  # map coordinates, heights (map units)
 RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), sa=(-1.0, 1.0), mvx=(-32.0, 32.0),
               mvy=(-32.0, 32.0), pz=HGT, pvz=(-64.0, 0.0), pfz=HGT, psf=HGT, psc=HGT, pth=(0.0, 1e4),
-              lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), lx0=MAP, lx1=MAP,
+              lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), llen=(0.0, 4096.0), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0), mz=HGT, mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0))   # every other input is a flag (ranges.py)
+              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0))   # every other input is a flag (ranges.py)
 
 
 def inp(c, name):
@@ -289,7 +289,7 @@ def line_data(mp, ml, bmap_w=None, mapname='E1M1'):
              lcx0=m.c0[:, 0], lcx1=m.c1[:, 0], lcy0=m.c0[:, 1], lcy1=m.c1[:, 1], l2s=two * 1.0,
              lblk=(m.flags & 1) * 1.0, lbm=((m.flags & 2) > 0) * 1.0, ltop=np.where(two, top, 0.0), lbot=np.where(two, bot, 0.0),
              lff=m.ff, lfc=m.fc, lbf=np.where(two, m.bf, m.ff), lbc=np.where(two, m.bc, m.fc),
-             lhor=(m.E[:, 1] == 0) * 1.0, lver=(m.E[:, 0] == 0) * 1.0, lw=np.ones(m.NL), ltb=np.arange(m.NL) % 8 * 1.0)
+             llen=ln, lhor=(m.E[:, 1] == 0) * 1.0, lver=(m.E[:, 0] == 0) * 1.0, lw=np.ones(m.NL), ltb=np.arange(m.NL) % 8 * 1.0)
     return v
 
 
