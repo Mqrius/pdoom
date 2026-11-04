@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 GATE_SHUT = -20.0          # sigmoid(-20) = 2e-9: such a token's attention output is dropped
 CHUNK = 8192               # tokens per chunk for sparse products
+TOPK = 8                   # planned big heads: weights kept per query (the softmax is sharp)
 
 
 def _chunks(sel, n):
@@ -76,7 +77,7 @@ class Engine:
         cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
-        s.layers = []; s.groups = None; s._rec = None; s.roles = None
+        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -103,7 +104,7 @@ class Engine:
                         common = qs.rows[torch.isin(qs.rows, ks.rows)]               # dims both q and k can fill
                         Hd['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
                         om = torch.isin(os_.c, vs.rows)                              # o weights on dims v can fill
-                        Hd['ov'] = (om, torch.searchsorted(vs.rows, os_.c[om]))
+                        Hd['ov'] = (os_.rpos[om], os_.v[om], torch.searchsorted(vs.rows, os_.c[om]))   # masked once, here
                         heads.append(Hd)
                     L.update(kind='attn', heads=heads)
                 else:
@@ -143,7 +144,10 @@ class Engine:
         if getattr(s, '_buf', None) is None or s._buf.shape != x.shape: s._buf = torch.empty_like(x, dtype=s.dt)
         x = s._buf.copy_(x)
         r_, c_ = x.nonzero(as_tuple=True); v_ = x[r_, c_].double()
-        return x, torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
+        ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
+        if getattr(s, '_ss', None) is None or s._ss.shape != ss.shape: s._ss = ss
+        else: s._ss.copy_(ss)
+        return x, s._ss
 
     @torch.no_grad()
     def layer(s, x, ss, li):
@@ -161,7 +165,10 @@ class Engine:
         """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns (raw: before the final
         norm, the circuit's own values)."""
         x, ss = s.start(x)
-        for li in range(len(s.layers)): s.layer(x, ss, li)
+        if getattr(s, '_graph', None) is not None and s.roles is not None and x.shape == s._gshape:
+            for g in s._graph: g.replay()
+        else:
+            for li in range(len(s.layers)): s.layer(x, ss, li)
         if raw: return x if out_chans is None else x[:, torch.as_tensor(out_chans, device=x.device)]
         sc = s._scale(ss)[:, None]
         if out_chans is None: return x * sc * (1.0 + s.final)
@@ -190,11 +197,11 @@ class Engine:
         """One head's (tokens, channels, increment), or None when no query is open. key: (layer, head)."""
         D = L['D']
         if s.roles is not None:                                        # planned: roles are known, gate only the open
-            open_, last, cand, vi = s.roles[key]
+            open_, last, cand, vi, inv_ = s.roles[key]
             if len(open_) == 0: return None
             g = L['g'](x, sc, open_)
         else:
-            vi = None
+            vi, inv_ = None, None
             open_, last, cand = s._roles(x, sc, L)
             if s._rec is not None: s._rec[key] = dict(open=open_, last=last, cand=cand)
             if len(open_) == 0: return None
@@ -222,21 +229,38 @@ class Engine:
             mm = torch.clamp(sco.max(1).values, min=0.0)
             p = torch.exp(sco - mm[:, None])
             if big:                                                    # sharp softmax: almost every weight is exactly 0
-                nz = p.nonzero(as_tuple=True)
-                nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
-                nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
+                if s.roles is not None:                                # planned: a fixed size (no sync): the 8 largest
+                    tv, ti = p.topk(TOPK, 1)                           # weights per row (the rest are 0 in fp32)
+                    nums.append((tv[:, :, None] * vv[ti]).sum(1))
+                else:
+                    nz = p.nonzero(as_tuple=True)
+                    nm_ = torch.zeros(p.shape[0], vv.shape[1], device=p.device, dtype=vv.dtype)
+                    nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
             else: nums.append(p @ vv)                                  # small: dense is faster, and needs no sync
             dens.append(p.sum(1)); ms.append(mm)
         num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
-        if float(m.min()) < 104.0:                                     # invisible keys still carry some weight
-            invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
-            cnt = torch.cumsum(invis.to(s.dt), 0)[open_]
-            vsum = torch.cumsum(vs(x, sc, slice(0, last), compact=True).to(s.dt) * invis[:, None].to(s.dt), 0)[open_]
-            z = torch.exp(-m); num = num + z[:, None] * vsum; den = den + z * cnt
+        if inv_ is None:                                               # probe: decide, and remember for the plan
+            inv_ = float(m.min()) < 104.0
+            if s._rec is not None: s._rec[key]['inv'] = inv_
+        # Invisible keys (score exactly 0) share e^-m each. Planned frames always add their count to the denominator
+        # (cheap, and never 0/0 when a frame's best score drops below the probe's), and their values (a cumsum over
+        # every earlier token, the slow part) only where the probe saw it matter.
+        if inv_ or s.roles is not None:
+            ck = (key, last, len(vi))                                  # fixed by the plan: made once (a graph cannot)
+            if s.roles is None or ck not in s._invc:
+                invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
+                iv = (invis.to(s.dt), torch.cumsum(invis.to(s.dt), 0)[open_])
+                if s.roles is not None: s._invc[ck] = iv
+            else: iv = s._invc[ck]
+            invf, cnt = iv
+            z = torch.exp(-m); den = den + z * cnt
+            if inv_:
+                vsum = torch.cumsum(vs(x, sc, slice(0, last), compact=True).to(s.dt) * invf[:, None], 0)[open_]
+                num = num + z[:, None] * vsum
         out = (num / den[:, None] * torch.sigmoid(g[:, L['ginv'][vs.rows]]))   # compact value dims
-        om, opos = L['ov']                                             # o's weights on value dims v can write
+        orp, ov_, opos = L['ov']                                       # o's weights on value dims v can write
         d = torch.zeros(len(open_), len(o.rows), device=x.device, dtype=x.dtype)
-        d.index_add_(1, o.rpos[om], out[:, opos] * o.v[om])
+        d.index_add_(1, orp, out[:, opos] * ov_)
         return open_, o.rows, d
 
     # ------------------------------------------------------------------ pruning
@@ -288,7 +312,8 @@ class Engine:
                         v = Hd['v']; vcols = torch.unique(v.c[vdims[v.r]])
                         for gi in range(G):
                             if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
-        s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis')) for li, r in rec.items()}
+        s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis'), r.get('inv', False)) for li, r in rec.items()}
+        s._graph = None; s._invc = {}
         s.groups = []
         for gi in range(G):
             mem = members[gi]
@@ -296,6 +321,25 @@ class Engine:
             s.groups.append((sel, plans[gi]))
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         return [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
+
+    @torch.no_grad()
+    def capture(s, x):
+        """After plan(): record every layer of a planned frame as one GPU graph; later frames of the same shape replay
+        it (no Python, no per-kernel launch cost). The plan's decisions are fixed in it, as they already are."""
+        assert s.roles is not None, 'plan() first'
+        s._graph = None
+        xs, ss = s.start(x)
+        st = torch.cuda.Stream(); st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):                                    # warm up (allocator, kernels) off the main stream
+            for li in range(len(s.layers)): s.layer(xs, ss, li)
+        torch.cuda.current_stream().wait_stream(st)
+        xs, ss = s.start(x)
+        gs, pool = [], None                                            # one graph per layer: a whole frame (tens of
+        for li in range(len(s.layers)):                                # thousands of kernels) overflows HIP's stack
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool): s.layer(xs, ss, li)
+            pool = g.pool(); gs.append(g)
+        s._graph, s._gshape = gs, x.shape
 
     @torch.no_grad()
     def verify(s, x):

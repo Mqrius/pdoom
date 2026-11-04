@@ -22,6 +22,7 @@ OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.ou
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']], OC)
+eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 

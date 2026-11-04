@@ -2,7 +2,7 @@
 them, or compare against the saved ones.
 snap.py W H K save [name]   -> exp/snap_<name>.npz and .png (name defaults to 'before')
 snap.py W H K cmp [name]    -> pixels that differ by more than 8/255 per view, and exp/snap_cmp.png (saved | now | diff)"""
-import sys, time, numpy as np, torch
+import os, sys, time, numpy as np, torch
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import attn_full as af
 from engine import Engine
@@ -22,7 +22,9 @@ imgs = []
 for vi, (P, ang) in enumerate(VIEWS):
     P = np.array(P); eye = af.lv.floor_under(*P) + 41
     x, _, _ = af.embed(c, P, eye, ang); x = x.cuda()
-    if vi == 0: eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC)
+    if vi == 0:
+        eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC)
+        if os.environ.get('GRAPH'): eng.capture(x)             # GRAPH=1: replay the planned frame as GPU graphs
     o = eng(x, OC)[lay['pix']:lay['pix'] + npix].cpu().numpy()
     imgs.append(np.nan_to_num(o[:, 1:4] * (BALL / o[:, :1])).reshape(af.HT, af.W, 3).clip(0, 1))
 imgs = np.stack(imgs)

@@ -269,6 +269,23 @@ two monsters already fails), brains later, possibly after the speed pass. Checkp
      op (`clamp1`, whose output is a channel) before the sharp step. Rule: **a sharp step's input must be a small
      materialised value, not a lazy difference of large ones.** ranges.py should be taught this (open).
    - Decision (for review): sprites need up to 10 posts too (ELECA0, the tall lamp), so both lists use `MAXP`.
+
+### Speed pass (started 2026-11-04, after the sprite list)
+Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` is the picture to keep.
+1. **GPU graphs (DONE): 351 -> 192 ms, 5.2 fps.** `Engine.capture(x)` after `plan()` records each layer of a
+   planned frame as a HIP graph and later frames replay them (`frame_time.py ... graph`, `GRAPH=1 snap.py`,
+   `play_live.py` uses it). One graph per layer: a whole frame (tens of thousands of kernels) overflowed the stack
+   (0xC00000FD) when captured as one. Graphs work on this Windows ROCm build; tiny ops 5.5 -> 2 us each.
+   To make a planned frame capturable (no host syncs, fixed shapes), the plan now also fixes, per head:
+   - the visible keys (keys computed only for them), the masked output weights (made once at load);
+   - the big texture fetch's sparse path: `topk(8)` per query instead of `nonzero()` (the softmax is sharp: the rest
+     are 0 in fp32) — decision for review: exact unless a pixel's fetch has more than 8 non-zero weights;
+   - whether the zero-score keys' values matter (decided on the probe frame). Their count always goes into the
+     denominator: without it, a frame whose best score dropped below the probe's could divide 0 by 0 (seen: NaN
+     column tokens, flaky, only in planned frames).
+   Checks: snap vs `sl` 8-10 tie pixels (eager and graph alike); movement state from a replay is bit-identical to
+   eager; replay vs eager differs in 11 tie pixels.
+   Sync-free alone (no graph) changed nothing (359 vs 351 ms): the cost was Python and launches, not syncs.
 4. Monsters: state tokens, 8 rotations, walking.
 
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP

@@ -1,4 +1,4 @@
-"""Frame time of the game network (textured, movement, status bar) on the engine.  frame_time.py W H K [frames]
+"""Frame time of the game network (textured, movement, status bar) on the engine.  frame_time.py W H K [frames] [prof] [graph]
 Times the full host embed, and a frame where only the player token is rewritten on the GPU (what an interactive loop
 would do), split into the network and the read-back of pixels and next state."""
 import sys, time, numpy as np, torch
@@ -17,6 +17,9 @@ rows = list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + 41
 t0 = time.time(); x, _, _ = af.embed(c, P, eye, 0.0); te = time.time() - t0
 x = x.cuda(); eng.plan(x, rows, OC)
+if 'graph' in sys.argv:                                    # record the planned frame as one GPU graph, check it
+    rr = torch.tensor(rows, device='cuda'); ref = eng(x, OC)[rr].clone(); t0 = time.time(); eng.capture(x); o = eng(x, OC)[rr]
+    print(f'graph captured in {time.time() - t0:.1f} s; replay vs eager on the planned rows: max |diff| {float((o - ref).abs().max()):.3g}', flush=True)
 print(f'tokens {len(x)}, host embed {1000 * te:.0f} ms (a full rebuild; not needed per frame)', flush=True)
 pl = lay['player']; chans = [c.inputs[k] for k in ('px', 'ca', 'sa')]
 tn, tr = [], []
