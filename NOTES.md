@@ -1085,6 +1085,40 @@ order; snap.py cmp: 0 pixels differ. The stock model is unchanged (the "runs in 
   sprite behind any non-shootable ones (a shootable flag per sprite: live imps; barrels later). Only the crosshair
   pixel computes it (per-row planned outputs).
 
+### Big picture: where to go next (discussed 2026-11-04, end of day)
+Speed and soundness levers, roughly by impact (owner agreed to note them; none started):
+1. **Spans, the way Doom renders:** walls per column (one slice, top/bottom clip, texture step), floors and ceilings
+   per row span (R_MapPlane: constant distance along a screen row, so the texture coordinate steps linearly). Column
+   and row tokens do the geometry; a pixel only finds its span and fetches a texel. Per-pixel work drops several-fold
+   and stops growing with K (frees K for the far grates). The tabled "column and row spans" item.
+2. **Per-group residual storage (engine only):** the stock model needs every token to have every channel, the engine
+   does not. Keep each token group's residual as its own block of only the channels it ever touches (pixels use a few
+   thousand of 16k). Shrinks the 4.4 GB residual, the input copy and the norm bookkeeping, and makes the 16k-channel
+   cliff a stock-model-only concern (the stock width could be 32k). Attention reads across groups need channel maps.
+3. **Fuse runs of MLP-only layers per group (engine only):** pixels pass layers 42-48 with no attention at all;
+   one kernel could run the stretch with values kept on-chip (a megakernel per stretch) instead of 7 launches and 7
+   round trips through GPU memory. Attacks depth, our cost floor.
+4. **Structural planning:** derive key candidates, token groups and units per group from the compiler (a value made by
+   c.on(flag, ...) is 0 wherever the flag is 0: infer each channel's token kinds), as keyon does by hand; the probe then
+   only measures margins. Removes the class of bugs where the probe frame decides structure (table row 1, damage keys,
+   unseen walls) and speeds planning.
+5. **Channel budget meanwhile:** ~2,200 left at full res. The column one-hots (x0..x319) could match by the table
+   trick (2ik - k^2: 2 channels, not 320); pool every few-token stage by default.
+6. **A spatial index for gameplay (Doom's blockmap):** today every line copy tests every mover in 8 directions
+   (lines x movers x 8); movers could fetch only lines in nearby cells with a bucketed id lookup.
+7. **Doom's low-detail mode** (160 doubled columns x 200 rows): halves the pixels, an authentic Doom setting.
+8. **16-bit where safe** (texels, colours, flags; checked per stage with the precision checker): the frame is mostly
+   memory-bound.
+9. **The stock-runtime story:** close the loop with `generate()` (the model emits its next state as tokens: qwenTPU
+   v2); compile MLPs into an MoE config (route by token-kind flags: standard runtimes then skip other kinds' units
+   natively); move lookups into the DeltaNet layers (O(N); stock attention is the plain run's real bottleneck:
+   67k x 67k per head). Other compiled-Qwen projects (Qwenputer/Locals, qwenTPU) also run custom executors for speed
+   and treat the stock model as the definition; keep "the stock model gives the same frames" demonstrable.
+Owner's picture of the architecture, for reference: tokens are rows of a spreadsheet, channels are its columns (named
+variables, every row has all of them), a layer = attention (rows read from other rows: selectors) then MLP (each row
+computes alone). Stages run side by side in the same layers; width = variables alive at once; channel reuse = register
+allocation; our engine skips zeros, closed gates and unneeded units, so cost = work + depth + width, not idle capacity.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
