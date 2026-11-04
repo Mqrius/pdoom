@@ -156,7 +156,8 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 - **Live play (`exp/play_live.py`, 2026-11-04): it walks.** Seen by the owner, to hunt later: occasional vertical
   streaks across a large region, the status bar included, so some pixel-stage values go bad now and then (the bar
   only runs the texture fetch, so suspect that or a gate opening by norm drift: `frame_time.py ... prof` on a bad
-  frame); and texel-edge ties flicker while standing still. The input is identical frame to frame then, so the likely
+  frame; they last one frame and never touch the state, so the movement tokens are clean and it is pixel-side only);
+  and texel-edge ties flicker while standing still. The input is identical frame to frame then, so the likely
   cause is the engine's `index_add_` (GPU atomics sum in a different order each run): a deterministic tie-breaker in
   the network, or deterministic sums, would settle it.
 - **Frame time now** (game: textured, movement, status bar; engine, 7900 XT): 160x100 332 ms (3 fps), 80x50 221 ms,
@@ -224,6 +225,10 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
    with a separate sprite list peeled in a parallel attention head.
 3. **Engine speed pass last** (standalone): launch overhead and fusion, multi-head layers. Do it before measuring
    for the post.
+
+**Phase 1 done (2026-11-04): it is a game you can walk.** Movement and collision (ZDoom's rules), world state as
+tokens (sectors and a player token, all of it editable), status bar and pistol, live play with WASD and mouselook at
+~3 fps at 160x100. Next in the order below: monsters with column-and-span sprites, then the speed pass.
 
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP
 DONE 2026-11-04, see Architecture) + one mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->
