@@ -565,11 +565,12 @@ instead of per-feature code (owner: valuable, less bug-prone, easier to optimise
 speed or practicality):
 | primitive | status | used by |
 | lookup by id | have | Doom's state tables (sprite, tics, action, next), sectors, random numbers |
+| state machine (thinker step) | **have** (`exp/thinker.py`) | monsters, weapon, missiles; doors, lifts, lights (same machine, other tables) |
 | box against lines | have (player, imps) | movement, pickups, crushing |
 | ray against lines and things, nearest hit | pieces (slide traces, peel) | hitscan, sight, use (doors) |
 | things against the player | missing | pickups, melee, contact |
 | many sources onto one target (sum/count) | missing | damage, sound alerts |
-| per-sector state machines | missing | doors, lifts, flickering lights |
+| per-sector state machines | = the thinker step on sector tokens | doors, lifts, flickering lights |
 Then features are mostly data: health and damage, shooting, fireballs, pickups, HUD numbers and face, weapon
 animation (the same state-machine primitive), doors, lifts, lights.
 - **Random numbers: drawn in parallel** (per entity/tic, e.g. a hash of id and tic into the 256 table). Owner: the
@@ -897,6 +898,31 @@ wall/floor edges (id 114.5: an unrelated third texture).
   target, per-sector state machines, ray against lines and things), then features as data. Robust tiebreakers are
   the base they need. Channel pools (`c.pool`) for any new stage on few tokens.
 
+### Thinkers: gameplay primitive 1 (2026-11-04)
+Gameplay primitives agreed (owner): state machine, ray with nearest hit, many-onto-one sum, box against things;
+random numbers per thing and tic from Doom's table. Per-sector state machines are the same thinker on sector tokens.
+**Sum** (for damage, next): an equal-score read plus one heavy "anchor" key of the target's own (weight ~2^20 x a
+source's), so the average is ~sum / 2^20; scale back and round (integer damage: exact). DeltaNet not needed (owner:
+game data is not "important"). Watch that the engine never hard-picks that head (the anchor's lead is ~14 logits,
+below the hard-pick rule).
+**State machine (`exp/thinker.py`):**
+- Tables are prefix tokens after the textures (`layout()['tab']`), one per row, found by row number with the period
+  tokens' quadratic score (2ik - k^2 + 1: neighbours 1 apart, beta set so that is ~1000 logits): the index is any
+  whole number the network holds, no digits. The engine hard-picks it. `TABLES` maps a name to its fields.
+- Doom's state rows (`STATES`, from info.c; the imp's 28 for now) store their own fields and their next row's, so one
+  read covers "stay" and "move on". `step()`: tics 1 -> enter the next row; 0 -> enter this row (a jump asked for
+  last tic); >= 2 count down; -1 forever. The row's action runs only on entry. An action's jump (A_Look seeing the
+  player -> the see state) is taken next tic (tics 0), so actions never chain within a tic (1/35 s late).
+- The imp: inputs `mst`, `mtics` (outputs `nmst`, `nmtics`, copied back) replace `mtic` and `mawake`. Spawn state
+  STND with a fixed stagger of tics (Doom draws 1..10). A_Look = the old MWAKE box (sight comes with the ray
+  primitive); A_Chase = monster_stage's step, now only on chase tics: **8 units every 3 tics, Doom's pace** (was
+  every tic, 3x too fast). The frame shown comes from the row (frames past D have no images yet: shown as A).
+- Checked: `imp_test.py 40 25 16`: 48 tics from spawn (wake on the 2nd look, walk cycle twice) match the Python
+  reference exactly (raw outputs whole to 4 decimals); `imp_walk.py 40 25 16 30`: steps of 8 every 3rd tic.
+  (imp_walk printed its result, then hung on exit once: kill the tree.)
+- Next: the pistol ray, the damage sum, the imp's pain and death rows (needs frames E-U as textures: the
+  see-through id space must grow past 256, see the 3-digit plan above).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
@@ -955,7 +981,7 @@ it assumes (all plan-time decisions are made on one probe frame and fixed until 
     headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`;
   - speed tools: `graph_prof.py` (each layer's graph timed, lookups found), `head_time.py` (each head eager),
     `pixel_units.py` (a pixel's MLP units by source line), `kernel_prof.py` (torch.profiler: useless on this build);
-  - monsters: `imp_test.py` (8 rotations, 4 walk frames), `imp_walk.py W H K [tics] [x y]` (an imp walking);
+  - monsters: `imp_test.py` (8 rotations, then 48 tics of the thinker vs its Python reference), `imp_walk.py W H K [tics] [x y]` (an imp walking);
     `stack_test.py W H K [x,y,deg ...]` (see-through stacking: sprites moved into a row);
   - `tex_test.py`, `fps.py`, `engine_test.py`, `engine_prof.py`, `bf16_test.py`, `seams.py`, `show.py`.
 - Snap baselines: `snap.py ... save|cmp NAME`; current `p2` (power-of-two ballast); `GRAPH=1` replays graphs.

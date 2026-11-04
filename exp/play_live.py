@@ -26,16 +26,17 @@ c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
-MOUT = ['nmawake', 'nmtic', 'nmx', 'nmy', 'nmca', 'nmsa']   # monsters: awake, walk cycle (their tokens), position, facing
+MOUT = ['nmst', 'nmtics', 'nmx', 'nmy', 'nmca', 'nmsa']    # monsters: state row, tics left (their tokens), position, facing
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()] + \
      [next(iter(c.outputs[k])) for k in MOUT]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
-mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
+mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
 eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
-mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
-if IMP: x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
+mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}
+import thinker as th
+if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
@@ -115,8 +116,8 @@ while running:
     nxt = o[lay['final'], 4:-6] * sc[lay['final']]
     nxt[-1] = torch.round(nxt[-1])                             # pth: a whole number of tics (as play_net)
     x[pl, sidx] = nxt.to(x.dtype)                              # the next state, copied back
-    x[mrows, mtic] = torch.round(o[mrows, -5] * sc[mrows]).to(x.dtype)
-    x[mrows, mwk] = torch.round(o[mrows, -6] * sc[mrows]).to(x.dtype)
+    x[mrows, mst] = torch.round(o[mrows, -6] * sc[mrows]).to(x.dtype)       # the thinkers' next state and tics
+    x[mrows, mtics] = torch.round(o[mrows, -5] * sc[mrows]).to(x.dtype)
     d = o[drows, -4:] * sc[drows, None]                        # each imp's next position and facing
     for k, v in (('ax', d[:, 0]), ('bx', d[:, 0]), ('ay', d[:, 1]), ('by', d[:, 1]), ('cwx', -d[:, 0]), ('cwy', -d[:, 1]),
                  ('mca', d[:, 2]), ('msa', d[:, 3])): x[mrows, mch[k]] = v.to(x.dtype)

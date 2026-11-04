@@ -20,6 +20,7 @@ from scene import camera_inputs
 from truth25 import MapLines, BIG
 from texdata import NF, MAXP, TS                           # TS: stored texture size (texels a side)
 import control as ct
+import thinker as thk
 
 SC = 4096.0
 # Texture coordinates are sampled half a texel on: round to the nearest texel instead of Doom's floor. Doom's geometry is
@@ -84,9 +85,19 @@ def _compile_vis(tex=False, control=False):
         # from the camera) and the walk frame (from its tic counter) pick the sprite image; its texture id, size,
         # offsets and mirroring come from texdata's table. Monster tokens carry zeros where these go, so the image
         # fields below are added on; every other token's are exactly 0 (gated by ismon).
-        ismon, mca, msa, mtic = I('ismon'), I('mca'), I('msa'), I('mtic')
+        ismon, mca, msa = I('ismon'), I('mca'), I('msa')
         MON = tex_data()[9]; mon_f, mon_dep, mon_off = {}, {}, (lit(0.0), lit(0.0))
         if MON:
+            # ---- the monster's thinker (exp/thinker.py): Doom's state table row and tics left, one tic on. A_Look
+            # (on entering a stand row) wakes it when the player is within MWAKE on both axes (a stand-in for sight
+            # and sound); A_Chase (on entering a walk row) is monster_stage's step. The state picks the frame shown.
+            mst, mtics = c.input('mst', (0.0, float(len(thk.STATES) - 1))), c.input('mtics', (-1.0, 10.0))
+            dxp, dyp = (px - ax) * SC, (py - ay) * SC
+            near = c.cstep(sum((c.step(c.clamp1((MWAKE - d) * 0.01), S=1e3) for d in (dxp, -dxp, dyp, -dyp)), lit(0.0)) - 3.5, S=100)
+            see = float(thk.SID[thk.MOBJ[3001]['see']])
+            T = thk.step(c, ismon, mst, mtics, lambda T: [(c.cstep(thk.action(c, T['act'], 'look') + near - 1.5, S=100), see)])
+            c.output('nmst', T['st']); c.output('nmtics', T['tics'])
+            c.mon = dict(chase=thk.action(c, T['act'], 'chase'))
             tab = next(iter(MON.values()))                     # one monster type for now
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
             wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
@@ -98,10 +109,11 @@ def _compile_vis(tex=False, control=False):
             bC = c.cstep(c.relu(Y) + c.relu(-Y) - c.relu(X) - c.relu(-X))
             octs = [(1, 1, 0), (1, 1, 1), (1, 0, 1), (1, 0, 0), (0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)]
             ro = [c.cstep(sum((b if want else 1.0 - b) for b, want in zip((bA, bB, bC), o)) - 2.5, S=100) for o in octs]
-            # walk frames A A B B C C D D, 3 tics each (Doom's chase states): mtic counts 0..23
-            fo = [c.cstep(mtic - 6.0 * j + 0.5, S=100) - c.cstep(mtic - 6.0 * j - 5.5, S=100) for j in range(4)]
-            c.output('nmtic', mtic + 1.0 - 24.0 * c.cstep(mtic - 22.5, S=100))   # the next state, copied back by the host
-            oh = [(c.on(ismon, c.on(fo[j], ro[k])), tab[j][k]) for j in range(4) for k in range(8)]
+            # the frame (A = 0) from the state; frames past D (attack, pain, death) have no images yet: shown as A
+            frm = T['frm']
+            fo = [c.cstep(frm - j + 0.5, S=100) - c.cstep(frm - j - 0.5, S=100) for j in range(4)]
+            fo[0] = 1.0 - fo[1] - fo[2] - fo[3]
+            oh =[(c.on(ismon, c.on(fo[j], ro[k])), tab[j][k]) for j in range(4) for k in range(8)]
             comb = lambda fn: sum((o * float(fn(e)) for o, e in oh), lit(0.0))
             # e: (texture id, width, height, left offset, top offset, mirrored)
             mon_f = {17: comb(lambda e: e[0]), 20: comb(lambda e: TS / e[1]), 21: comb(lambda e: TS / e[2]),
@@ -514,7 +526,7 @@ MWAKE = 512.0                                               # wakes when the pla
 
 
 def monster_stage(c, mfloor):
-    """Monsters walk (4b MVP). Each imp's token proposes Doom's chase step towards the player (8 directions, speed 8;
+    """Monsters walk (4b MVP). On A_Chase tics each imp's token proposes Doom's chase step towards the player (8 directions, speed 8;
     then x only, then y only) and publishes it in its own channels; the line copies (after everything the imps need)
     test each proposal's 20-unit box against themselves; one decision token per imp (after the final token) reads
     "blocked?" for its three proposals and outputs its next position and facing, which the host copies back into the
@@ -533,9 +545,8 @@ def monster_stage(c, mfloor):
     # ---- on each imp's token: where it would step (map units)
     MX, MY = I('ax') * SC, I('ay') * SC
     dxp, dyp = I('px') * SC - MX, I('py') * SC - MY
-    # asleep until the player comes within MWAKE on both axes (a stand-in for Doom's sight and sound), then awake
-    awake = OR(I('mawake'), AND(gt(MWAKE - dxp), gt(MWAKE + dxp), gt(MWAKE - dyp), gt(MWAKE + dyp)))
-    c.output('nmawake', awake)
+    # a step only on the tics A_Chase runs (its thinker entered a walk row: every 3 tics); asleep, it never does
+    awake = c.mon['chase']
     sxp, sxn = AND(gt(dxp - MSTOP), awake), AND(gt(-dxp - MSTOP), awake)
     syp, syn = AND(gt(dyp - MSTOP), awake), AND(gt(-dyp - MSTOP), awake)
     sx, sy = sxp - sxn, syp - syn
@@ -641,13 +652,14 @@ def nwalls(tex):
 
 
 def layout(c):
-    """Token blocks in sequence order: [periods, texture columns], [sectors], player, walls, columns, pixels. The
+    """Token blocks in sequence order: [periods, texture columns, tables], [sectors], player, walls, columns, pixels. The
     static data comes first: columns fetch see-through posts from the texture tokens (and it is the cacheable prefix)."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
     ntex = (len(tex_data()[0]) + len(tex_data()[4])) * TS * NBLK if tex else 0   # all textures, then see-through ones
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
-    o = dict(per=0, tex=nper, sec=nper + ntex)
+    ntab = thk.ntokens(c) if tex else 0                        # table rows (thinker.py: Doom's state table)
+    o = dict(per=0, tex=nper, tab=nper + ntex, sec=nper + ntex + ntab)
     o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW; o['pix'] = o['cols'] + W
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
@@ -694,6 +706,8 @@ def prefix_inputs(c):
         if pf == 's':                                          # posts: (start, end) x MAXP per (texture, column)
             po_ = np.repeat(tex_data()[8][ids_[pf]].reshape(-1, 2 * MAXP), NBLK, axis=0)
             for i in range(2 * MAXP): put(rows, 'tp%d' % i, po_[:, i])
+    tabs, start = thk.prefix_puts(c, start)                     # then the tables' rows
+    for rows, name, vals_ in tabs: put(rows, name, vals_)
     P = start
     rows, cols, vals_ = np.concatenate(R), np.concatenate(C), np.concatenate(V)
     bal = np.arange(P); extra = [c.n + i for i in range(c.NBAL - 1)]  # the ballast, on every token
@@ -815,7 +829,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         if mrow.any():
             mr = np.arange(w0 + NL, w0 + NW)[mrow]; ang_ = np.radians([o['ang'] for o in spr if 'mon' in o])
             vals['ismon'][mr] = 1.0; vals['mca'][mr], vals['msa'][mr] = np.cos(ang_), np.sin(ang_)
-            vals['mtic'][mr] = (np.arange(len(mr)) * 5) % 24
+            # Doom's spawn: the spawn state, its tics drawn 1..10 (P_SpawnMapThing); here a fixed stagger
+            vals['mst'][mr] = thk.SID[thk.MOBJ[3001]['spawn']]; vals['mtics'][mr] = 1 + (np.arange(len(mr)) * 3) % 10
             if 'mdq0' in vals:
                 for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0; vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
