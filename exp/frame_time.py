@@ -14,6 +14,8 @@ lay = af.layout(c); npix = af.HT * af.W
 SOUT = ['npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsf', 'npsc', 'npth']
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[k])) for k in SOUT]
 rows = list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']]
+if 'nobar' in sys.argv:                                    # upper bound: the status bar rows skipped entirely
+    rows = list(range(lay['pix'], lay['pix'] + int(round(af.HT * 168 / 200)) * af.W)) + [lay['final']]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + 41
 t0 = time.time(); x, _, _ = af.embed(c, P, eye, 0.0); te = time.time() - t0
 x = x.cuda(); eng.plan(x, rows, OC)

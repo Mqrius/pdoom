@@ -441,6 +441,10 @@ Ideas, roughly in order of size x ease:
   colour reaches r, g, b. Either per-row output sets in `Engine.plan` plus bar tokens with their own outputs, or
   (general) per-group constant propagation: the probe knows `isbar` = 1 for that group, so units gated by
   `on(1 - isbar, ...)` are exactly 0 there and can go. The general version also prunes monster units on walls etc.
+  **Measured upper bound** (`frame_time.py ... graph nobar`: bar rows dropped from the plan entirely): 179 -> 169
+  ms, ~6%, not 16%: while time goes by kernel count, fewer units or tokens per kernel barely help. Pruning pays in
+  proportion only once layers are fused kernels. So: do the general version together with the fused kernels
+  (where it is the same machinery: which units run for which token kind), not before.
 - **Prefix caching:** the 15.5k texture/period tokens never change; compute their keys/values once.
 - **Direct id lookups:** most attentions are lookups by id (player, sectors, columns, texture columns, periods); the
   softmax is one 1 and exact zeros. The engine can see that at plan time (keys are one-hot id digits, beta huge)
