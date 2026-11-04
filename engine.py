@@ -40,6 +40,55 @@ def _len(t):
     return t.stop - t.start if isinstance(t, slice) else len(t)
 
 
+def _buckets(qq, kq, vv, num, den, mm, scale):
+    """A lookup by id, found on the probe frame. kq: (dims, keys). Id dimensions are those where every key is 0 or one
+    and the same value (one-hot id digits); keys sharing their pattern on them form a bucket (one texture's columns).
+    A query scores the patterns first (a few hundred, not every key), then only its best pattern's bucket. Used when
+    that reproduces the probe's result for every query that has a real match (best score >= 104: its weight on any
+    other bucket is exactly 0 in fp32); a query with no match gets its best bucket entry instead of a near-zero
+    blend. Returns (bucket data or None, a summary)."""
+    nz = kq != 0; nk = kq.shape[1]
+    S, cval = [], []
+    for d in range(kq.shape[0]):
+        n_ = int(nz[d].sum())
+        if n_ == 0 or n_ == nk: continue
+        v = kq[d][nz[d]]
+        if float((v.max() - v.min()).abs()) <= 1e-4 * float(v.abs().max()): S.append(d); cval.append(float(v.mean()))
+    if len(S) < 2: return None, 'no id dims'
+    pats, inv = torch.unique(nz[S].T, dim=0, return_inverse=True)
+    G = len(pats); sizes = torch.bincount(inv, minlength=G); Bmax = int(sizes.max())
+    if G < 8 or Bmax * 4 > nk: return None, f'{G} buckets of up to {Bmax}: not a lookup'
+    order = torch.argsort(inv, stable=True); start = torch.cumsum(sizes, 0) - sizes
+    pos = torch.arange(nk, device=kq.device) - start[inv[order]]
+    bidx = torch.full((G, Bmax), nk, dtype=torch.long, device=kq.device)   # nk: an empty slot
+    bidx[inv[order], pos] = order
+    P = pats.to(kq.dtype) * torch.tensor(cval, dtype=kq.dtype, device=kq.device)
+    bk = dict(S=torch.tensor(S, device=kq.device), P=P, bidx=bidx, Bmax=Bmax)
+    n2, d2, m2 = _bucketed(qq, kq, vv, bk, scale)
+    hit = mm >= 104.0
+    ref, got = num / den[:, None], n2 / d2[:, None]
+    err = float(((ref - got).abs().max(1).values / ref.abs().max(1).values.clamp(min=1e-30))[hit].max()) if hit.any() else 0.0
+    info = f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a match, max rel. diff {err:.2g}'
+    return (bk if err < 1e-5 else None), info
+
+
+def _bucketed(qq, kq, vv, bk, scale):
+    """num, den, m of a bucketed lookup (see _buckets): fixed shapes, no syncs."""
+    S, P, bidx, Bmax = bk['S'], bk['P'], bk['bidx'], bk['Bmax']
+    kT = torch.cat([kq.T, torch.zeros(1, kq.shape[0], dtype=kq.dtype, device=kq.device)])
+    vx = torch.cat([vv, torch.zeros(1, vv.shape[1], dtype=vv.dtype, device=vv.device)])
+    nums, dens, ms = [], [], []
+    for i in range(0, len(qq), 4096):
+        q_ = qq[i:i + 4096]
+        idx = bidx[(q_[:, S] @ P.T).argmax(1)]                           # the best pattern's bucket
+        sco = torch.einsum('qd,qbd->qb', q_, kT[idx]) * scale
+        sco = sco.masked_fill(idx == len(kT) - 1, float('-inf'))
+        tv, ti = sco.topk(min(TOPK, Bmax), 1)
+        mm = torch.clamp(tv[:, 0], min=0.0); p = torch.exp(tv - mm[:, None])
+        nums.append((p[:, :, None] * vx[idx.gather(1, ti)]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
+    return torch.cat(nums), torch.cat(dens), torch.cat(ms)
+
+
 class Sparse:
     """A weight (out, in) as its non-zeros, optionally with an RMSNorm weight folded into the inputs."""
     def __init__(s, w, norm=None, dtype=torch.float32):
@@ -78,6 +127,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
+        s._bucket = {}
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -233,7 +283,10 @@ class Engine:
         planned_big = s.roles is not None and len(vi) > 256 and not inv_
         if planned_big and key not in s._causal:                       # once per plan: can any visible key come after
             s._causal[key] = bool(vi.max() > open_.min())              # an open query? (textures first: no)
-        for i in range(0, len(open_), 4096):                           # bounded score matrices
+        bk = s._bucket.get(key) if s.roles is not None else None
+        if bk is not None:                                             # a lookup: only the query's own bucket of keys
+            num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5); inv_ = False
+        for i in range(0, len(open_) if bk is None else 0, 4096):     # bounded score matrices
             oq = open_[i:i + 4096]
             sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
             if not planned_big or s._causal[key]:
@@ -252,10 +305,12 @@ class Engine:
                 nums.append(nm_.index_add_(0, nz[0], p[nz][:, None] * vv[nz[1]]))
             else: nums.append(p @ vv)                                  # small: dense is faster, and needs no sync
             dens.append(p.sum(1)); ms.append(mm)
-        num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
+        if bk is None: num, den, m = torch.cat(nums), torch.cat(dens), torch.cat(ms)
+        if s._rec is not None and len(vi) > 1024 and not bool(vi.max() > open_.min()):   # a possible lookup: keep
+            s._rec[key].update(qq=q[:, qi].clone(), kq=kq.clone(), vv=vv.clone(), num=num.clone(), den=den.clone(), mm=m.clone())
         if inv_ is None:                                               # probe: decide, and remember for the plan
             inv_ = float(m.min()) < 104.0
-            if s._rec is not None: s._rec[key]['inv'] = inv_
+            if s._rec is not None: s._rec[key]['inv'] = inv_; s._rec[key]['m'] = m
         # Invisible keys (score exactly 0) share e^-m each. Planned frames always add their count to the denominator
         # (cheap, and never 0/0 when a frame's best score drops below the probe's), and their values (a cumsum over
         # every earlier token, the slow part) only where the probe saw it matter.
@@ -333,6 +388,14 @@ class Engine:
                         for gi in range(G):
                             if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
         s.roles = {li: (r['open'], r['last'], r['cand'], r.get('vis'), r.get('inv', False)) for li, r in rec.items()}
+        s._bucket = {}; s.lookups = {}
+        for key, r in rec.items():                                     # lookups by id: bucket the keys (see _buckets)
+            if 'kq' not in r: continue
+            D = s.layers[key[0]]['heads'][key[1]]['D']
+            bk, info = _buckets(r['qq'], r['kq'], r['vv'], r['num'], r['den'], r['mm'], D ** -0.5)
+            s.lookups[key] = info
+            if bk is not None: s._bucket[key] = bk
+            for k_ in ('qq', 'kq', 'vv', 'num', 'den', 'mm'): r.pop(k_)
         s._graph = None; s._invc = {}; s._causal = {}
         s.groups = []
         for gi in range(G):

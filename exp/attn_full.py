@@ -268,10 +268,14 @@ def compile_vis(tex=False, control=False):
         dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
         return inv, invc, t, uw, dl
 
-    def posts(tid, ut, top, invc, n):
+    SEE0 = float(tex_data()[4][0]) if tex else 0.0           # a see-through texture that exists
+
+    def posts(tid, ut, top, invc, n, pres):
         """The texture column's first n posts as thresholds on v: a run from h0 to h1 below the top covers v from
         (top - h1 - e) inv up to (top - h0 - e) inv."""
-        po = column_of(tid, ut, tpo[:2 * n], True, iscol)
+        # entries without a see-through texture (tid 0) ask for a real one, whose posts their present = 0 discards:
+        # every lookup then has an exact match (no near-miss blends, and the engine can bucket the keys by id)
+        po = column_of(tid + (1.0 - pres) * SEE0, ut, tpo[:2 * n], True, iscol)
         return [c.mul(invc, top - e - h / SC) for h in po]
 
     slots = []
@@ -287,7 +291,7 @@ def compile_vis(tex=False, control=False):
                          [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
             # masked middles: posts (they tile sideways, never up and down)
             ut_k = wrap(c.mul(f_[20], uw) + 0.01, iscol)
-            slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP)
+            slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22])
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
             # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
             # 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
@@ -302,7 +306,7 @@ def compile_vis(tex=False, control=False):
             f_ = p[16:16 + NF]; inv, invc, t, uw, dl = hit(p)
             ut_k = c.mul(f_[20], uw) + 0.01
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
-                          posts(f_[17], ut_k, f_[18], invc, MAXP))
+                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]))
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
@@ -421,7 +425,7 @@ def compile_vis(tex=False, control=False):
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
     t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
     vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + 0.01
-    tex_s = fetch(tid_s, ut_s, vt_s, alpha=True)
+    tex_s = fetch(tid_s + (1.0 - gw_ - sw_) * SEE0, ut_s, vt_s, alpha=True)   # (nothing see-through: a real id)
     opaque = c.cstep(gw_ + sw_ + tex_s[3] - 1.5, S=100)              # and the texel agrees (edges)
     colour = [c.mul(shade, texel[i]) for i in range(3)]
     colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]

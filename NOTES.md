@@ -506,6 +506,20 @@ the same constant from start to finish; planned frames then use that scale and s
 scan of the input, no float64 update in any write). **179 -> 146 ms a frame (6.8 fps)**; movement test 66 -> 52 ms
 a tic, precision as above. (Unplanned frames and the float64 twin still track sums; nothing else changed.)
 
+**Direct lookups (DONE, 2026-11-04): 146 -> 126 ms (7.9 fps); main texture fetch 20.5 -> 3.8 ms.** Generic, in the
+engine (`_buckets`, `_bucketed`): on the probe frame, a head with > 1024 visible keys all before its queries is
+checked for id dimensions (every key 0 or one same value: one-hot id digits); keys sharing their pattern form a
+bucket (one texture's 64 columns). A query scores the patterns (224 for the main fetch), then only its bucket,
+top-k within it. Used only if that reproduces the probe's result for every query with a real match (best score
+>= 104: its weight elsewhere is exactly 0 in fp32); `eng.lookups` says what was found per head. The peels look
+id-like (their one-hot "taken" channels) but fail the check, rightly. Compiler side: see-through lookups for
+entries with nothing see-through now ask for a real see-through texture (`SEE0`; the result is discarded), so
+every lookup has an exact match. Snap vs `p2`: 0-4 pixels; movement state bit-identical. A query with no match
+gets its best bucket entry instead of a near-zero blend (decision for review; seen: 1 of 160 column queries in two
+post heads, blended peel slots).
+Where the ~105 ms of layers go now: the list read + post tests (12 ms, 17M token-units: 24 entries x 10 posts per
+pixel), then ~2-4 ms per layer of overhead across the rest.
+
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
 few kinds of spatial query. Pattern (already used by player and imps): dynamic state tokens, static tables as

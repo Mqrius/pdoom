@@ -9,6 +9,7 @@ c = af.compile_vis(tex=True, control=True); eng = Engine(af.build_attn(c, lazy='
 npix = af.HT * af.W; OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
 eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']], OC); eng.capture(x)
+for k_, v_ in sorted(eng.lookups.items()): print('lookup', k_, v_)
 for _ in range(2): eng(x, OC)
 T = np.zeros(len(eng._graph))
 for _ in range(5):
@@ -20,7 +21,7 @@ for li in np.argsort(-T)[:top]:
     L = eng.layers[li]; hs = []
     if L['kind'] == 'attn':
         for h in range(len(L['heads'])):
-            op, last, cand, vi, inv_ = eng.roles[(li, h)]
+            op, last, cand, vi, inv_ = eng.roles[(li, h)][:5]
             hs.append(f"{len(op)}x{0 if vi is None else len(vi)}{'+inv' if inv_ else ''}")
     units = sum(len(p[li][0].rows) * (len(sel) if not isinstance(sel, slice) else sel.stop - sel.start)
                 for sel, p in eng.groups if li in p)
