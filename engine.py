@@ -77,7 +77,7 @@ class Engine:
         cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
-        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}
+        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -121,12 +121,13 @@ class Engine:
                     lay.to_empty(device='meta')
 
     def _scale(s, ss):
+        if s._sc is not None: return s._sc                         # constant norm (see plan)
         return torch.rsqrt(ss / s.H + s.eps).to(s.dt)
 
     def _write(s, x, ss, idx, rows, d):
         """x[idx, rows] += d (idx: token indices or a slice), keeping each token's sum of squares exact."""
         old = _gather(x, idx, rows); new = (old + d).to(x.dtype)
-        ss[idx] += (new.double() ** 2 - old.double() ** 2).sum(1)
+        if s._sc is None: ss[idx] += (new.double() ** 2 - old.double() ** 2).sum(1)
         if isinstance(idx, slice): x[idx, rows] = new
         else: x[idx[:, None], rows[None, :]] = new
 
@@ -143,10 +144,15 @@ class Engine:
         # reuse one work buffer (a fresh ~1 GB copy per frame costs more than the copy itself)
         if getattr(s, '_buf', None) is None or s._buf.shape != x.shape: s._buf = torch.empty_like(x, dtype=s.dt)
         x = s._buf.copy_(x)
+        if s._sc is not None and len(s._sc) == x.shape[0]:         # constant norm: nothing to track
+            if getattr(s, '_ss', None) is None or s._ss.shape[0] != x.shape[0]:
+                s._ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device)
+            return x, s._ss
         r_, c_ = x.nonzero(as_tuple=True); v_ = x[r_, c_].double()
         ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
         if getattr(s, '_ss', None) is None or s._ss.shape != ss.shape: s._ss = ss
         else: s._ss.copy_(ss)
+        s._ss0 = ss.clone()                                            # (plan compares start and finish)
         return x, s._ss
 
     @torch.no_grad()
@@ -276,7 +282,13 @@ class Engine:
     def plan(s, x, out_rows, out_chans):
         """Probe one frame, group tokens by how they take part in attention, and keep per group only the MLP units
         that can reach out_chans at out_rows. Returns a summary."""
-        s.groups = None; s.roles = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
+        s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
+        # The compiler's power-of-two ballast makes every token's sum of squares the same constant (other values
+        # vanish in it). If the probe frame shows that, start to finish, planned frames use the constant scale and
+        # skip the bookkeeping (the nonzero scan of the input, the float64 update in every write).
+        ss = s._ss
+        if float((ss.max() - ss.min()) / ss.max()) < 1e-12 and float((s._ss0.max() - ss.min()) / ss.max()) < 1e-12:
+            s._sc = torch.full((x.shape[0],), float(torch.rsqrt(ss[0] / s.H + s.eps)), dtype=s.dt, device=x.device)
         N, dev = x.shape[0], x.device
         att = [(li, h) for li, L in enumerate(s.layers) if L['kind'] == 'attn' for h in range(len(L['heads']))]
         sig = torch.zeros(N, 2 * len(att) + 1, dtype=torch.bool, device=dev)

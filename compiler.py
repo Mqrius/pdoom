@@ -9,7 +9,11 @@ import collections, math, os, sys
 import numpy as np, torch
 import torch.nn.functional as F
 
-B = 1e7  # ballast: large enough that no other channel moves the RMSNorm scale
+# Ballast: a power of two in channel 0 (and m - 1 more channels, see _hidden). With hidden = m * 4^j the RMSNorm's
+# mean square is exactly B^2 / 4^j and its scale an exact power of two, as long as every other value is under ~2^28:
+# their squares then vanish in the fp32 sum (half an ulp of B^2 is 2^63). The norm is exactly a constant, so the
+# engine needs no per-token bookkeeping (qwenTPU's trick; it was 1e7, which values of ~1e4 still moved).
+B = 2.0 ** 44
 K = 20.0  # offset for the analog multiplier
 CONST = 1 / B
 
@@ -40,6 +44,11 @@ def _origin(depth=3):
             where.append(f'{os.path.basename(f.f_code.co_filename)}:{f.f_lineno} {f.f_code.co_name}')
         f = f.f_back
     return kind, ' < '.join(where)
+
+
+def _hidden(n):
+    """The smallest hidden size m * 4^j (m = 1, 2, 3) that holds n channels plus m - 1 extra ballast channels."""
+    return min((m * 4 ** j, m) for j in range(1, 16) for m in (1, 2, 3) if m * 4 ** j >= n + m - 1)
 
 
 class Circuit:
@@ -215,9 +224,9 @@ class Circuit:
                 s._unit(lit(K), e, {c: 1.0 / (K * 0.99999999794)}, layer)
                 s.outputs[nm] = E({c: 1.0})
         s.L = max(list(s.units) + [r['layer'] for r in s.reads] + [a['layer'] for a in s.attns] + [1])
-        s.H = s.n
+        s.H, s.NBAL = _hidden(s.n)
         s.M = max(len(u) for u in s.units.values())
-        s.rms_ref = B / math.sqrt(s.H)
+        s.rms_ref = B * math.sqrt(s.NBAL / s.H)                # the norm's scale, exactly B / 2^j: normed x = x
         s.mats = {}
         for L, us in s.units.items():
             g, u, d = ([], [], []), ([], [], []), ([], [], [])
@@ -238,7 +247,7 @@ class Circuit:
     def embed(s, **vals):
         n = next(np.size(v) for v in vals.values() if np.size(v) > 1) if any(np.size(v) > 1 for v in vals.values()) else 1
         x = torch.zeros(n, s.H)
-        x[:, 0] = B
+        x[:, 0] = B; x[:, s.n:s.n + s.NBAL - 1] = B               # the ballast (and its extra channels)
         for k, v in vals.items():
             x[:, s.inputs[k]] = torch.as_tensor(v, dtype=torch.float32)
         return x

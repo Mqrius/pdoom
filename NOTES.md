@@ -492,6 +492,20 @@ bit planes, DeltaNet heads as RAM, CUDA graphs, Qwen's own layers muted for "chi
 - Their 2D one-hot key AND(row, col) = silu(K(row + col - 1)) is our cstep-AND; their float64 "would bf16
   reproduce every bit" evaluator is our precision checker. bf16 is not for us (geometry is continuous).
 
+Also read: **QwenPU** (github.com/divagr18/QwenPU): a RISC-V CPU + vector unit in Qwen3.5-4B's DeltaNet state, run
+serially (one step per token, ~3,300 tokens/s): the opposite of our one-parallel-pass frame. Echoes of our ideas:
+functions as lookup tables (fixed-point exp/SiLU units; for us, a lookup could replace the 48-knot reciprocal
+ladders), and a memory layout where one read fetches a dimension across all positions (our channel-major idea).
+
+**Power-of-two ballast, first result (2026-11-04):** B = 2^44, hidden = m * 4^j (16384 now), the norm exactly a
+power of two. With the engine unchanged (still tracking sums of squares), movement got ~20x more precise: one-tic
+max 0.0020 -> 0.0001, closed-loop drift over 150 tics 0.106 -> 0.007. The 1e7 ballast let values of ~1e4 move
+the norm scale: a real error source. Snap vs `sl`: the usual ~180-200 tie pixels a view.
+Then the engine's **constant-norm mode**: `plan()` checks on the probe frame that every token's sum of squares is
+the same constant from start to finish; planned frames then use that scale and skip the bookkeeping (no nonzero
+scan of the input, no float64 update in any write). **179 -> 146 ms a frame (6.8 fps)**; movement test 66 -> 52 ms
+a tic, precision as above. (Unplanned frames and the float64 twin still track sums; nothing else changed.)
+
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
 few kinds of spatial query. Pattern (already used by player and imps): dynamic state tokens, static tables as
