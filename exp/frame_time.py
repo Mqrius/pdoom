@@ -18,7 +18,7 @@ if 'nobar' in sys.argv:                                    # upper bound: the st
     rows = list(range(lay['pix'], lay['pix'] + int(round(af.HT * 168 / 200)) * af.W)) + [lay['final']]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + 41
 t0 = time.time(); x, _, _ = af.embed(c, P, eye, 0.0); te = time.time() - t0
-x = x.cuda(); eng.plan(x, rows, OC)
+x = x.cuda(); eng.plan(x, rows, OC, prefix=lay['sec']); print('prefix:', eng.prefix_info, flush=True)
 if 'graph' in sys.argv:                                    # record the planned frame as one GPU graph, check it
     rr = torch.tensor(rows, device='cuda'); ref = eng(x, OC)[rr].clone(); t0 = time.time(); eng.capture(x); o = eng(x, OC)[rr]
     print(f'graph captured in {time.time() - t0:.1f} s; replay vs eager on the planned rows: max |diff| {float((o - ref).abs().max()):.3g}', flush=True)

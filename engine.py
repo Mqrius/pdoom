@@ -127,7 +127,7 @@ class Engine:
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
-        s._bucket = {}
+        s._bucket = {}; s.P = 0; s._pre = {}; s._invp = {}
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
             for i, lay in enumerate(model.layers):
@@ -220,16 +220,22 @@ class Engine:
     def __call__(s, x, out_chans=None, raw=False):
         """x: inputs_embeds (N, H). Returns last_hidden_state, or only its out_chans columns (raw: before the final
         norm, the circuit's own values)."""
-        x, ss = s.start(x)
-        if getattr(s, '_graph', None) is not None and s.roles is not None and x.shape == s._gshape:
+        N, shape = x.shape[0], x.shape; P = s.P if s.roles is not None else 0
+        x, ss = s.start(x[P:] if P else x)                             # a cached prefix: only the tokens after it
+        if getattr(s, '_graph', None) is not None and s.roles is not None and shape == s._gshape:
             for g in s._graph: g.replay()
         else:
             for li in range(len(s.layers)): s.layer(x, ss, li)
-        if raw: return x if out_chans is None else x[:, torch.as_tensor(out_chans, device=x.device)]
-        sc = s._scale(ss)[:, None]
-        if out_chans is None: return x * sc * (1.0 + s.final)
-        oc = torch.as_tensor(out_chans, device=x.device)
-        return x[:, oc] * sc * (1.0 + s.final[oc])
+        if raw: o = x if out_chans is None else x[:, torch.as_tensor(out_chans, device=x.device)]
+        else:
+            sc = s._scale(ss)[:, None]
+            if out_chans is None: o = x * sc * (1.0 + s.final)
+            else:
+                oc = torch.as_tensor(out_chans, device=x.device)
+                o = x[:, oc] * sc * (1.0 + s.final[oc])
+        if not P: return o
+        full = torch.zeros(N, o.shape[1], device=o.device, dtype=o.dtype); full[P:] = o   # (the prefix rows: zeros)
+        return full
 
     def _roles(s, x, sc, L):
         """Which queries are open, and which earlier tokens have a key with a non-constant part."""
@@ -255,9 +261,10 @@ class Engine:
         if s.roles is not None:                                        # planned: roles are known, gate only the open
             open_, last, cand, vi, inv_ = s.roles[key]
             if len(open_) == 0: return None
+            pre = s._pre.get(key)                                      # (prefix keys, values, all key positions)
             g = L['g'](x, sc, open_)
         else:
-            vi, inv_ = None, None
+            vi, inv_, pre = None, None, None
             open_, last, cand = s._roles(x, sc, L)
             if s._rec is not None: s._rec[key] = dict(open=open_, last=last, cand=cand)
             if len(open_) == 0: return None
@@ -276,13 +283,15 @@ class Engine:
             if s._rec is not None: s._rec[key]['vis'] = vi
         else:                                                          # planned: only the visible keys (no syncs)
             k = knorm(ks(x, sc, vi, compact=True).to(s.dt))
-        kq = k[:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
-        nums, dens, ms = [], [], []; big = len(vi) * vv.shape[1] > 2e6   # by shape: the same every frame
+        vv = vs(x, sc, vi, compact=True).to(s.dt); vpos = vi
+        if pre is not None: k = torch.cat([pre[0], k]); vv = torch.cat([pre[1], vv]); vpos = pre[2]
+        kq = k[:, ki].T.to(s.dt)
+        nums, dens, ms = [], [], []; big = len(vpos) * vv.shape[1] > 2e6   # by shape: the same every frame
         # planned lookups over many keys (sharp by construction: fetches, peels, the list read) keep only the TOPK best
         # keys; few-key heads (an average of 15 answers) and heads whose zero-score keys matter stay exact
-        planned_big = s.roles is not None and len(vi) > 256 and not inv_
+        planned_big = s.roles is not None and len(vpos) > 256 and not inv_
         if planned_big and key not in s._causal:                       # once per plan: can any visible key come after
-            s._causal[key] = bool(vi.max() > open_.min())              # an open query? (textures first: no)
+            s._causal[key] = bool(vpos.max() > open_.min())            # an open query? (textures first: no)
         bk = s._bucket.get(key) if s.roles is not None else None
         if bk is not None:                                             # a lookup: only the query's own bucket of keys
             num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5); inv_ = False
@@ -290,7 +299,7 @@ class Engine:
             oq = open_[i:i + 4096]
             sco = (q[i:i + 4096][:, qi] @ kq) * D ** -0.5
             if not planned_big or s._causal[key]:
-                sco = sco.masked_fill(vi[None, :] > oq[:, None], float('-inf'))
+                sco = sco.masked_fill(vpos[None, :] > oq[:, None], float('-inf'))
             if planned_big:                                            # planned: a fixed size (no sync), and only the
                 tv, ti = sco.topk(TOPK, 1)                             # TOPK best keys per query get exp and sum (the
                 mm = torch.clamp(tv[:, 0], min=0.0)                    # softmax is sharp: the rest are 0 in fp32)
@@ -314,7 +323,13 @@ class Engine:
         # Invisible keys (score exactly 0) share e^-m each. Planned frames always add their count to the denominator
         # (cheap, and never 0/0 when a frame's best score drops below the probe's), and their values (a cumsum over
         # every earlier token, the slow part) only where the probe saw it matter.
-        if inv_ or s.roles is not None:
+        if s.roles is not None and key in s._invp:                     # with a cached prefix (see _use_prefix)
+            invf, cnt, VP = s._invp[key]
+            z = torch.exp(-m); den = den + z * cnt
+            if inv_:
+                vsum = torch.cumsum(vs(x, sc, slice(0, len(invf)), compact=True).to(s.dt) * invf[:, None], 0)[open_] + VP
+                num = num + z[:, None] * vsum
+        elif inv_ or s.roles is not None:
             ck = (key, last, len(vi))                                  # fixed by the plan: made once (a graph cannot)
             if s.roles is None or ck not in s._invc:
                 invis = torch.ones(last, dtype=torch.bool, device=x.device); invis[vi] = False
@@ -334,9 +349,10 @@ class Engine:
 
     # ------------------------------------------------------------------ pruning
     @torch.no_grad()
-    def plan(s, x, out_rows, out_chans):
+    def plan(s, x, out_rows, out_chans, prefix=0):
         """Probe one frame, group tokens by how they take part in attention, and keep per group only the MLP units
         that can reach out_chans at out_rows. Returns a summary."""
+        s.P = 0; s._pre = {}; s._invp = {}; s.prefix_info = None
         s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
         # The compiler's power-of-two ballast makes every token's sum of squares the same constant (other values
         # vanish in it). If the probe frame shows that, start to finish, planned frames use the constant scale and
@@ -403,7 +419,43 @@ class Engine:
             sel = slice(int(mem[0]), int(mem[-1]) + 1) if int(mem[-1]) - int(mem[0]) + 1 == len(mem) else mem
             s.groups.append((sel, plans[gi]))
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
-        return [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
+        summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
+        if prefix: s.prefix_info = s._use_prefix(x, prefix)
+        return summary
+
+    def _use_prefix(s, x, P):
+        """Cache the first P tokens like an LLM's prompt (prefix caching): if, on the probe frame, none of them opens
+        a head and none runs a unit (pure data: textures, periods), every head's keys and values for them are their
+        input's, computed once here; planned frames then hold only the tokens after them. Returns a summary."""
+        for key, r in s.roles.items():
+            if len(r[0]) and int(r[0].min()) < P: return f'refused: head {key} has an open query in the prefix'
+        for sel, plans in s.groups:
+            lo = sel.start if isinstance(sel, slice) else int(sel.min())
+            hi = sel.stop - 1 if isinstance(sel, slice) else int(sel.max())
+            if lo < P and (hi >= P or plans): return 'refused: a prefix token shares a group with others or runs units'
+        if s._sc is None: return 'refused: needs the constant norm'
+        dev = x.device; xP = x[:P].to(s.dt); scP = s._sc[:P]
+        roles = {}
+        for key, (op, last, cand, vi, inv_) in s.roles.items():
+            if len(op) == 0 or vi is None: roles[key] = (op - P, last - P, None, vi, inv_); continue
+            L = s.layers[key[0]]['heads'][key[1]]; D = L['D']; ks, vs = L['k'], L['v']
+            n_ = int((vi < P).sum()); vp = vi[:n_]
+            k = ks(xP, scP, vp, compact=True).to(s.dt)
+            k = k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) / D + s.eps) * (1.0 + L['kn'][ks.rows])
+            s._pre[key] = (k, vs(xP, scP, vp, compact=True).to(s.dt), vi - P)
+            invis = torch.ones(last, dtype=torch.bool, device=dev); invis[vi] = False
+            cnt = torch.cumsum(invis.to(s.dt), 0)[op]
+            VP = (vs(xP, scP, slice(0, P), compact=True).to(s.dt) * invis[:P, None].to(s.dt)).sum(0) if inv_ else None
+            s._invp[key] = (invis[P:].to(s.dt), cnt, VP)
+            roles[key] = (op - P, last - P, None, vi[n_:] - P, inv_)
+        s.roles = roles
+        groups = []
+        for sel, plans in s.groups:
+            if isinstance(sel, slice):
+                if sel.start >= P: groups.append((slice(sel.start - P, sel.stop - P), plans))
+            elif int(sel.min()) >= P: groups.append((sel - P, plans))
+        s.groups = groups; s._sc = s._sc[P:]; s.P = P
+        return f'{P} prefix tokens cached ({sum(len(v[2]) - len(s.roles[k][3]) for k, v in s._pre.items())} key rows)'
 
     @torch.no_grad()
     def capture(s, x):
@@ -411,12 +463,12 @@ class Engine:
         it (no Python, no per-kernel launch cost). The plan's decisions are fixed in it, as they already are."""
         assert s.roles is not None, 'plan() first'
         s._graph = None
-        xs, ss = s.start(x)
+        xs, ss = s.start(x[s.P:])
         st = torch.cuda.Stream(); st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st):                                    # warm up (allocator, kernels) off the main stream
             for li in range(len(s.layers)): s.layer(xs, ss, li)
         torch.cuda.current_stream().wait_stream(st)
-        xs, ss = s.start(x)
+        xs, ss = s.start(x[s.P:])
         gs, pool = [], None                                            # one graph per layer: a whole frame (tens of
         for li in range(len(s.layers)):                                # thousands of kernels) overflows HIP's stack
             g = torch.cuda.CUDAGraph()

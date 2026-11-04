@@ -29,7 +29,7 @@ P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC, prefix=lay['sec'])
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
 if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)

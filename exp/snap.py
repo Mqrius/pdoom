@@ -23,7 +23,7 @@ for vi, (P, ang) in enumerate(VIEWS):
     P = np.array(P); eye = af.lv.floor_under(*P) + 41
     x, _, _ = af.embed(c, P, eye, ang); x = x.cuda()
     if vi == 0:
-        eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC)
+        eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)), OC, prefix=lay['sec']); print('prefix:', eng.prefix_info)
         if os.environ.get('GRAPH'): eng.capture(x)             # GRAPH=1: replay the planned frame as GPU graphs
     o = eng(x, OC)[lay['pix']:lay['pix'] + npix].cpu().numpy()
     imgs.append(np.nan_to_num(o[:, 1:4] * (BALL / o[:, :1])).reshape(af.HT, af.W, 3).clip(0, 1))

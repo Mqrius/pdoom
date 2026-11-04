@@ -520,6 +520,14 @@ post heads, blended peel slots).
 Where the ~105 ms of layers go now: the list read + post tests (12 ms, 17M token-units: 24 entries x 10 posts per
 pixel), then ~2-4 ms per layer of overhead across the rest.
 
+**Prefix cache (DONE, 2026-11-04): 126 -> 115 ms (8.7 fps).** `plan(..., prefix=P)`: if, on the probe frame, none
+of the first P tokens opens a head or runs a unit (pure data), the engine stores every head's keys and values for
+them (from their input embedding) and planned frames hold only the tokens after them: 18,208 period and texture
+tokens leave the per-frame work (35k -> 17k rows). Callers still pass the full input and get full-size outputs
+(prefix rows zero). Editing a prefix token (a texture) needs a new `plan()` (an LLM's KV cache works the same way).
+Snap vs `p2`: 0-5 pixels; movement state bit-identical; live play fine. Next: fill the cache in chunks from compact
+inputs (the prefix never dense), then texel-block tokens to replace the 63-step row ladders.
+
 ## Gameplay plan (discussed 2026-11-04)
 Doom's gameplay is thinkers: per tic, every monster, the player and some sectors run a small state machine with a
 few kinds of spatial query. Pattern (already used by player and imps): dynamic state tokens, static tables as
