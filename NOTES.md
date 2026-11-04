@@ -702,6 +702,11 @@ decisions near their threshold become ties (reported as blur, not error).
 - FOV differs slightly from ViZDoom (only matters for pixel-exact comparisons). View 6 reads ~15% brighter than
   ViZDoom (flickering sector?).
 
+**Next (agreed 2026-11-04, before a compact):** (1) merge small token groups (run the union of their units: always
+correct; fewer kernels per layer) as a cheap measure of what fusion would buy; (2) fewer layers (split peels,
+reciprocals through the key norm, speculate-then-select); (3) then fused kernels by hand (hiprtc) or a move to
+Linux/WSL2 ROCm for `torch.compile` + Triton. Long term: column tokens instead of pixel tokens.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
