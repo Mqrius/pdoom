@@ -5,7 +5,7 @@ Doom runs everything that acts over time (monsters, missiles, the weapon, doors,
 and the row's action runs once, on entry (A_Chase on the imp's walk rows: one step of 8 units every 3 tics).
 
 Tables are static data: one token per row in the cached prefix, after the textures. A row is found by its number
-with the period tokens' trick (score 2 i k - k^2 + 1 = i^2 + 1 - (i - k)^2: highest at k = i, one apart per step),
+with the period tokens' trick (score 2 i k - k^2 + .5 = i^2 + .5 - (i - k)^2: highest at k = i, one apart per step),
 so the index needs no digits or one-hot: any integer the network holds.
     read(c, tab, idx, who)     -> {field: value} of row idx (who: the tokens asking, a 0/1 flag)
     step(c, who, st, tics)     -> next state, next tics, the action entered this tic, the frame shown
@@ -15,8 +15,12 @@ from compiler import lit, E
 
 # ---- Doom's state table (info.c), the rows for what we have. (name, frame letter index, tics, action, next)
 # tics -1: forever (the corpse). Frames: A = 0.
-ACTIONS = ['none', 'look', 'chase', 'facetarget', 'troopattack', 'pain', 'scream', 'fall', 'xscream']
+ACTIONS = ['none', 'look', 'chase', 'facetarget', 'troopattack', 'pain', 'scream', 'fall', 'xscream',
+           'weaponready', 'firepistol', 'refire']
 STATES = [
+    ('PISTOL', 0, 1, 'weaponready', 'PISTOL'), ('PISTOL1', 0, 4, 'none', 'PISTOL2'),
+    ('PISTOL2', 1, 6, 'firepistol', 'PISTOL3'), ('PISTOL3', 2, 4, 'none', 'PISTOL4'),
+    ('PISTOL4', 1, 5, 'refire', 'PISTOL'),
     ('TROO_STND', 0, 10, 'look', 'TROO_STND2'), ('TROO_STND2', 1, 10, 'look', 'TROO_STND'),
     ('TROO_RUN1', 0, 3, 'chase', 'TROO_RUN2'), ('TROO_RUN2', 0, 3, 'chase', 'TROO_RUN3'),
     ('TROO_RUN3', 1, 3, 'chase', 'TROO_RUN4'), ('TROO_RUN4', 1, 3, 'chase', 'TROO_RUN5'),
@@ -34,8 +38,27 @@ STATES = [
     ('TROO_XDIE7', 19, 5, 'none', 'TROO_XDIE8'), ('TROO_XDIE8', 20, -1, 'none', 'TROO_XDIE8'),
 ]
 SID = {s[0]: i for i, s in enumerate(STATES)}
-# per thing type (mobjinfo): spawn and see states
-MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='TROO_DIE1', xdeath='TROO_XDIE1')}
+# per thing type (mobjinfo)
+MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='TROO_DIE1', xdeath='TROO_XDIE1',
+                   health=60, painchance=200)}
+RNDTABLE = [                                        # Doom's random numbers (m_random.c), drawn per thing and tic
+    0, 8, 109, 220, 222, 241, 149, 107, 75, 248, 254, 140, 16, 66, 74, 21,
+    211, 47, 80, 242, 154, 27, 205, 128, 161, 89, 77, 36, 95, 110, 85, 48,
+    212, 140, 211, 249, 22, 79, 200, 50, 28, 188, 52, 140, 202, 120, 68, 145,
+    62, 70, 184, 190, 91, 197, 152, 224, 149, 104, 25, 178, 252, 182, 202, 182,
+    141, 197, 4, 81, 181, 242, 145, 42, 39, 227, 156, 198, 225, 193, 219, 93,
+    122, 175, 249, 0, 175, 143, 70, 239, 46, 246, 163, 53, 163, 109, 168, 135,
+    2, 235, 25, 92, 20, 145, 138, 77, 69, 166, 78, 176, 173, 212, 166, 113,
+    94, 161, 41, 50, 239, 49, 111, 164, 70, 60, 2, 37, 171, 75, 136, 156,
+    11, 56, 42, 146, 138, 229, 73, 146, 77, 61, 98, 196, 135, 106, 63, 197,
+    195, 86, 96, 203, 113, 101, 170, 247, 181, 113, 80, 250, 108, 7, 255, 237,
+    129, 226, 79, 107, 112, 166, 103, 241, 24, 223, 239, 120, 198, 58, 60, 82,
+    128, 3, 184, 66, 143, 224, 145, 224, 81, 206, 163, 45, 63, 90, 168, 114,
+    59, 33, 159, 95, 28, 139, 123, 98, 125, 196, 15, 70, 194, 253, 54, 14,
+    109, 226, 71, 17, 161, 93, 186, 87, 244, 138, 20, 52, 123, 251, 26, 36,
+    17, 46, 52, 231, 232, 76, 31, 221, 84, 37, 216, 165, 212, 106, 197, 242,
+    98, 43, 39, 175, 254, 145, 190, 84, 118, 222, 187, 136, 120, 163, 236, 249,
+]
 
 
 def _state_rows():
@@ -46,7 +69,12 @@ def _state_rows():
     return dict(nxt=nx.astype(float), frm=frm, tic=tic, act=act, nfrm=frm[nx], ntic=tic[nx], nact=act[nx])
 
 
-TABLES = {'st': _state_rows}                         # name -> fields per row (row number = index)
+def _rnd_rows():
+    r = np.array(RNDTABLE, float)
+    return dict(v=r, v3=r % 3)                       # (v3: the pistol's damage roll, P_Random() % 3)
+
+
+TABLES = {'st': _state_rows, 'rnd': _rnd_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
 QC = 100.0                                           # a constant query part keeps |q| steady (as the period tokens)
 
 
@@ -64,7 +92,9 @@ def prefix_puts(c, start):
     for tab in TABLES:
         if not in_circuit(c, tab): continue
         n, f = rows(tab); r = start + np.arange(n); start += n; k = np.arange(n, dtype=float)
-        k1, k2 = 2.0 * k, 1.0 - k ** 2                  # + 1: the winner scores i^2 + 1 > 0, above every other token
+        # + 0.5: the winner scores i^2 + 0.5 > 0, above every other token; and no key is 0 in a dimension (row 1 was,
+        # with 1 - k^2: the engine drops keys that are 0 wherever the planning frame's queries are non-zero)
+        k1, k2 = 2.0 * k, 0.5 - k ** 2
         n2 = k1 ** 2 + k2 ** 2
         out += [(r, tab + 'k1', k1), (r, tab + 'k2', k2), (r, tab + 'kpad', np.sqrt(n2.max() * 1.0001 - n2))]
         out += [(r, tab + '_' + nm, v) for nm, v in f.items()]
@@ -78,8 +108,8 @@ def ntokens(c):
 def read(c, tab, idx, who, fields=None):
     """Row idx of table tab (idx: a whole number), its fields, on the tokens where who is 1."""
     n, f = rows(tab)
-    k = np.arange(n, dtype=float); n2 = 4 * k ** 2 + (1 - k ** 2) ** 2
-    rng = dict(k1=(0.0, 2.0 * n), k2=(1.0 - n ** 2, 1.0), kpad=(0.0, float(np.sqrt(n2.max() * 1.0001))))
+    k = np.arange(n, dtype=float); n2 = 4 * k ** 2 + (0.5 - k ** 2) ** 2
+    rng = dict(k1=(0.0, 2.0 * n), k2=(0.5 - n ** 2, 0.5), kpad=(0.0, float(np.sqrt(n2.max() * 1.0001))))
     rng.update({'_' + nm: (float(v.min()), float(v.max())) for nm, v in f.items()})
     I = lambda nm: E({c.inputs[tab + nm]: 1.0}) if tab + nm in c.inputs else c.input(tab + nm, rng[nm])
     k1, k2, kp = I('k1'), I('k2'), I('kpad')
@@ -117,3 +147,23 @@ def action(c, act, name):
     """1 on the tic the named action runs."""
     k = float(ACTIONS.index(name))
     return c.cstep(act - k + 0.5, S=100) - c.cstep(act - k - 0.5, S=100)
+
+
+NSRC = 16                                            # at most this many sources onto one target per tic
+
+
+def sum_read(c, query, keys, val, src):
+    """Many sources onto one target, summed (damage: every bullet, pellet, fireball and blast that hit it this tic).
+    query: the target's one-hot (exactly 1 on its own token); keys: per target channel, 1 on a source aimed at that
+    target (0 elsewhere); val: the amount, on source tokens only (0 elsewhere); src: the source tokens' flag.
+    Attention averages, so the target also sees its own key, with the same score as every source: the read gives
+    sum / (n + 1) and, in a second channel (1 on the target only), 1 / (n + 1). The count n is a whole number, read
+    off the second by steps between 1/(k+1) and 1/(k+2); then sum = first * (n + 1). Equal scores make it exact
+    whatever the norms do (an anchor weighted 2^20 x heavier came out 1.2% off: the ratio of two weights is only as
+    exact as the scores). The best score is 50, below 104: the engine never hard-picks it (that would keep one
+    answer), and every other token scores exactly 0 (e^-50 each)."""
+    key = [c.on(src, k) + q for k, q in zip(keys, query)]
+    tgt = sum(query[1:], query[0])
+    a, b = c.attend(query, key, [val, tgt], tgt * 50.0 - 25.0, beta=50.0)
+    n1 = 1.0 + sum((c.cstep(0.5 / k + 0.5 / (k + 1) - b, S=1e4) for k in range(1, NSRC + 1)), lit(0.0))   # n + 1
+    return c.mul(a, n1)

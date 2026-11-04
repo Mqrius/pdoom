@@ -48,7 +48,8 @@ def _compile_vis(tex=False, control=False):
     # ---- the player token holds the camera (and movement's state and buttons); every later token reads it once
     isply = I('isply')
     hud = tex and control                                      # the game: status bar and weapon
-    names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else []) + (HUD if hud else [])
+    names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else []) + (HUD + list(GAME) if hud else [])
+    for n, r_ in (GAME.items() if hud else []): c.input(n, r_)
     raw = [ct.inp(c, n) for n in names]
     # (rdply: the tokens that use it; texture, period and sector tokens skip the read)
     c.shared = dict(zip(names, c.attend([lit(1.0)], [isply], raw, I('rdply') * 50.0 - 25.0, beta=1e3)))
@@ -96,9 +97,8 @@ def _compile_vis(tex=False, control=False):
             near = c.cstep(sum((c.step(c.clamp1((MWAKE - d) * 0.01), S=1e3) for d in (dxp, -dxp, dyp, -dyp)), lit(0.0)) - 3.5, S=100)
             see = float(thk.SID[thk.MOBJ[3001]['see']])
             T = thk.step(c, ismon, mst, mtics, lambda T: [(c.cstep(thk.action(c, T['act'], 'look') + near - 1.5, S=100), see)])
-            c.output('nmst', T['st']); c.output('nmtics', T['tics'])
-            c.mon = dict(chase=thk.action(c, T['act'], 'chase'))
-            tab = next(iter(MON.values()))                     # one monster type for now
+            if not control: c.output('nmst', T['st']); c.output('nmtics', T['tics'])   # (else: damage first, monster_stage)
+            c.mon = dict(chase=thk.action(c, T['act'], 'chase'), st=T['st'], tics=T['tics'])
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
             wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
             # Doom: rotation = (angle - facing + 202.5 deg) / 45, rounded down, mod 8 (0: facing the camera). Turn by
@@ -109,17 +109,14 @@ def _compile_vis(tex=False, control=False):
             bC = c.cstep(c.relu(Y) + c.relu(-Y) - c.relu(X) - c.relu(-X))
             octs = [(1, 1, 0), (1, 1, 1), (1, 0, 1), (1, 0, 0), (0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)]
             ro = [c.cstep(sum((b if want else 1.0 - b) for b, want in zip((bA, bB, bC), o)) - 2.5, S=100) for o in octs]
-            # the frame (A = 0) from the state; frames past D (attack, pain, death) have no images yet: shown as A
-            frm = T['frm']
-            fo = [c.cstep(frm - j + 0.5, S=100) - c.cstep(frm - j - 0.5, S=100) for j in range(4)]
-            fo[0] = 1.0 - fo[1] - fo[2] - fo[3]
-            oh =[(c.on(ismon, c.on(fo[j], ro[k])), tab[j][k]) for j in range(4) for k in range(8)]
-            comb = lambda fn: sum((o * float(fn(e)) for o, e in oh), lit(0.0))
-            # e: (texture id, width, height, left offset, top offset, mirrored)
-            mon_f = {17: comb(lambda e: e[0]), 20: comb(lambda e: TS / e[1]), 21: comb(lambda e: TS / e[2]),
-                     8: comb(lambda e: e[1] if e[5] else 0.0), 9: comb(lambda e: -1.0 if e[5] else 1.0)}
-            mon_dep = {'k18': comb(lambda e: e[4]), 'k19': comb(lambda e: -e[2])}
-            mon_off = (comb(lambda e: -e[3] / SC), comb(lambda e: (e[1] - e[3]) / SC))   # sprite ends: aoff, boff
+            # the image: row frame * 8 + rotation of the sprite table (spr_rows: texture id, size, offsets, mirroring
+            # as the fields below need them), the frame from the state (A = 0)
+            rot = sum((ro[k] * float(k) for k in range(1, 8)), lit(0.0))
+            g = thk.read(c, 'spr', T['frm'] * 8.0 + rot, ismon)
+            g = {k: c.on(ismon, v_) for k, v_ in g.items()}         # exactly 0 on every other token
+            mon_f = {17: g['tid'], 20: g['sw'], 21: g['sh'], 8: g['fl8'], 9: g['fl9']}
+            mon_dep = {'k18': g['k18'], 'k19': g['k19']}
+            mon_off = (g['aoff'], g['boff'])                   # sprite ends
 
         def from_sectors(own, bk, pf):
             """The side's sector-dependent fields (texdata's dep: constants and 0/1 coefficients)."""
@@ -379,8 +376,8 @@ def _compile_vis(tex=False, control=False):
             f_ = p[16:16 + NF]; inv, invc, t, uw, dl = hit(p)
             ut_k = c.mul(f_[20], uw) + HALF
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
-                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]))
-            # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP
+                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [p[0] * 256.0 + p[1] * 16.0 + p[2]])
+            # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
     c.pool(None)
@@ -494,12 +491,13 @@ def _compile_vis(tex=False, control=False):
     # never by floors)
     cs = []
     for k in range(len(ssl)):
-        po = ssl[k][7:]
+        po = ssl[k][7:7 + 2 * MAXP]
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
         cs.append(c.cstep(inpost + ssl[k][5] + nearer_than(t_stop, ssl[k][0]) - 2.5, S=100))
     sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
     spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
     sw_ = sum(sfirst, lit(0.0))                                # a sprite wins
+    if hud: c.output('shid', spk(7 + 2 * MAXP))              # which (its id; 0: none): the crosshair pixel aims the gun
     gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
     t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
@@ -517,6 +515,7 @@ def _compile_vis(tex=False, control=False):
         colour = [c.sel(opw, 0.85 * tex_w[i]) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     if control: ct.control_stage(c)
+    if hud: shot_stage(c)
     if control and tex: monster_stage(c, SR[0])
     return c.finish()
 
@@ -601,6 +600,55 @@ def monster_stage(c, mfloor):
     c.output('nmx', nx / SC); c.output('nmy', ny / SC)
     c.output('nmca', omca + c.sel(heads, fx - omca)); c.output('nmsa', omsa + c.sel(heads, fy - omsa))
     for j in range(3): c.output('dbg_mb%d' % j, bj[j])
+    # ---- damage (Doom's P_DamageMobj): the sum of what every source dealt this imp (thinker.sum_read), then health,
+    # and a jump to the pain row (P_Random() < painchance) or the death row (health <= 0), taken next tic
+    if not hasattr(c, 'shot'): c.output('nmst', c.mon['st']); c.output('nmtics', c.mon['tics']); return
+    is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
+    ost, otics, ohp = c.attend(mdq, mone, [c.mon['st'], c.mon['tics'], I('mhp')], isdec * 50.0 - 25.0, beta=1e3)
+    dsum = thk.sum_read(c, mdq, [c.shot['h'][m] for m in range(NM)], c.shot['dmg'], c.shot['who'])
+    alive = c.cstep(ohp - 0.5, S=100)
+    hit = AND(alive, c.cstep(dsum - 0.5, S=100))
+    nhp = ohp - c.sel(alive, dsum)
+    dies = AND(alive, c.cstep(0.5 - nhp, S=100))
+    mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))      # which imp: its own random draw
+    ri = I('prnd') + 1.0 + mi; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
+    roll = thk.read(c, 'rnd', ri, isdec, ['v'])['v']
+    info = thk.MOBJ[3001]
+    pain = AND(hit, 1.0 - dies, c.cstep(info['painchance'] - 0.5 - roll, S=100))
+    jump = dies + pain
+    nst = ost + c.sel(dies, thk.SID[info['death']] - ost) + c.sel(pain, thk.SID[info['pain']] - ost)
+    c.output('nmst', nst); c.output('nmtics', otics + c.sel(jump, -otics)); c.output('nmhp', nhp)
+    c.output('dbg_dsum', dsum)
+
+
+def shot_stage(c):
+    """The player's weapon (MVP: the pistol), on one shot token after the pixels. Its thinker runs Doom's pistol rows:
+    A_WeaponReady and A_ReFire start the attack rows while fire is held (and there is ammo); A_FirePistol (once per
+    shot, 4 tics after the press) spends a bullet and fires along the view: the target is whatever the crosshair
+    pixel shows (the renderer already decided that, see-through gaps included), so a hitscan shot is a pixel query.
+    Damage 5 * (P_Random() % 3 + 1). Sets c.shot: per imp a flag "this shot hit it", the damage, and the token."""
+    I = lambda n: ct.inp(c, n)
+    isshot = I('isshot')
+    AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+    OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
+    is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
+    am, fire_b = I('am'), I('bfire')
+    def jumps(T):
+        ready = OR(thk.action(c, T['act'], 'weaponready'), thk.action(c, T['act'], 'refire'))
+        return [(AND(ready, fire_b, c.cstep(am - 0.5, S=100)), float(thk.SID['PISTOL1']))]
+    T = thk.step(c, isshot, I('wst'), I('wtics'), jumps)
+    fire = thk.action(c, T['act'], 'firepistol')
+    prnd = I('prnd')
+    v3 = thk.read(c, 'rnd', prnd, isshot, ['v3'])['v3']
+    dmg = c.on(isshot, c.sel(fire, 5.0 * (v3 + 1.0)))
+    shid = c.attend([lit(1.0)], [I('iscross')], [c.outputs['shid']], isshot * 50.0 - 25.0, beta=1e3)[0]
+    spr = tex_data()[3]
+    ids = [NL + j + 1 for j, o in enumerate(spr) if 'mon' in o]           # each imp's sprite id (as the walls' digits)
+    h = [c.on(isshot, c.sel(fire, is_(shid, float(i)))) for i in ids]
+    c.shot = dict(h=h, dmg=dmg, who=isshot)
+    c.output('nwst', T['st']); c.output('nwtics', T['tics']); c.output('nam', am - fire)
+    c.output('nprnd', prnd + 1.0 - 256.0 * c.cstep(prnd - 254.5, S=100))
+    c.output('dbg_fire', fire); c.output('dbg_shid', shid)
 
 
 _cols = {}
@@ -639,6 +687,21 @@ def wall_colours():
 NPER = (-80, 80)                                            # period tokens n
 HUD = ['am', 'hp', 'ap']                                    # ammo, health, armour: player state, in the bar's order
 HUD0 = (50.0, 100.0, 0.0)                                   # Doom's start (until pickups and damage change them)
+# the player's game state besides movement: the weapon's thinker (state row, tics), the random index (counts tics,
+# 0..255: every draw is RNDTABLE at it plus a fixed offset per use), the fire button
+GAME = dict(wst=(0.0, 40.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), bfire=[0.0, 1.0])
+def spr_rows():
+    """The sprite table (thinker.TABLES['spr']): row frame * 8 + rotation of the (one) monster type: e = (texture id,
+    width, height, left offset, top offset, mirrored) as the sprite's fields."""
+    tab = next(iter(tex_data()[9].values())); E_ = [e for row in tab for e in row]
+    col = lambda fn: np.array([float(fn(e)) for e in E_])
+    return dict(tid=col(lambda e: e[0]), sw=col(lambda e: TS / e[1]), sh=col(lambda e: TS / e[2]),
+                fl8=col(lambda e: e[1] if e[5] else 0.0), fl9=col(lambda e: -1.0 if e[5] else 1.0),
+                k18=col(lambda e: e[4]), k19=col(lambda e: -e[2]), aoff=col(lambda e: -e[3] / SC),
+                boff=col(lambda e: (e[1] - e[3]) / SC))
+thk.TABLES['spr'] = spr_rows
+
+
 _tex = {}
 def tex_data():
     if 'v' not in _tex:
@@ -665,6 +728,8 @@ def layout(c):
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
         o['n'] = o['final'] + 1
+        if 'isshot' in c.inputs:                              # the shot (after the pixels: it reads the crosshair's)
+            o['shot'] = o['n']; o['n'] += 1
         if 'mdq0' in c.inputs:                                # monsters' decision tokens
             o['mdec'] = o['n']; o['n'] += sum('mon' in t for t in tex_data()[3])
     # the prefix (periods, texture tokens) is cached by the engine (prefix_inputs, engine()): positions count from the
@@ -831,6 +896,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             vals['ismon'][mr] = 1.0; vals['mca'][mr], vals['msa'][mr] = np.cos(ang_), np.sin(ang_)
             # Doom's spawn: the spawn state, its tics drawn 1..10 (P_SpawnMapThing); here a fixed stagger
             vals['mst'][mr] = thk.SID[thk.MOBJ[3001]['spawn']]; vals['mtics'][mr] = 1 + (np.arange(len(mr)) * 3) % 10
+            if 'mhp' in vals: vals['mhp'][mr] = thk.MOBJ[3001]['health']
             if 'mdq0' in vals:
                 for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0; vals['mdq%d' % m_][lay['mdec'] + m_] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
@@ -868,6 +934,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         import texdata as td
         ui = tex_data()[7]; HV = int(round(HT * 168 / 200))
         for k, val in zip(HUD, hud): vals[k][pl] = val
+        vals['wst'][pl], vals['wtics'][pl] = thk.SID['PISTOL'], 1.0          # the pistol, ready; random index 0
+        vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
+        vals['isshot'][lay['shot']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)

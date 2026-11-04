@@ -567,9 +567,9 @@ speed or practicality):
 | lookup by id | have | Doom's state tables (sprite, tics, action, next), sectors, random numbers |
 | state machine (thinker step) | **have** (`exp/thinker.py`) | monsters, weapon, missiles; doors, lifts, lights (same machine, other tables) |
 | box against lines | have (player, imps) | movement, pickups, crushing |
-| ray against lines and things, nearest hit | pieces (slide traces, peel) | hitscan, sight, use (doors) |
+| ray against lines and things, nearest hit | hitscan **= the crosshair pixel** (have); sight, use: to do | hitscan, sight, use (doors) |
 | things against the player | missing | pickups, melee, contact |
-| many sources onto one target (sum/count) | missing | damage, sound alerts |
+| many sources onto one target (sum/count) | **have** (`thinker.sum_read`) | damage, sound alerts |
 | per-sector state machines | = the thinker step on sector tokens | doors, lifts, flickering lights |
 Then features are mostly data: health and damage, shooting, fireballs, pickups, HUD numbers and face, weapon
 animation (the same state-machine primitive), doors, lifts, lights.
@@ -920,8 +920,45 @@ below the hard-pick rule).
 - Checked: `imp_test.py 40 25 16`: 48 tics from spawn (wake on the 2nd look, walk cycle twice) match the Python
   reference exactly (raw outputs whole to 4 decimals); `imp_walk.py 40 25 16 30`: steps of 8 every 3rd tic.
   (imp_walk printed its result, then hung on exit once: kill the tree.)
-- Next: the pistol ray, the damage sum, the imp's pain and death rows (needs frames E-U as textures: the
-  see-through id space must grow past 256, see the 3-digit plan above).
+- (Live play, owner: the imp follows at a normal pace. Once fell through the floor, not reproduced: unrelated?
+  Watch for it.)
+
+### Shooting: gameplay primitives step 2 (2026-11-04)
+Hold fire (left mouse or Ctrl in `play_live.py`): the pistol fires every 15 tics, each shot costs a bullet (the
+status bar's ammo counts down), rolls Doom's damage 5/10/15, and the imp flinches (pain rows, P_Random < 200),
+dies on its health reaching 0 (death rows I-M, then a corpse), and ignores shots into its corpse.
+- **The gun is a thinker** on a new **shot token** (after the pixels, before the imps' decision tokens): Doom's
+  pistol rows (PISTOL..PISTOL4, info.c) in the same state table; A_WeaponReady / A_ReFire jump to PISTOL1 while fire
+  is held and ammo >= 1; A_FirePistol fires. Player inputs `wst wtics prnd bfire` (`GAME`), copied back from the
+  shot token's `nwst nwtics nam nprnd`.
+- **Hitscan = the crosshair pixel.** The sprite list now carries each entry's id; every pixel outputs `shid`, the
+  id of the sprite it shows (0: none); the shot token reads it from the one pixel flagged `iscross` (view centre,
+  row 84 of 200). So the bullet hits exactly what is drawn there, see-through gaps and grates included, and passes
+  over a fallen corpse. No vertical autoaim yet (Doom aims up and down at targets; ours needs the imp on the
+  crosshair row); no spread on refire.
+- **Random numbers:** Doom's own 256-entry table (from id's m_random.c) as a table; `prnd` counts tics 0..255; each
+  use reads at `prnd + a fixed offset` (the shot: +0, imp m's pain roll: +1+m). Precomputed columns (`v3 = v % 3`)
+  stand in for arithmetic on the draw.
+- **Damage sum (`thinker.sum_read`), equal weights + a count:** sources and the target's own key score the same, so
+  the read is sum/(n+1) and, in a second channel, 1/(n+1); n is read off by steps (up to `NSRC` = 16 sources a tic),
+  sum = first * (n+1). Exact whatever the norms do. **The anchor version failed:** an anchor 2^20 x heavier gave
+  10.12 for 10 (1.2% high): a weight ratio is only as exact as the score scale, which norms shift slightly. Scores
+  stay at 50 (< 104): never hard-picked.
+- **Decision tokens** now own the imp's state: they read its thinker step, health `mhp`, the damage sum and a pain
+  roll, and output `nmst nmtics nmhp` (pain or death: a jump taken next tic).
+- **Sprite table:** the monster's image is a table read at row frame * 8 + rotation (`spr_rows`: texture id, size,
+  offsets, mirroring) instead of 32 hard-wired combinations; frames A-M are textures now (249 of 256 ids; gib frames
+  N-U wait for 3-digit ids).
+- **Bug found on the way (engine):** the probe decides which prefix keys a head can ever see: those non-zero in a
+  dimension some probe query uses. Table key `1 - k^2` is 0 at row 1, so with every probe query at row 0 (the gun)
+  row 1 was dropped for good and the gun stuck there. Now `0.5 - k^2` (never 0). Watch for this with any prefix
+  table whose probe queries all sit at one index.
+- Checked: `shoot_test.py 40 25 16 120`: 120 tics vs a Python reference (weapon rows, ammo, random index, damage,
+  health, pain/death jumps), all match; damage exact. `exp/shoot_test.png`: walk, pain, fall, corpse.
+  `play_live.py 160 100 16 imp` runs headless. (Scripts hang on exit, even with os._exit: kill the tree by PID.)
+- Not yet: weapon animation and muzzle flash (the gun's screen rectangle is static per pixel), sound, vertical
+  autoaim, imps shooting back (A_TroopAttack, fireballs: a moving thinker + box against things), the player's
+  health and face.
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what

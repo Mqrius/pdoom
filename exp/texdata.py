@@ -35,6 +35,7 @@ MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SA
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
 # now: every walk frame and rotation of one type is 20 textures, and texture ids are two base-16 digits (< 256).
 MONTYPES = {3001: 'TROO'}
+MONFRAMES = 'ABCDEFGHIJKLM'                      # frames with images (the gib frames N-U: later, past 256 ids)
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
 
@@ -170,15 +171,17 @@ def build(lv, mp, ml, monsters=False):
         g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g)
         if d_ == 0: ui['dig0'] = i_
     ui['wpn'] = tid('PISGA0', 'sprite'); seen.add(ui['wpn']); ui['woff'] = w.patch_offsets('PISGA0')
-    # ---- monsters: per type, a table [walk frame A-D][rotation 1-8] = (texture id, width, height, left offset, top
-    # offset, mirrored). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8 mirrored.
+    # ---- monsters: per type, a table [frame A-M][rotation 1-8] = (texture id, width, height, left offset, top
+    # offset, mirrored). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8 mirrored;
+    # rotation 0 (TROOI0: the death frames) is one image for every angle. A-D walk, E-G attack, H pain, I-M death.
     mon = {}
     for mt, pre in MONTYPES.items():
         tab = []
-        for f in 'ABCD':
+        for f in MONFRAMES:
             row = []
             for r in range(1, 9):
-                if pre + f + str(r) in w.idx: lump, flip = pre + f + str(r), False
+                if pre + f + '0' in w.idx: lump, flip = pre + f + '0', False
+                elif pre + f + str(r) in w.idx: lump, flip = pre + f + str(r), False
                 else:
                     lump, flip = next((nm, nm[7] == str(r)) for nm in w.idx if len(nm) == 8 and nm[:5] == pre + f and
                                       (nm[5] == str(r) or (nm[6] == f and nm[7] == str(r))))

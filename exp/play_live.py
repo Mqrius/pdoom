@@ -1,5 +1,6 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
 play_live.py [W H K] [imp]   (default 160 100 16; imp: an imp stands in front of the start, awake)
+Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
 note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
 exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
@@ -26,20 +27,27 @@ c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
-MOUT = ['nmst', 'nmtics', 'nmx', 'nmy', 'nmca', 'nmsa']    # monsters: state row, tics left (their tokens), position, facing
-OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()] + \
-     [next(iter(c.outputs[k])) for k in MOUT]
+GUN = dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd')   # player input <- the shot token's output
+MON = dict(mst='nmst', mtics='nmtics', mhp='nmhp')          # each imp's thinker and health <- its decision token
+MPOS = ['nmx', 'nmy', 'nmca', 'nmsa']                       # (and its position and facing)
+ONAMES = ['r', 'g', 'b'] + list(NEXT.values()) + list(GUN.values()) + list(MON.values()) + MPOS
+OC = [0] + [next(iter(c.outputs[k])) for k in ONAMES]
+col = {k: j + 1 for j, k in enumerate(ONAMES)}              # output name -> column of eng(x, OC)
+cols = lambda names: [col[k] for k in names]
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
+sh = lay['shot']
 drows = torch.arange(lay['mdec'], lay['mdec'] + len(mrows), device='cuda')   # (their decision tokens)
-eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist() + drows.tolist(), OC)
+eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final'], sh] + mrows.tolist() + drows.tolist(), OC)
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}
 import thinker as th
 if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
+gidx = torch.tensor([c.inputs[k] for k in GUN], device='cuda'); midx = torch.tensor([c.inputs[k] for k in MON], device='cuda')
+bfire = c.inputs['bfire']
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 
 log('opening the window'); S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
@@ -109,16 +117,17 @@ while running:
     if pygame.mouse.get_focused(): pygame.mouse.set_pos(centre)
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
+    x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
-    nxt = o[lay['final'], 4:-6] * sc[lay['final']]
+    nxt = o[lay['final'], cols(NEXT.values())] * sc[lay['final']]
     nxt[-1] = torch.round(nxt[-1])                             # pth: a whole number of tics (as play_net)
     x[pl, sidx] = nxt.to(x.dtype)                              # the next state, copied back
-    x[mrows, mst] = torch.round(o[mrows, -6] * sc[mrows]).to(x.dtype)       # the thinkers' next state and tics
-    x[mrows, mtics] = torch.round(o[mrows, -5] * sc[mrows]).to(x.dtype)
-    d = o[drows, -4:] * sc[drows, None]                        # each imp's next position and facing
+    x[pl, gidx] = torch.round(o[sh, cols(GUN.values())] * sc[sh]).to(x.dtype)   # the gun, ammo, random index
+    x[mrows[:, None], midx[None, :]] = torch.round(o[drows][:, cols(MON.values())] * sc[drows, None]).to(x.dtype)   # thinkers, health
+    d = o[drows][:, cols(MPOS)] * sc[drows, None]              # each imp's next position and facing
     for k, v in (('ax', d[:, 0]), ('bx', d[:, 0]), ('ay', d[:, 1]), ('by', d[:, 1]), ('cwx', -d[:, 0]), ('cwy', -d[:, 1]),
                  ('mca', d[:, 2]), ('msa', d[:, 3])): x[mrows, mch[k]] = v.to(x.dtype)
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
