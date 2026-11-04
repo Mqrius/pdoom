@@ -28,6 +28,9 @@ SPRITES = {
 }
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
+# Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
+# now: every walk frame and rotation of one type is 20 textures, and texture ids are two base-16 digits (< 256).
+MONTYPES = {3001: 'TROO'}
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
 
@@ -163,6 +166,31 @@ def build(lv, mp, ml, monsters=False):
         g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g)
         if d_ == 0: ui['dig0'] = i_
     ui['wpn'] = tid('PISGA0', 'sprite'); seen.add(ui['wpn']); ui['woff'] = w.patch_offsets('PISGA0')
+    # ---- monsters: per type, a table [walk frame A-D][rotation 1-8] = (texture id, width, height, left offset, top
+    # offset, mirrored). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8 mirrored.
+    mon = {}
+    for mt, pre in MONTYPES.items():
+        tab = []
+        for f in 'ABCD':
+            row = []
+            for r in range(1, 9):
+                if pre + f + str(r) in w.idx: lump, flip = pre + f + str(r), False
+                else:
+                    lump, flip = next((nm, nm[7] == str(r)) for nm in w.idx if len(nm) == 8 and nm[:5] == pre + f and
+                                      (nm[5] == str(r) or (nm[6] == f and nm[7] == str(r))))
+                sw, sh, lo, to = w.patch_offsets(lump); t_ = tid(lump, 'sprite'); seen.add(t_)
+                row.append((t_, sw, sh, lo, to, flip))
+            tab.append(row)
+        mon[mt] = tab
+    for (x, y, a_, t, fl) in mp['T']:
+        if t not in MONTYPES or not fl & SKILL or fl & 16: continue
+        sec = lv.sector_at(x, y); sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
+        st = mon[t][0][0][0]
+        dep = {k: 0.0 for k in DEP}; dep['g12'] = 1.0; dep['af18'] = 1.0   # top and height come from the network
+        f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 0.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
+              sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        spr.append(dict(x=x, y=y, t=t, aoff=0.0, boff=0.0, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid,
+                        mon=t, ang=float(a_)))
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = np.stack(imgs)                                    # T, rows, cols, rgba
@@ -178,4 +206,4 @@ def build(lv, mp, ml, monsters=False):
             st, en = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
             assert len(st) <= MAXP, (names[t], col, len(st))
             posts[t, col, :len(st), 0] = (st - 0.01) * hs; posts[t, col, :len(st), 1] = (en - 0.01) * hs
-    return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts
+    return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts, mon

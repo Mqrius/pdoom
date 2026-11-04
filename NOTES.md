@@ -307,7 +307,21 @@ Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` 
    a few us each, even in graphs), plus the main fetch (19), the list read with post tests (16), start() (16: copy
    + nonzero). Next levers, both structural: fewer layers (compiler fusion of op chains) and fused kernels
    (hiprtc, as in the ROCm notes) for the sparse MLP; then prefix caching of the static tokens.
-4. Monsters: state tokens, 8 rotations, walking.
+4. **Monsters as state tokens (4a DONE: rotations and walk animation; not moving yet).**
+   - Decision (for review): **imps only** (`texdata.MONTYPES`). One type's walk frames x rotations is 20 textures
+     (Doom stores rotation pairs as one lump, e.g. TROOA2A8: 2 as is, 8 mirrored); we are at 224 of the 256 that
+     two base-16 digits allow. More types need 3-digit texture ids (one-hots in `onehots()`, the texture keys).
+   - The 10 E1M1 imps are sprite tokens with `ismon`, a facing (`mca`, `msa`) and a tic counter `mtic`. The network
+     picks Doom's rotation image, `(angle to the camera - facing + 202.5 deg) / 45` (three sign tests after a fixed
+     turn), and the walk frame (A A B B C C D D, 3 tics each, from `mtic`); the image's texture id, size, offsets
+     and mirroring come from texdata's table as sums of one-hots (gated by `ismon`, exact 0 elsewhere). Mirroring is
+     u = width - along. Output `nmtic` is the next counter; the host copies it back (`play_live.py`, `IMP=1` puts an
+     imp in front of the start). `exp/imp_test.py`: 8 facings and the 4 frames (`exp/imp_test.png`); rotation 8
+     checked by hand against Doom's formula.
+   - Not yet: walking (needs the mover stage with collision: Monsters step 2 design above), the player walks
+     through imps (not in `move_ref.SOLID`), other monster types, attacks.
+   - 58 layers, ~165 ms a frame with graphs. Snap vs `sl`: ~220 tie pixels a view (the hidden size changed, so fp
+     rounding everywhere did; same pictures by eye).
 
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP
 DONE 2026-11-04, see Architecture) + one mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->

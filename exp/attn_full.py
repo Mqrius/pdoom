@@ -18,7 +18,7 @@ from wad import Wad
 from world import Level
 from scene import camera_inputs
 from truth25 import MapLines, BIG
-from texdata import NF, MAXP
+from texdata import NF, MAXP, TS
 import control as ct
 
 SC = 4096.0
@@ -72,10 +72,38 @@ def compile_vis(tex=False, control=False):
         ex, ey = I('ex'), I('ey')                              # unit direction A -> B
         sR = [I('sR%d' % i) for i in range(NF)]; sL = [I('sL%d' % i) for i in range(NF)]   # texture alignment per side
         SKY = float(tex_data()[6])
+        # ---- monsters (state tokens): Doom's rotation image (from the angle between the monster's facing and the line
+        # from the camera) and the walk frame (from its tic counter) pick the sprite image; its texture id, size,
+        # offsets and mirroring come from texdata's table. Monster tokens carry zeros where these go, so the image
+        # fields below are added on; every other token's are exactly 0 (gated by ismon).
+        ismon, mca, msa, mtic = I('ismon'), I('mca'), I('msa'), I('mtic')
+        MON = tex_data()[9]; mon_f, mon_dep, mon_off = {}, {}, (lit(0.0), lit(0.0))
+        if MON:
+            tab = next(iter(MON.values()))                     # one monster type for now
+            dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
+            wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
+            # Doom: rotation = (angle - facing + 202.5 deg) / 45, rounded down, mod 8 (0: facing the camera). Turn by
+            # 202.5 deg (constants) and read the octant from three signs: y >= 0, x >= 0, |y| >= |x|.
+            cr, sr_ = np.cos(np.radians(202.5)), np.sin(np.radians(202.5))
+            X, Y = cr * wx - sr_ * wy, sr_ * wx + cr * wy
+            bA, bB = c.cstep(Y), c.cstep(X)
+            bC = c.cstep(c.relu(Y) + c.relu(-Y) - c.relu(X) - c.relu(-X))
+            octs = [(1, 1, 0), (1, 1, 1), (1, 0, 1), (1, 0, 0), (0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)]
+            ro = [c.cstep(sum((b if want else 1.0 - b) for b, want in zip((bA, bB, bC), o)) - 2.5, S=100) for o in octs]
+            # walk frames A A B B C C D D, 3 tics each (Doom's chase states): mtic counts 0..23
+            fo = [c.cstep(mtic - 6.0 * j + 0.5, S=100) - c.cstep(mtic - 6.0 * j - 5.5, S=100) for j in range(4)]
+            c.output('nmtic', mtic + 1.0 - 24.0 * c.cstep(mtic - 22.5, S=100))   # the next state, copied back by the host
+            oh = [(c.on(ismon, c.on(fo[j], ro[k])), tab[j][k]) for j in range(4) for k in range(8)]
+            comb = lambda fn: sum((o * float(fn(e)) for o, e in oh), lit(0.0))
+            # e: (texture id, width, height, left offset, top offset, mirrored)
+            mon_f = {17: comb(lambda e: e[0]), 20: comb(lambda e: TS / e[1]), 21: comb(lambda e: TS / e[2]),
+                     8: comb(lambda e: e[1] if e[5] else 0.0), 9: comb(lambda e: -1.0 if e[5] else 1.0)}
+            mon_dep = {'k18': comb(lambda e: e[4]), 'k19': comb(lambda e: -e[2])}
+            mon_off = (comb(lambda e: -e[3] / SC), comb(lambda e: (e[1] - e[3]) / SC))   # sprite ends: aoff, boff
 
         def from_sectors(own, bk, pf):
             """The side's sector-dependent fields (texdata's dep: constants and 0/1 coefficients)."""
-            D = lambda k: I(pf + k); on = c.on
+            D = lambda k: I(pf + k) + mon_dep.get(k, 0.0); on = c.on
             f_, c_, lev, ft, ct_ = own; bf, bc = bk
             out = {1: D('k1') + on(D('a1'), f_) + on(D('b1'), c_) + on(D('d1'), bf),      # texture pegging
                    5: D('k5') + on(D('a5'), f_) + on(D('b5'), c_) + on(D('e5'), bc), 10: ft, 11: ct_}
@@ -89,9 +117,10 @@ def compile_vis(tex=False, control=False):
             return out
         for i, v_ in from_sectors(SR, SL[:2], 'dR').items(): sR[i] = v_
         for i, v_ in from_sectors(SL, SR[:2], 'dL').items(): sL[i] = v_
+        for i, v_ in mon_f.items(): sR[i] = sR[i] + v_; sL[i] = sL[i] + v_
         # A sprite turns with the camera: its ends are T + offset * (screen right), screen right = (sin, -cos), and
         # its normal points back at the camera. Walls have all of these coefficients zero.
-        spr, aoff, boff, cwx, cwy = I('spr'), I('aoff'), I('boff'), I('cwx'), I('cwy')
+        spr, aoff, boff, cwx, cwy = I('spr'), I('aoff') + mon_off[0], I('boff') + mon_off[1], I('cwx'), I('cwy')
         ax, ay = ax + c.mul(sa, aoff), ay - c.mul(ca, aoff); bx, by = bx + c.mul(sa, boff), by - c.mul(ca, boff)
         nx, ny = nx - c.mul(ca, spr), ny - c.mul(sa, spr)
         cw = cw + c.mul(ca, cwx) + c.mul(sa, cwy)
@@ -522,6 +551,11 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         TP = np.array([[o['x'], o['y']] for o in spr], float).reshape(-1, 2) / SC
         vals['ax'][sp], vals['ay'][sp] = TP[:, 0], TP[:, 1]; vals['bx'][sp], vals['by'][sp] = TP[:, 0], TP[:, 1]
         vals['aoff'][sp] = [o['aoff'] / SC for o in spr]; vals['boff'][sp] = [o['boff'] / SC for o in spr]
+        mrow = np.array(['mon' in o for o in spr], bool)        # monsters: facing, and the walk cycle staggered
+        if mrow.any():
+            mr = np.arange(w0 + NL, w0 + NW)[mrow]; ang_ = np.radians([o['ang'] for o in spr if 'mon' in o])
+            vals['ismon'][mr] = 1.0; vals['mca'][mr], vals['msa'][mr] = np.cos(ang_), np.sin(ang_)
+            vals['mtic'][mr] = (np.arange(len(mr)) * 5) % 24
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]

@@ -1,9 +1,9 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K]   (default 160 100 16)
+play_live.py [W H K]   (default 160 100 16; IMP=1: an imp in front of the start)
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
 shows its pixels, and copies the final token's next-state outputs back into the player token (it computes nothing).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
-import sys, time, numpy as np, torch, pygame
+import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 W_, H_, K_ = (sys.argv[1:4] if len(sys.argv) > 3 else ['160', '100', '16'])
 sys.argv = [sys.argv[0], W_, H_, K_]
@@ -12,16 +12,22 @@ from engine import Engine
 from compiler import B as BALL
 
 SENS = 0.004                                                # radians of turn per pixel of mouse movement
+if os.environ.get('IMP'):                                   # IMP=1: an imp stands in front of the start
+    spr = af.tex_data()[3]; i_ = next(j for j, o in enumerate(spr) if 'mon' in o); S_ = af.lv.m['S']
+    spr[i_]['x'], spr[i_]['y'] = -300.0, 256.0; sec_ = af.lv.sector_at(-300.0, 256.0)
+    spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
 print('compiling (about a minute)...', flush=True)
 c = af.compile_vis(tex=True, control=True)
 model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output
-OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()]
+OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + [next(iter(c.outputs[v])) for v in NEXT.values()] + \
+     [next(iter(c.outputs['nmtic']))]                       # monsters: their walk cycle, also copied back
 P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
 x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
-eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']], OC)
+mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mtic = c.inputs['mtic']
+eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.tolist(), OC)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
@@ -46,9 +52,10 @@ while running:
     o = eng(x, OC)
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
-    nxt = o[lay['final'], 4:] * sc[lay['final']]
+    nxt = o[lay['final'], 4:-1] * sc[lay['final']]
     nxt[-1] = torch.round(nxt[-1])                             # pth: a whole number of tics (as play_net)
     x[pl, sidx] = nxt.to(x.dtype)                              # the next state, copied back
+    x[mrows, mtic] = torch.round(o[mrows, -1] * sc[mrows]).to(x.dtype)
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
     surf = pygame.surfarray.make_surface(a.transpose(1, 0, 2))
     screen.blit(pygame.transform.scale(surf, size), (0, 0)); pygame.display.flip()
