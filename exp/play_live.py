@@ -102,12 +102,17 @@ def inspect(a):
 
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
+paused = False
 while running:
     nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE): running = False
         if ev.type == pygame.KEYDOWN and ev.key == pygame.K_TAB and a is not None:
             running = inspect(a) and running; t_last = time.time()
+    if not pygame.key.get_focused() and not MAXF:              # no focus: the game pauses (no tics)
+        paused = True; pygame.time.wait(50); t_last = time.time(); continue
+    if paused:                                                 # back: from the centre, so the mouse does not jump the view
+        paused = False; pygame.mouse.set_pos(centre); pygame.event.clear(); t_last = time.time(); continue
     k = pygame.key.get_pressed()
     fwd = int(k[pygame.K_w] or k[pygame.K_UP]) - int(k[pygame.K_s] or k[pygame.K_DOWN])
     side = int(k[pygame.K_d]) - int(k[pygame.K_a])
