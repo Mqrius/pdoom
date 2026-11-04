@@ -144,6 +144,7 @@ def _compile_vis(tex=False, control=False):
     checkS = [I('chks%d' % j) for j in range(NW - NL)]          # the same for the sprite list
 
     # ================= wall program (per frame)
+    c.pool('walls')                                            # (channel reuse within this stage: compiler.pool)
     rAx, rAy, rBx, rBy = ax - px, ay - py, bx - px, by - py
     pA = c.mul(rAx, sa) - c.mul(rAy, ca); qA = c.mul(rAx, ca) + c.mul(rAy, sa)   # cross(A - P, d_u) = pA + u qA
     pB = c.mul(rBx, sa) - c.mul(rBy, ca); qB = c.mul(rBx, ca) + c.mul(rBy, sa)
@@ -296,6 +297,7 @@ def _compile_vis(tex=False, control=False):
             return texel
 
     # ================= columns: peel the nearest unlisted wall, K times
+    c.pool('cols')
     def peel(n, key_, chk, ones):
         """n entries, nearest first: each attend takes the nearest unlisted token covering this column."""
         outs = []
@@ -369,6 +371,7 @@ def _compile_vis(tex=False, control=False):
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
+    c.pool(None)
     colkey = [therm[x] - therm[x + 1] if x + 1 < W else therm[x] for x in range(W)]
     got = c.attend(xone, colkey, [z for sl in slots + sslots for z in sl], ispix * 50.0 - 25.0, beta=1e3)
     NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0
@@ -704,7 +707,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS')        # (the imp: its position is part of the key)
+ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):

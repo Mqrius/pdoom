@@ -16,6 +16,7 @@ import torch.nn.functional as F
 B = 2.0 ** 44
 K = 20.0  # offset for the analog multiplier
 CONST = 1 / B
+REUSE = __import__('os').environ.get('REUSE', '1') != '0'   # channel reuse in finish() (REUSE=0: one channel per value)
 
 
 class E(dict):
@@ -81,7 +82,16 @@ class Circuit:
             for k in e: s.rd[k] = max(s.rd.get(k, 0), layer)
 
     def new(s, layer):
-        c = s.n; s.n += 1; s.level[c] = layer; s.op[c] = _origin(); return c
+        c = s.n; s.n += 1; s.level[c] = layer; s.op[c] = _origin()
+        if getattr(s, 'cur_pool', None): s.pool_of[c] = s.cur_pool
+        return c
+
+    def pool(s, name=None):
+        """Channels made from here on belong to reuse pool `name` (None: no pool). finish() hands a dead channel only to a
+        later value of the same pool: a pool is a stage that runs on one kind of token, few of them (the wall program,
+        the columns), so the clear runs there and pulls in nothing new (pixels: 64000 clears per channel, too dear)."""
+        if not hasattr(s, 'pool_of'): s.pool_of = {}
+        s.cur_pool = name
 
     def mul(s, a, b):
         a, b = lit(a), lit(b)
@@ -226,6 +236,7 @@ class Circuit:
                 s._unit(lit(K), e, {c: 1.0 / (K * 0.99999999794)}, layer)
                 s.outputs[nm] = E({c: 1.0})
         s.L = max(list(s.units) + [r['layer'] for r in s.reads] + [a['layer'] for a in s.attns] + [1])
+        if REUSE: s._reuse()
         s.H, s.NBAL = _hidden(s.n)
         s.M = max(len(u) for u in s.units.values())
         s.rms_ref = B * math.sqrt(s.NBAL / s.H)                # the norm's scale, exactly B / 2^j: normed x = x
@@ -239,6 +250,65 @@ class Circuit:
             mk = lambda t, sh: torch.sparse_coo_tensor([t[0], t[1]], t[2], sh, dtype=torch.float32).coalesce().to_sparse_csr()
             s.mats[L] = (mk(g, (len(us), s.H)), mk(u, (len(us), s.H)), mk(d, (s.H, len(us))))
         return s
+
+    def _reuse(s):
+        """Channel reuse: a temporary's channel is handed to a later value once nothing reads it any more. The residual
+        stream keeps whatever a channel holds, so the old value is first cleared by one unit that adds its exact
+        negative: gate 64, up the value, down -1/64; with the power-of-two ballast every product is exact in fp32
+        (sigmoid(64) is 1, the norm scale and all weights are powers of two), so x + (-x) is exactly 0. Inputs,
+        outputs and the ballast keep their own channels. Afterwards channel ids are physical: c.op / c.level / c.spec
+        describe the last value in a channel (ranges.py and other per-value tools: REUSE=0)."""
+        fixed = {0} | set(s.inputs.values()) | {k for e in s.outputs.values() for k in e}
+        for r in s.reads: fixed |= set(r['chans'])
+        mw, aw = {}, {}                                    # last MLP write, last attention write
+        for L, us in s.units.items():
+            for _, _, out in us:
+                for k in out: mw[k] = max(mw.get(k, 0), L)
+        for a in s.attns:
+            for k in a['chans']: aw[k] = max(aw.get(k, 0), a['layer'])
+        first = {}                                         # first write (a running total is written more than once)
+        for L, us in s.units.items():
+            for _, _, out in us:
+                for k in out: first[k] = min(first.get(k, L), L)
+        for a in s.attns:
+            for k in a['chans']: first[k] = min(first.get(k, a['layer']), a['layer'])
+        pools = getattr(s, 'pool_of', {})
+        temps = sorted((k for k in range(s.n) if k not in fixed and k in first and k in pools), key=lambda k: (first[k], k))
+        # a channel is clear for the next value after the MLP of layer `clear` (attention writes and every read are done
+        # by then); the next value's first write must come after it
+        clear = {k: max(s.rd.get(k, 0), aw.get(k, 0), mw.get(k, 0) + 1) for k in temps}
+        import heapq
+        phys = {k: i for i, k in enumerate(sorted(fixed))}         # fixed channels first, packed (0 stays the ballast)
+        nxt = 0; free = {}                                         # per pool: (clear layer, physical channel, occupant)
+        used = set(phys.values())
+        def fresh():
+            nonlocal nxt
+            while nxt in used: nxt += 1
+            used.add(nxt); return nxt
+        clears = []
+        for k in temps:
+            f_ = free.setdefault(pools[k], [])
+            if f_ and f_[0][0] < first[k]:
+                cl, p, old = heapq.heappop(f_); clears.append((cl, old)); phys[k] = p
+            else: phys[k] = fresh()
+            heapq.heappush(f_, (clear[k], phys[k], k))
+        for k in range(s.n):                               # never written (unused allocations): their own channel
+            if k not in phys: phys[k] = fresh()
+        for cl, old in clears:                             # the exact clear, in the old value's ids (remapped below)
+            s._unit(E({0: 64.0 * CONST}), E({old: 1.0}), {old: -1.0 / 64.0}, cl)
+        m = lambda e: E({phys[k]: v for k, v in e.items()})
+        md = lambda d: {phys[k]: v for k, v in d.items()}
+        s.units = {L: [(m(g), m(u), md(o)) for g, u, o in us] for L, us in s.units.items()}
+        for a in s.attns:
+            a.update(query=[m(e) for e in a['query']], key=[m(e) for e in a['key']], value=[m(e) for e in a['value']],
+                     gate=m(a['gate']), chans=[phys[k] for k in a['chans']])
+        for r in s.reads: r.update(query=[m(e) for e in r['query']], gate=m(r['gate']), chans=[phys[k] for k in r['chans']])
+        s.inputs = {nm: phys[k] for nm, k in s.inputs.items()}
+        s.outputs = {nm: m(e) for nm, e in s.outputs.items()}
+        s.level = {phys[k]: v for k, v in s.level.items()}; s.op = {phys[k]: v for k, v in s.op.items()}
+        s.rd = {phys[k]: v for k, v in s.rd.items()}
+        s.reuse_info = (s.n, max(phys.values()) + 1, len(clears))
+        s.n = max(phys.values()) + 1
 
     def nnz(s):
         return sum(sum(m.values().numel() for m in t) for t in s.mats.values())

@@ -859,6 +859,24 @@ wall/floor edges (id 114.5: an unrelated third texture).
   step edge (line 553) drew a dotted stripe at one pose; a black band at a floor/wall boundary (owner: hunt later);
   optional texture filtering (owner's idea: the row ladder with a ramp one texel wide is vertical filtering for free).
 
+### Channel reuse (2026-11-04)
+- Liveness at 320 wide, K 16: 15981 channels, of which ~4250 fixed (inputs, outputs, ballast) and at most ~3100
+  temporaries alive at once: with full reuse ~7400 would do.
+- `compiler._reuse` (in finish, `REUSE=0` off): a dead temporary's channel goes to a later value after an exact clear
+  (one unit: gate 64, up the value, down -1/64; all powers of two with the ballast, so x + (-x) is exactly 0).
+  Fixed channels are packed first. `exp/reuse_test.py`: REUSE=1 vs 0 give the same frames (state exact).
+- Unrestricted reuse halved the width (160x100: 13901 -> 6709 channels, hidden 8192) but made frames 2.5-3x slower:
+  7192 clears, many on the 64000 pixel tokens, and a clear makes the old value's whole chain run wherever the new value
+  is needed. So reuse is per **pool**: `c.pool(name)` marks a stage on one kind of few tokens (the wall program, the
+  columns); a channel only passes within its pool. 320 x 200, K 16: 15981 -> 13148 channels, same speed (52 ms); K 24:
+  18101 -> 14511, fits 16384.
+- **K 24 at full res costs 117 ms** (K 16: 52): every pixel tests every slot of its column (layer 49 alone 37 ms,
+  94M token-units). The extra peel layers are cheap. The fix is per-column spans: each column works out which screen
+  rows each slot covers, and a pixel finds its slot by one hard lookup (the column/run idea): pixel cost independent
+  of K. Until then: K 16 at full res, K up to 24 at 160x100.
+- Probe speed: at 128 textures the probe frame takes ~100 s at full res (64000 pixels scored against 578k texture
+  tokens, unpruned); the cache skips it on later starts.
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):
