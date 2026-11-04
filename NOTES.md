@@ -1036,6 +1036,29 @@ dies on its health reaching 0 (death rows I-M, then a corpse), and ignores shots
 - Checked: imp_test 48 tics (its imp now sees the player: msee is not copied back there), shoot_test 120 tics,
   play_live 160x100 headless 60 frames.
 
+### Full res fell to <3 fps after the gameplay; back to ~50 ms (2026-11-04)
+Four causes, found with `play_live`'s per-phase timing (logged every 30 frames), `graph_prof.py W H K top imp` (plans as
+play_live does; `imp`: its cached engine) and `group_units.py W H K imp [layers]` (units per token group; GU=g:l lists
+a group's units by source line):
+1. **The hidden width doubled.** At 320 wide the renderer alone needs ~16k channels (column and pixel one-hots grow
+   with W); the gameplay pushed it to 16,418 > 16,384, and the next allowed width (m * 4^j) is 32,768: an 8.8 GB
+   residual, everything memory-bound twice as slow, and the out-of-memory reports. Fix: the gameplay stages (shot,
+   movers, player) share a channel pool ('game'): 14,137 channels. (Pooling the early mover-thinker block too saved
+   little.) **Watch the channel count at 320 wide: ~2,200 left.**
+2. **Pixels computed the gameplay.** `Engine.plan(x, rows, chans)` made every planned row need every output channel,
+   so the 64,000 pixels ran ~1,300-1,560 mover units in layers 3-6 (60-100M token-units each). Now `plan` takes
+   `[(rows, chans), ...]`: pixels need ballast + rgb, each game token what is read from it (`Feedback.plan_outs()`).
+   Layers 3-6: 60-100M -> < 5M token-units. (The tests still plan the old way: they read debug outputs.)
+3. **A fresh plan left GBs of probe data on the GPU** and the card spilled into system memory (frames 2-5x slower,
+   erratically). `planned()` now drops a freshly built engine and loads the saved one: a session starts clean.
+4. **The cache key hashed the script** (play_live etc.), so editing a host script replanned (6 min at full res). The
+   main script is no longer part of the key (sprite moves are in it separately).
+Result: 320x200 with the imp: network ~50 ms, copy-back 2 ms (~19 fps), 13.9 of 20 GB.
+Also: ROCm's nonzero() miscounts past ~2^30 entries (it asked for 33M GiB twice); the engine chunks it (`_nz`).
+**Planning time** (full res, 16k wide): engine setup 37 s, prefix bank 8 s, **probe frame 140 s**, groups / lookups /
+fused kernels 20 s, save 7 s. The probe is the lever: derive more from structure (as keyon did), or probe a sample of
+the pixels (they are a few kinds).
+
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
 it assumes (all plan-time decisions are made on one probe frame and fixed until the next `plan()`):

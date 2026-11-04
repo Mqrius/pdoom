@@ -559,9 +559,11 @@ def _compile_vis(tex=False, control=False):
         colour = [c.sel(opw, c.mul(wl, tex_w[i])) + c.sel(1.0 - opw, colour[i]) for i in range(3)]
     for i, nm in enumerate('rgb'): c.output(nm, colour[i])
     if control: ct.control_stage(c)
+    c.pool('game')                                             # (gameplay: brief values on few tokens; channel reuse)
     if hud: shot_stage(c)
     if control and tex: monster_stage(c, SR[0])
     if hud and hasattr(c, 'pdmg'): player_stage(c)
+    c.pool(None)
     return c.finish()
 
 
@@ -868,6 +870,10 @@ class Feedback:
             s.items.append((rs, s.groups[dst].to(x.device), pairs))
         s.OC = [next(iter(c.outputs[k])) for k in s.outs]; s.col = {k: start + j for j, k in enumerate(s.outs)}
 
+    def plan_outs(s):
+        """For Engine.plan: per source token, the channels read from it (and the ballast, for the scale)."""
+        return [(rs.tolist(), [0] + sorted({next(iter(s.c.outputs[o_.lstrip('-')])) for _, o_ in pairs})) for rs, _, pairs in s.items]
+
     def apply(s, x, o):
         import torch
         for rs, dst, pairs in s.items:
@@ -1065,7 +1071,8 @@ def _key(*extra):
     import hashlib
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
     h = hashlib.sha1()
-    for f in sorted({os.path.abspath(m.__file__) for m in list(sys.modules.values()) if getattr(m, '__file__', None)}):
+    main = os.path.abspath(getattr(sys.modules.get('__main__'), '__file__', '') or '')   # (the script itself: not part
+    for f in sorted({os.path.abspath(m.__file__) for m in list(sys.modules.values()) if getattr(m, '__file__', None)} - {main}):   # of the network)
         if f.startswith(root) and '.venv' not in f and f.endswith('.py') and os.path.isfile(f): h.update(f.encode()); h.update(open(f, 'rb').read())
     spr = [(o.get('x'), o.get('y'), o.get('sec')) for o in tex_data()[3]]
     h.update(repr((W, HT, K, [(e, os.environ.get(e)) for e in ENVS], spr, extra)).encode())
@@ -1094,7 +1101,10 @@ def _cached(name, key, make, save, load):
     from progress import log
     path = os.path.join(CACHE, f'{name}_{key}')
     if os.path.exists(path):
-        log(f'{name}: loading from the cache'); r = load(path); os.utime(path); log(f'{name}: loaded'); return r
+        log(f'{name}: loading from the cache'); r = load(path); os.utime(path); log(f'{name}: loaded')
+        try: r._loaded = True                                  # (planned(): no reload needed)
+        except AttributeError: pass
+        return r
     log(f'{name}: not cached, building'); r = make(); log(f'{name}: built, saving to the cache')
     os.makedirs(CACHE, exist_ok=True); cache_trim()
     save(r, path + '.tmp'); os.replace(path + '.tmp', path); log(f'{name}: saved'); return r
@@ -1107,8 +1117,9 @@ def compile_vis(tex=False, control=False):
                    lambda r, p: pickle.dump(r, open(p, 'wb'), protocol=pickle.HIGHEST_PROTOCOL), lambda p: pickle.load(open(p, 'rb')))
 
 
-def planned(c, x, rows, OC):
-    """engine(c) planned for x (rows, OC as Engine.plan), from the disk cache when the code, settings and x match."""
+def planned(c, x, rows, OC=None):
+    """engine(c) planned for x (rows, OC as Engine.plan: rows and channels, or OC None and rows [(rows, channels)]),
+    from the disk cache when the code, settings and x match."""
     import torch
     from engine import Engine
     g = torch.Generator(device='cpu').manual_seed(0)
@@ -1116,10 +1127,19 @@ def planned(c, x, rows, OC):
     fp = torch.cat([x[i:i + 4096].double() @ probe for i in range(0, len(x), 4096)]).cpu().numpy()   # a fingerprint of x:
                                                                        # one number per token (in chunks: x can be 4 GB)
     import hashlib
-    key = _key('plan', hashlib.sha1(fp.tobytes()).hexdigest(), list(rows), list(OC), x.shape)
+    spec = [(list(r_), list(c_)) for r_, c_ in rows] if OC is None else (list(rows), list(OC))
+    key = _key('plan', hashlib.sha1(fp.tobytes()).hexdigest(), spec, x.shape)
     def make():
         eng = engine(c); eng.plan(x, rows, OC); return eng
-    return _cached('engine', key, make, lambda e, p: e.save(p), lambda p: Engine.load(p))
+    eng = _cached('engine', key, make, lambda e, p: e.save(p), lambda p: Engine.load(p))
+    if not getattr(eng, '_loaded', False):
+        # just planned: the probe's leftovers hold GBs of GPU memory, and a card that full spills into system memory
+        # (frames ran 2-5x slower, erratically). Start clean: load the saved plan instead.
+        import gc
+        from progress import log
+        del eng; gc.collect(); torch.cuda.empty_cache()
+        eng = Engine.load(os.path.join(CACHE, f'engine_{key}')); log('engine: reloaded clean from the cache')
+    return eng
 
 
 def engine(c, dtype=None):

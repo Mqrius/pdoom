@@ -842,15 +842,18 @@ class Engine:
 
     # ------------------------------------------------------------------ pruning
     @torch.no_grad()
-    def plan(s, x, out_rows, out_chans, prefix=0):
+    def plan(s, x, out_rows, out_chans=None, prefix=0):
         """Probe one frame, group tokens by how they take part in attention, and keep per group only the MLP units
-        that can reach out_chans at out_rows. Returns a summary."""
+        that can reach out_chans at out_rows. Returns a summary. Or out_rows = [(rows, chans), ...] (out_chans None):
+        per pair, those rows need those channels (pixels their colour, a decision token its mover's state): a row is
+        never made to compute channels only other rows are read for."""
+        outs = out_rows if out_chans is None else [(out_rows, out_chans)]
         s._pre = {}; s.prefix_info = None
         if prefix:                                                     # a dense input whose first rows are the prefix
             r_, c_ = _nz(x[:prefix])
             nb = s.set_prefix(prefix, r_, c_, x[:prefix][r_, c_])
             s._full, s._N = True, x.shape[0]
-            out_rows = [r - prefix for r in out_rows]; x = x[prefix:]
+            outs = [([r - prefix for r in rs], ch) for rs, ch in outs]; x = x[prefix:]
             s.prefix_info = f'{prefix} prefix tokens cached ({nb} key rows)'
         log(f'plan: probe frame ({x.shape[0]} tokens)')
         s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
@@ -865,20 +868,22 @@ class Engine:
         N, dev = x.shape[0], x.device
         att = [(li, h) for li, L in enumerate(s.layers) if L['kind'] == 'attn' for h in range(len(L['heads']))]
         # one more row: the prefix, as a pseudo-token that supplies keys wherever one of its keys is visible
-        sig = torch.zeros(N + 1, 2 * len(att) + 1, dtype=torch.bool, device=dev)
+        K = len(outs)
+        sig = torch.zeros(N + 1, 2 * len(att) + K, dtype=torch.bool, device=dev)
         for j, hk in enumerate(att):
             if 'vis' in rec[hk] and bool((rec[hk]['vis'] < 0).any()): sig[N, 2 * j + 1] = True
         for j, hk in enumerate(att):
             sig[rec[hk]['open'], 2 * j] = True
             if 'vis' in rec[hk]: sig[rec[hk]['vis'][rec[hk]['vis'] >= 0], 2 * j + 1] = True
-        sig[torch.as_tensor(out_rows, device=dev), -1] = True
+        for k, (rs, _) in enumerate(outs): sig[torch.as_tensor(rs, device=dev), 2 * len(att) + k] = True
         uniq, inv = torch.unique(sig, dim=0, return_inverse=True)
         G = len(uniq)
         members = [torch.nonzero(inv == gi, as_tuple=True)[0] for gi in range(G)]
         live = torch.zeros(G, s.H, dtype=torch.bool, device=dev)
-        oc = torch.as_tensor(out_chans, device=dev)
-        for gi in range(G):
-            if uniq[gi, -1]: live[gi, oc] = True
+        for k, (_, ch) in enumerate(outs):
+            oc = torch.as_tensor(ch, device=dev)
+            for gi in range(G):
+                if uniq[gi, 2 * len(att) + k]: live[gi, oc] = True
         plans = [dict() for _ in range(G)]
         log(f'plan: {G} token groups, units per group')
         for li in reversed(range(len(s.layers))):

@@ -30,7 +30,8 @@ log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
-eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + fb.rows + mrows.tolist(), OC)
+# each planned row computes only what is read from it: pixels their colour, the game's tokens their state
+eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs())
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}
 import thinker as th
 if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
@@ -91,7 +92,7 @@ def inspect(a):
 
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
-paused = False
+paused = False; prof = []
 while running:
     nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
@@ -113,13 +114,21 @@ while running:
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
     x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
+    sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
     o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
+    sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
     fb.apply(x, o * sc[:, None])                              # the next state (player, gun, face, movers), copied back
+    sync(); tp.append(time.perf_counter())
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
+    tp.append(time.perf_counter())
     surf = pygame.surfarray.make_surface(a.transpose(1, 0, 2))
     screen.blit(pygame.transform.scale(surf, size), (0, 0)); pygame.display.flip()
+    tp.append(time.perf_counter()); prof.append(np.diff(tp))
+    if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
+        pm = 1000 * np.mean(prof, 0); prof = []
+        log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
     t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
 pygame.quit()
 if MAXF: print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
