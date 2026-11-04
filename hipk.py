@@ -38,7 +38,8 @@ class Kernel:
     def __call__(s, grid, block, *args, shared=0):
         vals = []
         for a in args:
-            if isinstance(a, torch.Tensor): vals.append(_vp(a.data_ptr()))
+            if a is None: vals.append(_vp(None))                       # a null pointer
+            elif isinstance(a, torch.Tensor): vals.append(_vp(a.data_ptr()))
             elif isinstance(a, float): vals.append(ctypes.c_float(a))
             else: vals.append(ctypes.c_int(int(a)))
         ptrs = (_vp * len(vals))(*[ctypes.cast(ctypes.byref(v), _vp) for v in vals])

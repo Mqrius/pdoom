@@ -33,6 +33,7 @@ eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [lay['final']] + mrows.
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}; mwk = c.inputs['mawake']
 if os.environ.get('IMP'): x[mrows[0], mwk] = 1.0                 # the demo imp starts awake
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
+dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 sidx = torch.tensor([c.inputs[k] for k in NEXT], device='cuda')
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 
@@ -54,7 +55,7 @@ while running:
     if pygame.mouse.get_focused(): pygame.mouse.set_pos(centre)
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
-    o = eng(x, OC)
+    o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
     nxt = o[lay['final'], 4:-6] * sc[lay['final']]
