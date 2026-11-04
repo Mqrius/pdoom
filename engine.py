@@ -15,7 +15,7 @@ It computes the same function as the stock module, but skips work that is provab
 The one convention it relies on: channel 0 is the same for every token (the compiler's ballast), so a key that
 reads nothing else is the same constant for every token.
 """
-import torch
+import os, time, torch
 import torch.nn.functional as F
 from progress import log
 
@@ -31,6 +31,25 @@ def _chunks(sel, n):
         for i in range(sel.start, sel.stop, CHUNK): yield slice(i, min(i + CHUNK, sel.stop))
     else:
         for i in range(0, len(sel), CHUNK): yield sel[i:i + CHUNK]
+
+
+PK = 64                                                            # the probe's exact top-k shortcut (see _head)
+# PROBE_PROF=1: time every head and MLP of the probe frame (synchronised); probe_report() lists the costliest
+PROBE_PROF = {} if os.environ.get('PROBE_PROF') else None
+
+
+def _pt(key=None, t0=None):
+    """Probe timing: _pt() starts (returns a time), _pt(key, t0) adds the elapsed time to key. Off: no syncs."""
+    if PROBE_PROF is None: return None
+    torch.cuda.synchronize(); t = time.perf_counter()
+    if key is not None: PROBE_PROF[key] = PROBE_PROF.get(key, 0.0) + t - t0
+    return t
+
+
+def probe_report(top=25):
+    if not PROBE_PROF: return
+    tot = sum(PROBE_PROF.values()); log(f'probe profile: {tot:.1f} s timed; costliest:')
+    for k, v in sorted(PROBE_PROF.items(), key=lambda kv: -kv[1])[:top]: log(f'  {v:6.2f} s  {k}')
 
 
 def _nz(t):
@@ -619,7 +638,8 @@ class Engine:
         L = s.layers[li]
         if L['kind'] == 'attn': s._attn(x, ss, L, li)
         sc = s._scale(ss)
-        if s.groups is None: s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None)
+        if s.groups is None:
+            t0 = _pt(); s._mlp(x, ss, sc, L['gp'], L['up'], L['dn'], None); _pt(('mlp', li), t0)
         elif s._fmlp is not None:                                      # planned, fused: all groups in two kernels
             if li in s._fmlp: s._fmlp[li](x, sc, s._act)
         else:
@@ -675,7 +695,9 @@ class Engine:
         fh = [s._fhead.get((li, h)) if s.roles is not None else None for h in range(len(L['heads']))]
         for f in fh:                                                    # fused heads read first, then all write
             if f is not None: f.prep(x, sc)
-        outs = [s._head(x, sc, Hd, (li, h)) for h, Hd in enumerate(L['heads']) if fh[h] is None]
+        outs = []
+        for h, Hd in enumerate(L['heads']):
+            if fh[h] is None: t0 = _pt(); outs.append(s._head(x, sc, Hd, (li, h))); _pt(('head', li, h), t0)
         for f in fh:
             if f is not None: f(x)
         for o in outs:
@@ -729,19 +751,42 @@ class Engine:
         bk = s._bucket.get(key) if s.roles is not None else None
         if bk is not None:                                             # a lookup: only the query's own bucket of keys
             num, den, m = _bucketed(q[:, qi], kq, vv, bk, D ** -0.5, hard); inv_ = False
-        # bounded score matrices: at most 2^30 entries (4096 queries x 524k texture keys passed 2^31, where the GPU's
+        # bounded score matrices: at most 2^28 entries (4096 queries x 524k texture keys passed 2^31, where the GPU's
         # nonzero() overflows its count and asks for petabytes)
-        CQ = max(1, min(4096, 2 ** 30 // max(1, kq.shape[1])))
+        # (2^28: a 2^30-entry block is 4 GB, which beside the residual and the plan filled the card and spilled into
+        # system memory: the probe's main texture fetch took 40 s)
+        CQ = max(1, min(4096, 2 ** 28 // max(1, kq.shape[1])))
         for i in range(0, len(open_) if bk is None else 0, CQ):
             oq = open_[i:i + CQ]
             sco = (q[i:i + CQ][:, qi] @ kq) * D ** -0.5
-            if not planned_big or s._causal[key]:
+            if (not planned_big or s._causal[key]) and bool(vpos.max() > oq.min()):   # (prefix keys: none after a query)
                 sco = sco.masked_fill(vpos[None, :] > oq[:, None], float('-inf'))
             if planned_big:                                            # planned: a fixed size (no sync), and only the
                 tv, ti = sco.topk(TOPK, 1)                             # TOPK best keys per query get exp and sum (the
                 mm = torch.clamp(tv[:, 0], min=0.0)                    # softmax is sharp: the rest are 0 in fp32)
                 p = torch.exp(tv - mm[:, None])
                 nums.append((p[:, :, None] * vv[ti]).sum(1)); dens.append(p.sum(1)); ms.append(mm)
+                continue
+            if s._rec is not None and big and not hard and sco.shape[1] > 4 * PK:
+                # probe, many keys: each query's PK best keys. Where the PK-th is >= 104 below the best (or the best is
+                # under 0: then below 0 by 104), every other key's weight is exactly 0 in fp32, so the answer from these
+                # PK is the dense one (summed in another order: last-bit differences, as planned frames sum them).
+                # The rest take the dense path below. The margin record comes from the same top two.
+                tv, ti = sco.topk(PK, 1)
+                gap = tv[:, 0] - tv[:, 1]
+                same = (vv[ti[:, 0]] == vv[ti[:, 1]]).all(1)
+                s._rec[key].setdefault('gap', []).append(torch.where(same, torch.full_like(gap, float('inf')), gap))
+                mm = torch.clamp(tv[:, 0], min=0.0)
+                ok = tv[:, -1] <= mm - 104.0
+                p = torch.exp(tv - mm[:, None])
+                num_ = (p[:, :, None] * vv[ti]).sum(1); den_ = p.sum(1)
+                if not bool(ok.all()):                                 # the few that are not that sharp: densely
+                    bad = (~ok).nonzero(as_tuple=True)[0]; sb = sco[bad]
+                    if PROBE_PROF is not None: PROBE_PROF[('dense rows', key)] = PROBE_PROF.get(('dense rows', key), 0) + len(bad)
+                    pb = torch.exp(sb - mm[bad][:, None]); nz = _nz(pb)
+                    num_[bad] = torch.zeros(len(bad), vv.shape[1], device=pb.device, dtype=vv.dtype).index_add_(0, nz[0], pb[nz][:, None] * vv[nz[1]])
+                    den_[bad] = pb.sum(1)
+                nums.append(num_); dens.append(den_); ms.append(mm)
                 continue
             if s._rec is not None:                                     # probe: each query's margin over the runner-up
                 if sco.shape[1] >= 2:                                  # (a tie between keys with the same value is no

@@ -1055,9 +1055,15 @@ a group's units by source line):
    main script is no longer part of the key (sprite moves are in it separately).
 Result: 320x200 with the imp: network ~50 ms, copy-back 2 ms (~19 fps), 13.9 of 20 GB.
 Also: ROCm's nonzero() miscounts past ~2^30 entries (it asked for 33M GiB twice); the engine chunks it (`_nz`).
-**Planning time** (full res, 16k wide): engine setup 37 s, prefix bank 8 s, **probe frame 140 s**, groups / lookups /
-fused kernels 20 s, save 7 s. The probe is the lever: derive more from structure (as keyon did), or probe a sample of
-the pixels (they are a few kinds).
+**Planning time** (full res, 16k wide): engine setup 37 s, prefix bank 8 s, probe frame 140 s -> **35 s**, groups /
+lookups / fused kernels 20 s, save 7 s: ~4 min -> ~1.75 min. `exp/probe_prof.py W H K [imp]` (PROBE_PROF=1: every
+head and MLP of the probe timed): 134 of 139 s were the three texture fetches (64,000 pixels x 534k / 188k texture
+keys, scored densely). Two exact changes: (1) a query's PK = 64 best keys give its answer when the 64th scores >= 104
+below the best (every other weight is exactly 0 in fp32; the margin record comes from the same top two); queries that
+are not that sharp take the dense path (at full res: 9 rows); (2) score blocks of <= 2^28 entries (a 4 GB block beside
+the residual spilled into system memory: 40 s -> 17 s for the main fetch); and no causal mask where no key comes after
+a query (prefix keys). snap.py cmp at 160x100: 0 of 16,000 pixels differ in 3 views. Sampling pixels in the probe
+was rejected (quiet bugs: keys only unsampled pixels see would be dropped). Next lever: the 37 s engine setup.
 
 ## The engine as it stands (2026-11-04, ~117 ms a frame at 160x100 with graphs)
 `engine.py` runs a stock Qwen3_5TextModel from its weights, skipping provable zeros. What each piece does and what
