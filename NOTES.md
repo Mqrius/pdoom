@@ -230,6 +230,21 @@ see-through fetches 16, column MLP 10, pixel read 10, setup ~20.
 tokens (sectors and a player token, all of it editable), status bar and pistol, live play with WASD and mouselook at
 ~3 fps at 160x100. Next in the order below: monsters with column-and-span sprites, then the speed pass.
 
+**Phase 2 (monsters), agreed 2026-11-04:** the sprite rewrite first (2 see-through layers are too few: a grate plus
+two monsters already fails), brains later, possibly after the speed pass. Checkpoints, each checked with `snap.py`:
+1. **Multi-head layers (DONE, 59c7152):** the compiler packs up to `MAXH` (16) independent attends into one layer as
+   heads (a head's output reaches attention only from the next layer; a running total goes after its readers). The
+   stock builder gives each head its slices of q/gate/k/v/o; the heads share q_norm, so a head's beta is its key
+   constant (kb * beta_max / beta). `build_attn(c, lazy='cuda')` makes the dense layers one at a time and the engine
+   frees each after reading it (with 4 heads of dim 2240 the whole dense model is ~48 GB; build 69 -> 16 s).
+   67 -> 55 layers, 332 -> 279 ms at 160x100, render unchanged (11-17 tie pixels), movement unchanged.
+   Qwen3.5's own shape is 16 query heads sharing 4 key/value heads (head dim 256, full attention every 4th layer); we
+   give every head its own keys. Post fetches (same texture keys, different queries) would fit key sharing.
+2. **Posts** for see-through entries (opaque runs per texture column, fetched per column; pixels test thresholds,
+   one colour fetch for the nearest opaque entry).
+3. **A separate sprite list** in its own head.
+4. Monsters: state tokens, 8 rotations, walking.
+
 **Order now (after the bigger-picture talk, 2026-11-03):** precision checker (DONE) -> world state as tokens (MVP
 DONE 2026-11-04, see Architecture) + one mover stage (Bigger-picture 1, 2; camera in its own token) -> status bar and weapon (read the player token) ->
 monsters + column-and-span sprites -> speed pass (multi-head, fusion, prefix caching). Not yet in movement: running
