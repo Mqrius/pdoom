@@ -14,7 +14,7 @@ from compiler import B as BALL
 SENS = 0.004                                                # radians of turn per pixel of mouse movement
 print('compiling (about a minute)...', flush=True)
 c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c).cuda(); eng = Engine(model); del model; torch.cuda.empty_cache()
+model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 NEXT = dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz', pvz='npvz', pfz='npfz',
             psf='npsf', psc='npsc', pth='npth')              # player input <- the final token's output

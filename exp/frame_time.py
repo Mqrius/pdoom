@@ -8,7 +8,7 @@ from engine import Engine
 
 n = int(sys.argv[4]) if len(sys.argv) > 4 else 8
 t0 = time.time(); c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c).cuda(); eng = Engine(model); del model; torch.cuda.empty_cache()
+model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
 print(f'compile + build {time.time() - t0:.0f} s, {c.stats()}', flush=True)
 lay = af.layout(c); npix = af.HT * af.W
 SOUT = ['npx', 'npy', 'ne', 'nca', 'nsa', 'nmvx', 'nmvy', 'npz', 'npvz', 'npfz', 'npsf', 'npsc', 'npth']
@@ -45,7 +45,7 @@ if 'prof' in sys.argv:                                     # time per layer, the
     if eng.roles is not None:
         bounds = sorted((v, k) for k, v in lay.items() if k != 'n')
         for li in (17, 0, 2, 45):
-            op, last, cand = eng.roles[li]; cand = cand.cpu().numpy()
+            op, last, cand = eng.roles[(li, 0)]; cand = cand.cpu().numpy()
             where = {}
             for t_ in cand:
                 blk = max((b for b in bounds if b[0] <= t_), default=(0, '?'))[1]; where[blk] = where.get(blk, 0) + 1
@@ -56,7 +56,7 @@ if 'prof' in sys.argv:                                     # time per layer, the
     eng._attn = ta; eng.layer = orig; eng(x, OC)
     print('  attention only:', {li: round(1000 * v, 1) for li, v in sorted(TA.items(), key=lambda kv: -kv[1])[:12]})
     print('  groups (tokens, units):', [(g[0], g[1]) for g in eng.plan(x, rows, OC)][:12])
-    op = eng.roles[17][0].cpu().numpy(); bounds = sorted((v, k) for k, v in lay.items() if k != 'n')
+    op = eng.roles[(17, 0)][0].cpu().numpy(); bounds = sorted((v, k) for k, v in lay.items() if k != 'n')
     blk = lambda t_: max(b for b in bounds if b[0] <= t_)[1]
     print('  layer 17 open:', {b: sum(blk(t_) == b for t_ in op) for b in set(blk(t_) for t_ in op)},
           [int(t_) for t_ in op if blk(t_) != 'cols'][:12], 'pix starts', lay['pix'], 'n', lay['n'])

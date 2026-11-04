@@ -77,25 +77,34 @@ class Engine:
         s.final = model.norm.weight.detach().to(dtype)
         s.layers = []; s.groups = None; s._rec = None; s.roles = None
         with torch.no_grad():
-            for lay in model.layers:
+            fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
+            for i, lay in enumerate(model.layers):
+                if fill: fill(i)
                 inn, post = lay.input_layernorm.weight.detach().float(), lay.post_attention_layernorm.weight.detach().float()
                 L = dict()
                 if lay.block_type == 'full_attention':
-                    a = lay.self_attn; D = a.head_dim
-                    assert cfg.num_attention_heads == 1 and cfg.num_key_value_heads == 1, 'one head for now'
+                    a = lay.self_attn; D = a.head_dim; NH = cfg.num_attention_heads
+                    assert cfg.num_key_value_heads == NH, 'every head has its own keys and values'
                     rot = int(D * cfg.rope_parameters.get('partial_rotary_factor', 1.0))
-                    qw, gw, kw = a.q_proj.weight[:D], a.q_proj.weight[D:], a.k_proj.weight
-                    assert not qw[:rot].any() and not kw[:rot].any(), 'rotated dims must be unused'
-                    ug, ginv = torch.unique(gw, dim=0, return_inverse=True)   # identical gate rows computed once
-                    kvar = kw.clone(); kvar[:, 0] = 0                           # the key minus its constant part
-                    L.update(kind='attn', D=D, q=SP(qw, inn), g=SP(ug, inn), ginv=ginv, k=SP(kw, inn),
-                             kvar=SP(kvar, inn), v=SP(a.v_proj.weight, inn), o=SP(a.o_proj.weight),
-                             qn=a.q_norm.weight.detach().to(dtype), kn=a.k_norm.weight.detach().to(dtype))
-                    qs, ks, vs, os_ = L['q'], L['k'], L['v'], L['o']
-                    common = qs.rows[torch.isin(qs.rows, ks.rows)]               # dims both q and k can fill
-                    L['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
-                    om = torch.isin(os_.c, vs.rows)                              # o weights on dims v can fill
-                    L['ov'] = (om, torch.searchsorted(vs.rows, os_.c[om]))
+                    qn, kn = a.q_norm.weight.detach().to(dtype), a.k_norm.weight.detach().to(dtype)
+                    heads = []
+                    for h in range(NH):                                          # heads with no output are skipped
+                        qw, gw = a.q_proj.weight[2 * h * D:2 * h * D + D], a.q_proj.weight[2 * h * D + D:2 * h * D + 2 * D]
+                        kw, vw = a.k_proj.weight[h * D:h * D + D], a.v_proj.weight[h * D:h * D + D]
+                        ow = a.o_proj.weight[:, h * D:h * D + D]
+                        if not vw.any() or not ow.any(): continue
+                        assert not qw[:rot].any() and not kw[:rot].any(), 'rotated dims must be unused'
+                        ug, ginv = torch.unique(gw, dim=0, return_inverse=True)   # identical gate rows computed once
+                        kvar = kw.clone(); kvar[:, 0] = 0                           # the key minus its constant part
+                        Hd = dict(D=D, q=SP(qw, inn), g=SP(ug, inn), ginv=ginv, k=SP(kw, inn), kvar=SP(kvar, inn),
+                                  v=SP(vw, inn), o=SP(ow), qn=qn, kn=kn)
+                        qs, ks, vs, os_ = Hd['q'], Hd['k'], Hd['v'], Hd['o']
+                        common = qs.rows[torch.isin(qs.rows, ks.rows)]               # dims both q and k can fill
+                        Hd['qk'] = (torch.searchsorted(qs.rows, common), torch.searchsorted(ks.rows, common))
+                        om = torch.isin(os_.c, vs.rows)                              # o weights on dims v can fill
+                        Hd['ov'] = (om, torch.searchsorted(vs.rows, os_.c[om]))
+                        heads.append(Hd)
+                    L.update(kind='attn', heads=heads)
                 else:
                     la = lay.linear_attn
                     used = any(p.any() for p in (la.in_proj_qkv.weight, la.in_proj_z.weight, la.out_proj.weight))
@@ -104,6 +113,10 @@ class Engine:
                 m = lay.mlp
                 L.update(gp=SP(m.gate_proj.weight, post), up=SP(m.up_proj.weight, post), dn=SP(m.down_proj.weight))
                 s.layers.append(L)
+                if fill:
+                    for k_ in ('qn', 'kn'):                           # keep these (views), then free the layer
+                        for Hd in L.get('heads', []): Hd[k_] = Hd[k_].clone()
+                    lay.to_empty(device='meta')
 
     def _scale(s, ss):
         return torch.rsqrt(ss / s.H + s.eps).to(s.dt)
@@ -166,15 +179,23 @@ class Engine:
         return open_, last, cand
 
     def _attn(s, x, ss, L, li):
-        D = L['D']; sc = s._scale(ss)
+        """Every head reads the residual from before the layer: all outputs first, then the writes."""
+        sc = s._scale(ss)
+        outs = [s._head(x, sc, Hd, (li, h)) for h, Hd in enumerate(L['heads'])]
+        for o in outs:
+            if o is not None: s._write(x, ss, *o)
+
+    def _head(s, x, sc, L, key):
+        """One head's (tokens, channels, increment), or None when no query is open. key: (layer, head)."""
+        D = L['D']
         if s.roles is not None:                                        # planned: roles are known, gate only the open
-            open_, last, cand = s.roles[li]
-            if len(open_) == 0: return
+            open_, last, cand = s.roles[key]
+            if len(open_) == 0: return None
             g = L['g'](x, sc, open_)
         else:
             open_, last, cand = s._roles(x, sc, L)
-            if s._rec is not None: s._rec[li] = dict(open=open_, last=last, cand=cand)
-            if len(open_) == 0: return
+            if s._rec is not None: s._rec[key] = dict(open=open_, last=last, cand=cand)
+            if len(open_) == 0: return None
             g = L['g'](x, sc, open_)
         # Only the head dimensions a projection can write are computed (compact); norms still divide by all D.
         qs, ks, vs, o = L['q'], L['k'], L['v'], L['o']
@@ -187,7 +208,7 @@ class Engine:
         qi, ki = qi[qd], ki[qd]
         vis_m = (k[:, ki] != 0).any(1)
         vi = cand[vis_m]
-        if s._rec is not None: s._rec[li]['vis'] = vi
+        if s._rec is not None: s._rec[key]['vis'] = vi
         kq = k[vis_m][:, ki].T.to(s.dt); vv = vs(x, sc, vi, compact=True).to(s.dt)
         nums, dens, ms = [], [], []
         for i in range(0, len(open_), 4096):                           # bounded score matrices
@@ -212,7 +233,7 @@ class Engine:
         om, opos = L['ov']                                             # o's weights on value dims v can write
         d = torch.zeros(len(open_), len(o.rows), device=x.device, dtype=x.dtype)
         d.index_add_(1, o.rpos[om], out[:, opos] * o.v[om])
-        s._write(x, ss, open_, o.rows, d)
+        return open_, o.rows, d
 
     # ------------------------------------------------------------------ pruning
     @torch.no_grad()
@@ -221,11 +242,11 @@ class Engine:
         that can reach out_chans at out_rows. Returns a summary."""
         s.groups = None; s.roles = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
         N, dev = x.shape[0], x.device
-        att = [li for li, L in enumerate(s.layers) if L['kind'] == 'attn']
+        att = [(li, h) for li, L in enumerate(s.layers) if L['kind'] == 'attn' for h in range(len(L['heads']))]
         sig = torch.zeros(N, 2 * len(att) + 1, dtype=torch.bool, device=dev)
-        for j, li in enumerate(att):
-            sig[rec[li]['open'], 2 * j] = True
-            if 'vis' in rec[li]: sig[rec[li]['vis'], 2 * j + 1] = True
+        for j, hk in enumerate(att):
+            sig[rec[hk]['open'], 2 * j] = True
+            if 'vis' in rec[hk]: sig[rec[hk]['vis'], 2 * j + 1] = True
         sig[torch.as_tensor(out_rows, device=dev), -1] = True
         uniq, inv = torch.unique(sig, dim=0, return_inverse=True)
         G = len(uniq)
@@ -247,20 +268,22 @@ class Engine:
                     plans[gi][li] = (gp, up, s._subset_cols(dn, units))
                     live[gi, gp.cols] = True; live[gi, up.cols] = True
             if L['kind'] == 'attn':
-                j = att.index(li); o = L['o']
-                live[:, L['g'].cols] = True                                 # every token: is my gate open
-                for gi in range(G):                                         # keys only where a query can see one
-                    if uniq[gi, 2 * j + 1]: live[gi, L['kvar'].cols] = True
-                vdims = torch.zeros(L['D'], dtype=torch.bool, device=dev)
-                for gi in range(G):
-                    if not uniq[gi, 2 * j]: continue
-                    used = live[gi, o.r]
-                    if used.any():
-                        vdims[o.c[used]] = True; live[gi, L['q'].cols] = True
-                if vdims.any():
-                    v = L['v']; vcols = torch.unique(v.c[vdims[v.r]])
+                live0 = live.clone()                                        # heads run side by side: what an output
+                for h, Hd in enumerate(L['heads']):                         # feeds is what was live after the layer
+                    j = att.index((li, h)); o = Hd['o']
+                    live[:, Hd['g'].cols] = True                            # every token: is my gate open
+                    for gi in range(G):                                     # keys only where a query can see one
+                        if uniq[gi, 2 * j + 1]: live[gi, Hd['kvar'].cols] = True
+                    vdims = torch.zeros(Hd['D'], dtype=torch.bool, device=dev)
                     for gi in range(G):
-                        if uniq[gi, 2 * j + 1]: live[gi, L['k'].cols] = True; live[gi, vcols] = True
+                        if not uniq[gi, 2 * j]: continue
+                        used = live0[gi, o.r]
+                        if used.any():
+                            vdims[o.c[used]] = True; live[gi, Hd['q'].cols] = True
+                    if vdims.any():
+                        v = Hd['v']; vcols = torch.unique(v.c[vdims[v.r]])
+                        for gi in range(G):
+                            if uniq[gi, 2 * j + 1]: live[gi, Hd['k'].cols] = True; live[gi, vcols] = True
         s.roles = {li: (r['open'], r['last'], r['cand']) for li, r in rec.items()}
         s.groups = []
         for gi in range(G):

@@ -11,7 +11,7 @@ from PIL import Image
 
 mode = sys.argv[4]; name = sys.argv[5] if len(sys.argv) > 5 else 'before'
 t0 = time.time(); c = af.compile_vis(tex=True, control=True)
-model = af.build_attn(c).cuda(); eng = Engine(model); del model; torch.cuda.empty_cache()
+model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
 print('compiled and built', round(time.time() - t0, 1), 's', c.stats(), flush=True)
 lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')]

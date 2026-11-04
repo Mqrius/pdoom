@@ -8,7 +8,7 @@ from PIL import Image
 
 t0 = time.time(); c = af.compile_vis(tex=True)
 print('compiled', round(time.time() - t0, 1), 's', c.stats(), 'attention layers', len(c.attns), flush=True)
-t0 = time.time(); model = af.build_attn(c).cuda(); eng = Engine(model); del model; torch.cuda.empty_cache()
+t0 = time.time(); model = af.build_attn(c, lazy='cuda'); eng = Engine(model); del model; torch.cuda.empty_cache()
 print('built', round(time.time() - t0, 1), 's', flush=True)
 lay = af.layout(c); print('tokens', lay)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('d0', 'd1', 'd2', 'floor', 'ceil', 'r', 'g', 'b')]

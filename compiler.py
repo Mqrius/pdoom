@@ -5,7 +5,7 @@ RMSNorm scale and doubles as the source of constants. Every op becomes SwiGLU un
     unit = silu(gate . x) * (up . x),  output = sum(unit * coef) added to the residual.
 No per-pixel Python: the host only supplies inputs_embeds and reads last_hidden_state.
 """
-import math, os, sys
+import collections, math, os, sys
 import numpy as np, torch
 import torch.nn.functional as F
 
@@ -51,6 +51,9 @@ class Circuit:
         # coef * silu(slope * arg + offset) * scale * arg (an arg of None is the constant 1). What ranges.py evaluates
         # to get each value's range and its worst fp32 error before anything runs.
         s.spec = {}; s.declared = {}; s.assumed = []
+        # attention heads per layer. A head's output is readable by its layer's MLP but by attention only from the
+        # next layer on (every head in a layer reads the residual from before the layer).
+        s.MAXH = 16; s.att_at = {}; s.rd = {}           # rd: channel -> last layer whose MLP or attention reads it
 
     def input(s, name, rng=None):
         """rng: what the host may put there, for ranges.py: (lo, hi), or a list of exact values ([0, 1] for a flag)."""
@@ -63,6 +66,8 @@ class Circuit:
 
     def _unit(s, gate, up, out, layer):
         s.units.setdefault(layer, []).append((gate, up, out))
+        for e in (gate, up):
+            for k in e: s.rd[k] = max(s.rd.get(k, 0), layer)
 
     def new(s, layer):
         c = s.n; s.n += 1; s.level[c] = layer; s.op[c] = _origin(); return c
@@ -158,7 +163,7 @@ class Circuit:
     def read(s, layer_min, query, gate_z, out_dim, name):
         """Reserve a DeltaNet read. query: list of (E) per row; gate_z: E opening the head."""
         layer = max(layer_min, s.lvl(*query, gate_z) + 1)
-        while layer in [r['layer'] for r in s.reads]: layer += 1  # one DeltaNet head per layer
+        while layer in [r['layer'] for r in s.reads] + [a['layer'] for a in s.attns]: layer += 1  # one DeltaNet head per layer, no full attention there
         chans = [s.new(layer - 1) for _ in range(out_dim)]  # readable by that layer's MLP
         s.reads.append(dict(layer=layer, query=query, gate=gate_z, chans=chans, name=name))
         return [E({c: 1.0}) for c in chans]
@@ -169,16 +174,22 @@ class Circuit:
         position. into: per value, an existing channel to add the result to (a running total), or None for a
         fresh channel. share: for ranges.py only: the read averages this many equal keys, and one holds the value."""
         query, key, value = [lit(e) for e in query], [lit(e) for e in key], [lit(e) for e in value]
-        taken = {r['layer'] for r in s.reads} | {a['layer'] for a in s.attns}
-        layer = s.lvl(*query, *key, *value, gate) + 1
-        while layer in taken: layer += 1                 # one token mixer per layer
+        reads = {r['layer'] for r in s.reads}
+        heads = collections.Counter(a['layer'] for a in s.attns)
+        ins = [k for e in query + key + value + [lit(gate)] for k in e]
+        layer = max([s.lvl(*query, *key, *value, gate) + 1] + [s.att_at[k] + 1 for k in ins if k in s.att_at])
         into = into or [None] * len(value)
+        for e in into:                                   # a running total: after everything that reads it so far
+            if e is not None: layer = max(layer, s.rd.get(next(iter(e)), 0) + 1)
+        while layer in reads or heads[layer] >= s.MAXH: layer += 1   # DeltaNet layers hold no full attention
+        for k in ins: s.rd[k] = max(s.rd.get(k, 0), layer)
         chans = []
         for e in into:
             if e is None:
                 chans.append(s.new(layer - 1))            # readable by that layer's MLP
             else:
                 ch = next(iter(e)); s.level[ch] = max(s.level[ch], layer - 1); chans.append(ch)
+        for ch in chans: s.att_at[ch] = layer
         s.attns.append(dict(layer=layer, query=query, key=key, value=value, gate=lit(gate), beta=beta, chans=chans, share=share))
         return [E({c: 1.0}) for c in chans]
 

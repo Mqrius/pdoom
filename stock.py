@@ -31,45 +31,52 @@ def build(c, k_heads=1, v_heads=1, kdim=2, vdim=2):
     return model
 
 
-def build_attn(c, kb=1e5):
-    """Like build, but layers with an attend() get a real full-attention block (one head).
+def build_attn(c, kb=1e5, lazy=None):
+    """Like build, but layers with attend()s get a real full-attention block, one head per attend.
 
     q/k/v are the circuit's expressions on the normalised residual. Every key also gets a constant kb, so all keys
     have nearly the same length and k_norm rescales them uniformly; the query has 0 there. RoPE rotates the first
-    quarter of the head, which stays zero."""
+    quarter of the head, which stays zero. The heads of a layer share q_norm and k_norm, so the norm is set for the
+    layer's sharpest head and each other head gets a larger constant (kb * beta_max / beta): its keys come out of
+    k_norm smaller by that factor, which is its own beta.
+    lazy: a device. The layers are then made one at a time by model._fill(i), which engine.Engine calls and frees
+    after reading: the same weights, never all dense at once (with several wide heads a layer is ~2 GB of zeros)."""
     from compiler import B
-    attn_at = {a['layer']: a for a in c.attns}
+    attn_at = {}
+    for a in c.attns: attn_at.setdefault(a['layer'], []).append(a)
+    NH = max(len(v) for v in attn_at.values())
     n = max(max(len(a['query']), len(a['value'])) for a in c.attns) + 1
     D = int(np.ceil(n / 0.75 / 64)) * 64; R0 = D // 4
     cfg = Qwen3_5TextConfig(vocab_size=8, hidden_size=c.H, intermediate_size=max(c.M, 1), num_hidden_layers=c.L,
-                            num_attention_heads=1, num_key_value_heads=1, head_dim=D, hidden_act='silu',
+                            num_attention_heads=NH, num_key_value_heads=NH, head_dim=D, hidden_act='silu',
                             layer_types=['full_attention' if L + 1 in attn_at else 'linear_attention' for L in range(c.L)],
                             linear_num_key_heads=1, linear_num_value_heads=1, linear_key_head_dim=2,
                             linear_value_head_dim=2, linear_conv_kernel_dim=4, dtype='float32')
     cfg._attn_implementation = 'sdpa'
-    with torch.no_grad():
-        model = m.Qwen3_5TextModel(cfg).float().eval()
-        gain = c.rms_ref - 1.0
-        for p in model.parameters(): p.zero_()
-        model.norm.weight.fill_(gain)
-        for i, lay in enumerate(model.layers):
+    gain = c.rms_ref - 1.0
+
+    @torch.no_grad()
+    def fill(todo):                                       # (index, layer) pairs, the layers' weights all zero
+        for i, lay in todo:
             lay.input_layernorm.weight.fill_(gain); lay.post_attention_layernorm.weight.fill_(gain)
             L = i + 1
             if L in attn_at:
-                at, a = attn_at[L], lay.self_attn
-                q, g = a.q_proj.weight[:D], a.q_proj.weight[D:]
-                for r, e in enumerate(at['query']):
-                    for ch, co in e.items(): q[R0 + r, ch] = co
-                for r, e in enumerate(at['key']):
-                    for ch, co in e.items(): a.k_proj.weight[R0 + r, ch] = co
-                a.k_proj.weight[D - 1, 0] = kb / B
-                for ch, co in at['gate'].items(): g[:, ch] = co
-                for r, e in enumerate(at['value']):
-                    for ch, co in e.items(): a.v_proj.weight[r, ch] = co
-                for r, ch in enumerate(at['chans']): a.o_proj.weight[ch, r] = 1.0
+                a = lay.self_attn; bmax = max(at['beta'] for at in attn_at[L])
+                for h, at in enumerate(attn_at[L]):
+                    q, g = a.q_proj.weight[2 * h * D:2 * h * D + D], a.q_proj.weight[2 * h * D + D:2 * h * D + 2 * D]
+                    kw, vw = a.k_proj.weight[h * D:h * D + D], a.v_proj.weight[h * D:h * D + D]
+                    for r, e in enumerate(at['query']):
+                        for ch, co in e.items(): q[R0 + r, ch] = co
+                    for r, e in enumerate(at['key']):
+                        for ch, co in e.items(): kw[R0 + r, ch] = co
+                    kw[D - 1, 0] = kb * (bmax / at['beta']) / B
+                    for ch, co in at['gate'].items(): g[:, ch] = co
+                    for r, e in enumerate(at['value']):
+                        for ch, co in e.items(): vw[r, ch] = co
+                    for r, ch in enumerate(at['chans']): a.o_proj.weight[ch, h * D + r] = 1.0
                 # q_norm makes |q| = sqrt(D); score = q.k / sqrt(D) with |k| ~ kb, so (1 + w) = beta * kb / sqrt(D)
                 # gives a score of beta * (q . k_raw) / |q_raw|
-                a.q_norm.weight.fill_(at['beta'] * kb / D ** 0.5 - 1.0)
+                a.q_norm.weight.fill_(bmax * kb / D ** 0.5 - 1.0)
             else:
                 a = lay.linear_attn
                 a.dt_bias.fill_(1.0); a.A_log.fill_(-50.0); a.norm.weight.fill_(1.0)
@@ -80,6 +87,23 @@ def build_attn(c, kb=1e5):
                 lay.mlp.gate_proj.weight[:k] = G
                 lay.mlp.up_proj.weight[:k] = U
                 lay.mlp.down_proj.weight[:, :k] = Dn
+
+    with torch.no_grad():
+        if lazy:                                          # layers on the meta device until model._fill(i)
+            with torch.device('meta'): model = m.Qwen3_5TextModel(cfg)
+            model.eval(); model.norm.to_empty(device=lazy); model.norm.weight.fill_(gain)
+
+            def make(i):
+                lay = model.layers[i]; lay.to_empty(device=lazy)
+                with torch.no_grad():
+                    for p_ in lay.parameters(): p_.zero_()
+                fill([(i, lay)])
+            model._fill = make
+            return model
+        model = m.Qwen3_5TextModel(cfg).float().eval()
+        for p in model.parameters(): p.zero_()
+        model.norm.weight.fill_(gain)
+        fill(enumerate(model.layers))
     return model
 
 
