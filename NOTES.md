@@ -1160,6 +1160,34 @@ imp's state, position, floorz, health; flying fireballs). F2 in the window write
 the network (the copy-back must give the next recorded tic: "matches" over a 120-tic headless run). So: play, press F2
 when something looks wrong, then point at the tic numbers in the log. REC=0 turns it off.
 
+### Channels, grate list, spans (2026-11-05, owner awake: "do both")
+Full res, graph_prof (layers only; play_live copies only dirty rows): 46 -> 41 ms; channels 15,327 -> 13,111; pixel MLP
+units 2,681 -> 1,379; layers 64 -> 64 (61 before spans); every step checked by snap.py cmp (a few boundary pixels) and
+the gameplay tests.
+- **Column index by the table trick:** pixels found their column through 320 one-hot inputs (x0..x319); now `pxi`
+  and the column tokens' keys `ck1, ck2, ckpad` (thinker.read's 2ik - k^2). -316 channels, 0 pixels changed.
+- **Grate list** (`KG=4`, peeled like sprites from the lines with a see-through middle, `issee`, checks `chkg#`):
+  the wall list's entries no longer carry posts (10 per entry, tested by every pixel). A grate shows where the pixel
+  is in a post, inside its line's opening (not its own upper/lower wall) and no solid is strictly nearer; sprites
+  behind a visible grate are hidden by column-precomputed depth flags. -4 layers, -20 heads (post fetches).
+- **Spans:** per column the wall list's entry k stops rows below `lo_k` and above `hi_k`; with `B_k` = running max of
+  lo (Doom's floorclip) and `T_k` = running min of hi (ceilingclip; a 4-round Hillis-Steele scan on the column), entry
+  k owns `[B_k-1, min(B_k, T_k))` from below and `(max(T_k, B_k), T_k-1]` from above; the run between `B_K-1` and
+  `T_K-1` (nothing stops) goes to the last entry (no wall: fuzz, as before). 2K+1 span tokens per column (after the
+  columns, before the pixels: `isspan`, `spk#` its entry, `slo/shi/smid`) read their entry's fields from the column
+  (K heads into shared channels) and key their run: `[a+b, -ab]` scores `-(v-a)(v-b)`, > 0 only inside; empty runs
+  -2; plus the column's id digits (`cxh#`, `cxl#`, 2 per matching digit). A pixel's one read of the spans is a
+  bucketed lookup (the engine found it: 320 buckets of 33, every query a unique match). The pixel then only splits
+  floor / wall / ceiling by the run's floor and ceiling stops. The untextured renderer keeps the old per-slot path.
+- Left per pixel: sprite posts (KS 8 x MAXP 10: 320 units) and grate posts (160). Raising K is not free: the peels
+  are sequential (one layer each).
+
+### Next jobs the owner suggested (2026-11-05)
+- **Native Doom texture sizes** instead of everything resampled to 128x128: a visual improvement (no resampling blur
+  or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
+- **World state:** doors, lifts (elevators) etc., so the game is playable beyond the first area (sector heights are
+  already editable tokens: edit_demo; needs specials, use button, movers as thinkers).
+
 ### qwenlab (github.com/DeepakSingh98/qwenlab, read 2026-11-05)
 Qwen3.5-9B with 2,382 constructed layers appended (a tiny ML lab: trains six small transformers in DeltaNet-state
 weight memories, AdamW in-circuit). Same toolbox as qwenTPU/QwenPU (DeltaNet heads as RAM, custom tick executor with
@@ -1169,7 +1197,7 @@ layers. For us: "Qwen plays Doom through a tool call" is a possible stock-runtim
 
 ### Big picture: where to go next (discussed 2026-11-04, end of day)
 Speed and soundness levers, roughly by impact (owner agreed to note them; none started):
-1. **Spans, the way Doom renders:** walls per column (one slice, top/bottom clip, texture step), floors and ceilings
+1. **Spans, the way Doom renders (done 2026-11-05 for solid surfaces, see above):** walls per column (one slice, top/bottom clip, texture step), floors and ceilings
    per row span (R_MapPlane: constant distance along a screen row, so the texture coordinate steps linearly). Column
    and row tokens do the geometry; a pixel only finds its span and fetches a texel. Per-pixel work drops several-fold
    and stops growing with K (frees K for the far grates). The tabled "column and row spans" item.
@@ -1184,7 +1212,7 @@ Speed and soundness levers, roughly by impact (owner agreed to note them; none s
    c.on(flag, ...) is 0 wherever the flag is 0: infer each channel's token kinds), as keyon does by hand; the probe then
    only measures margins. Removes the class of bugs where the probe frame decides structure (table row 1, damage keys,
    unseen walls) and speeds planning.
-5. **Channel budget meanwhile:** ~2,200 left at full res. The column one-hots (x0..x319) could match by the table
+5. **Channel budget meanwhile (column one-hots done 2026-11-05):** ~2,200 left at full res. The column one-hots (x0..x319) could match by the table
    trick (2ik - k^2: 2 channels, not 320); pool every few-token stage by default.
 6. **A spatial index for gameplay (Doom's blockmap):** today every line copy tests every mover in 8 directions
    (lines x movers x 8); movers could fetch only lines in nearby cells with a bucketed id lookup.
