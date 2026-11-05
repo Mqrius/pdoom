@@ -52,7 +52,29 @@ def things(mp, monsters=False):
     return out
 
 
-def build(lv, mp, ml, monsters=False):
+def ui_k(stored_per_px, f):
+    """The status bar's pictures are drawn at a fixed place on the screen: one screen pixel covers f bar pixels a side
+    (f = 320 / W across, 200 / H down), stored_per_px stored texels each. Returns the box (in stored texels) one screen
+    pixel covers: the pictures are pre-filtered over it, and each screen pixel samples one texel (a clean half-size
+    status bar at 160x100, unchanged at 320x200)."""
+    return max(1, int(round(stored_per_px * f)))
+
+
+def box(im, kx, ky):
+    """Forward box filter: texel (v, u) becomes the mean of [v, v + ky) x [u, u + kx) (edges clamped); colours
+    weighted by alpha (see-through texels do not darken the edges), alpha the plain mean."""
+    if kx == ky == 1: return im
+    P_ = np.pad(im, ((0, ky - 1), (0, kx - 1), (0, 0)), mode='edge')
+    acc = np.zeros_like(im)
+    for dy in range(ky):
+        for dx in range(kx):
+            t = P_[dy:dy + im.shape[0], dx:dx + im.shape[1]]
+            acc[..., :3] += t[..., :3] * t[..., 3:]; acc[..., 3] += t[..., 3]
+    a = acc[..., 3:]; out = np.concatenate([np.where(a > 0, acc[..., :3] / np.maximum(a, 1e-9), im[..., :3]), a / (kx * ky)], 2)
+    return out
+
+
+def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
     w = lv.w; pal = w.palette() / 255.0; tx = w.textures()
     names, imgs, sizes, vsc = [], [], [], []                # vsc: stored rows per map unit (1: native rows)
     index = {}
@@ -174,13 +196,15 @@ def build(lv, mp, ml, monsters=False):
     under = np.concatenate([bar[UI_NUMY:UI_NUMY + 16, x_ - 3 * UI_DW:x_].ravel() for x_ in UI_NUM])
     fillc = np.bincount(under[under >= 0]).argmax()
 
-    def add(name, raw):
-        im, ww, hh = resample(raw)
+    def add(name, raw, k=(1, 1)):
+        im, ww, hh = resample(raw); im = box(im, *k)
         index[(name, 'ui')] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(TS / hh)
         return index[(name, 'ui')]
-    ui = dict(bar=[add('BAR%d' % i, bar[:, 64 * i:64 * i + 64]) for i in range(5)])
+    fx_, fy_ = ui_px
+    ui = dict(k=dict(bar=(ui_k(TS / 64, fx_), ui_k(TS / 32, fy_)), dig=(ui_k(TS / UI_DW, fx_), ui_k(TS / UI_DH, fy_))))
+    ui['bar'] = [add('BAR%d' % i, bar[:, 64 * i:64 * i + 64], ui['k']['bar']) for i in range(5)]
     for d_ in range(10):
-        g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g)
+        g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g, ui['k']['dig'])
         if d_ == 0: ui['dig0'] = i_
     # ---- the weapon (Doom's psprites): every frame of the gun, alone and with the muzzle flash on top, pasted on one
     # canvas in screen coordinates (the union of their rectangles; Doom's placement: x = 1 - left offset, top =
@@ -200,7 +224,8 @@ def build(lv, mp, ml, monsters=False):
         for fl in (False, True):
             cv = -np.ones((ch_, cw), int); onto(cv, GUN[0] + f + '0')
             if fl: onto(cv, GUN[2])
-            im, ww, hh = resample(cv); nm = GUN[0] + f + ('+F' if fl else '')
+            ui['k']['gun'] = (ui_k(TS / cw, fx_), ui_k(TS / ch_, fy_))
+            im, ww, hh = resample(cv); im = box(im, *ui['k']['gun']); nm = GUN[0] + f + ('+F' if fl else '')
             index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(TS / hh)
             ui['gun'][(f, fl)] = index[(nm, 'sprite')]; seen.add(ui['gun'][(f, fl)])
     ui['gcanvas'] = (x0, y0, cw, ch_)
@@ -223,7 +248,8 @@ def build(lv, mp, ml, monsters=False):
             m_ = full[fy0:fy0 + fch, fx0:fx0 + fcw] >= 0; cv[m_] = full[fy0:fy0 + fch, fx0:fx0 + fcw][m_]
             u_, v_ = (j % ncol) * fcw, (j // ncol) * fch; at[v_:v_ + fch, u_:u_ + fcw] = cv
             ui['face'].append((len(names), u_ * TS / 128.0, v_ * TS / 128.0))
-        add('FACES%d' % a_, at)
+        ui['k']['face'] = (ui_k(TS / 128, fx_), ui_k(TS / 128, fy_))
+        add('FACES%d' % a_, at, ui['k']['face'])
     ui['fcanvas'] = (fx0, fy0, fcw, fch)
     # ---- monsters: per type, a table [frame][rotation 1-8] = (texture id, width, height, left offset, top offset,
     # mirrored, present). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8

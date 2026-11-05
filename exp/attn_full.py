@@ -1276,7 +1276,7 @@ _tex = {}
 def tex_data():
     if 'v' not in _tex:
         import texdata
-        _tex['v'] = texdata.build(lv, mp, ml)
+        _tex['v'] = texdata.build(lv, mp, ml, ui_px=(320.0 / W, 200.0 / HT))   # (the bar: pre-filtered for W x HT)
     return _tex['v']
 
 
@@ -1617,26 +1617,28 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['isshot'][lay['shot']] = 1.0
         if 'ispend' in vals: vals['ispend'][lay['pend']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
+        # each screen pixel samples the centre of the first texel of its box (the pictures are pre-filtered over it)
+        kb, kd, kf, kg = (ui['k'][n_] for n_ in ('bar', 'dig', 'face', 'gun'))
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
-        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - 0.5); pix('bv', inb, Yb * 2 * (TS / 64) - 0.5)   # (64-pixel tiles, stored at TS)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - kb[0] / 2 + 0.5); pix('bv', inb, Yb * 2 * (TS / 64) - kb[1] / 2 + 0.5)   # (64-pixel tiles, stored at TS)
         dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
         for n_, right in enumerate(td.UI_NUM):
             for p_ in range(3):
                 x0 = right - (p_ + 1) * td.UI_DW
                 m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
-                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW - 0.5); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH - 0.5)
+                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW - kd[0] / 2 + 0.5); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH - kd[1] / 2 + 0.5)
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
         # (texel coordinates on whole numbers tie two texels: sampled at the centre of the texel
         # before: the left / upper one, with a clear margin, so the bar's left borders stay on screen at 160 wide,
         # where a pixel's centre falls between two bar pixels)
         fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
         m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
-        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - 0.5); pix('fv', m_, (Yb - fy0) * TS / 128.0 - 0.5)
+        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - kf[0] / 2 + 0.5); pix('fv', m_, (Yb - fy0) * TS / 128.0 - kf[1] / 2 + 0.5)
         x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - 0.5); pix('wv', m_, (Y - ytop) * TS / sh_ - 0.5)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - kg[0] / 2 + 0.5); pix('wv', m_, (Y - ytop) * TS / sh_ - kg[1] / 2 + 0.5)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
