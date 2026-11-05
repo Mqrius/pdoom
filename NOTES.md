@@ -42,6 +42,8 @@ height, and tries 5.6 degrees left and right); no infighting (monster attacks on
 new monster types; the chainsaw cycle is 9 tics (Doom's 0-tic row); weapon pickups switch a tic late; melee does not
 turn the player to the target; no reaction time (Doom: 8 tics before a first missile); no screen melt, no sounds;
 monsters do not open doors; sight is a simplified P_CheckSight; sprites take their light from their spawn sector.
+**Playtest wishes (owner, 2026-11-06):** blood particles where a shot hits a monster (Doom's P_SpawnBlood), so hits
+are obvious; more playtest notes to come.
 
 ## Token layout (in sequence order; `af.layout(c)`)
 1. **Prefix (cached by the engine, never per frame):** period tokens (wraps), texture tokens (every texture at native
