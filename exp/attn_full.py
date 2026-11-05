@@ -259,6 +259,7 @@ def _compile_vis(tex=False, control=False):
     # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel). Walls and sprites
     # are peeled into two lists, side by side in parallel heads: sprites no longer crowd walls out of theirs.
     isw = I('isw'); onlyw = isw - spr if tex else isw
+    if tex: onlyw = onlyw - I('nopeel')                       # lines that draw nothing take no slot (invisible_lines)
     key = [c.on(onlyw, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[:NL]]
     keyS = [c.on(spr, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[NL:]] if tex else None
     # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
@@ -1152,6 +1153,24 @@ def writable(c):
     return [(f, ch) for f, ch in out if ch]
 
 
+def invisible_lines():
+    """Two-sided lines that draw nothing: both sides the same floor, ceiling, flats and light, no middle texture,
+    and neither sector moved by a door, lift or floor (their heights would change). Left out of the wall list's peel:
+    each took a slot in every column it crosses (at the start, 12 of 160 columns ran out of slots before reaching a
+    solid wall). A sector edited by hand (edit_demo) could make one visible: it would not draw."""
+    LD, S_, D_ = ml.LD, mp['S'], mp['D']; moving = set()
+    for L in LD:
+        if L[3] in (1, 26, 117) and L[6] != -1: moving.add(D_[L[6]]['sec'])
+        if L[4]: moving |= {i for i, s_ in enumerate(S_) if s_['tag'] == L[4]}
+    out = np.zeros(len(LD))
+    for j, L in enumerate(LD):
+        if L[6] == -1: continue
+        a_, b_ = D_[L[5]], D_[L[6]]; sa, sb = S_[a_['sec']], S_[b_['sec']]
+        out[j] = (all(sa[k] == sb[k] for k in ('f', 'c', 'ft', 'ct', 'light')) and a_['mid'] == '-' and b_['mid'] == '-'
+                  and a_['sec'] not in moving and b_['sec'] not in moving)
+    return out
+
+
 _world = {}
 def world_data():
     """Static inputs for world_stage, from the map: per line its special (usable: a manual door (1; 117 fast; 26 is the
@@ -1524,6 +1543,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         txs, side, _, spr, see = tex_data()[:5]
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln; vals['wlen'][w] = ln / SC
         vals['issee'][w] = (side[0][:, 22] > 0) | (side[1][:, 22] > 0)        # a see-through middle: the grate list
+        vals['nopeel'][w] = invisible_lines()
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
         for s_i, pf in ((0, 'dR'), (1, 'dL')):
             for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_
