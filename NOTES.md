@@ -1182,8 +1182,20 @@ the gameplay tests.
 - Left per pixel: sprite posts (KS 8 x MAXP 10: 320 units) and grate posts (160). Raising K is not free: the peels
   are sequential (one layer each).
 
+### Native texture sizes (2026-11-05, the owner's suggestion)
+Every wall texture, flat and sprite is stored at its own size: its own columns (the renderer keeps its stored u,
+0..TS wrapped by the period tokens; a texture's columns sit TS / width apart in the fetch's nearest-column keys, so a
+64-wide texture has 64 column tokens and a 256-wide one keeps its detail) and its own rows (walls and flats tiled to
+128 rows: Doom wraps a wall column at 128; v is in texel rows: `sy` = 1, flats v = -Y SC; sprites keep their height,
+unwrapped). The status bar, digits, face atlas and gun canvas stay resampled to TSxTS (their screen coordinates are
+built for it). `texdata` returns per-texture arrays and `vsc` (stored rows per map unit); `af.tex_tokens(ids)` builds the
+prefix tokens per texture. Texture tokens 723,685 -> 327,401; full-res layers 41 -> 38 ms. The bar, face and gun now
+sample HALF on (as the scene): their whole-number coordinates had tied two texels, so the main fetch stayed soft (93%
+clear) and the bar's labels blended; now it picks hard and the bar is crisp. Not Doom-exact: a texture shorter than 128
+repeats from row 0 at 128 (Doom: garbage, "tutti-frutti").
+
 ### Next jobs the owner suggested (2026-11-05)
-- **Native Doom texture sizes** instead of everything resampled to 128x128: a visual improvement (no resampling blur
+- **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
 - **World state:** doors, lifts (elevators) etc., so the game is playable beyond the first area (sector heights are
   already editable tokens: edit_demo; needs specials, use button, movers as thinkers).
