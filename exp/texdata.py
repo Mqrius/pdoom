@@ -1,5 +1,6 @@
-"""Texture data for the map-as-tokens renderer: every wall texture, flat and sprite resampled to TSxTS (with an alpha
-channel), per wall and side the Doom alignment of its lower (or middle), upper and see-through middle texture, and the
+"""Texture data for the map-as-tokens renderer: every wall texture, flat and sprite at its native size (with an alpha
+channel; walls and flats tiled to TS rows, Doom's vertical wrap; the status bar, gun and face pictures resampled to
+TSxTS, their screen coordinates are built for that), per wall and side the Doom alignment of its lower (or middle), upper and see-through middle texture, and the
 map's things as sprite tokens. All of it is static map data, fed in as tokens."""
 import numpy as np
 
@@ -53,29 +54,38 @@ def things(mp, monsters=False):
 
 def build(lv, mp, ml, monsters=False):
     w = lv.w; pal = w.palette() / 255.0; tx = w.textures()
-    names, imgs, sizes = [], [], []
+    names, imgs, sizes, vsc = [], [], [], []                # vsc: stored rows per map unit (1: native rows)
     index = {}
+    rgba = lambda r: np.concatenate([pal[np.clip(r, 0, 255)], (r >= 0)[..., None] * 1.0], 2)
 
     def resample(raw):
         hh, ww = raw.shape
         yy = np.arange(TS) * hh // TS; xx = np.arange(TS) * ww // TS
-        r = raw[yy][:, xx]
-        return np.concatenate([pal[np.clip(r, 0, 255)], (r >= 0)[..., None] * 1.0], 2), ww, hh
+        return rgba(raw[yy][:, xx]), ww, hh
+
+    def native(raw, kind):
+        """Native columns (the renderer spaces them TS / width apart in its stored u). Rows: walls and flats tiled to TS
+        rows (Doom wraps a wall column at 128: a taller texture is cut, a shorter one repeats); a sprite keeps its own
+        rows (resampled only if taller than TS). Returns (image, width, height, stored rows per map unit)."""
+        hh, ww = raw.shape
+        if kind == 'sprite' and hh > TS: return rgba(raw[np.arange(TS) * hh // TS]), ww, hh, TS / hh
+        rows = np.arange(TS) % hh if kind != 'sprite' else np.arange(hh)
+        return rgba(raw[rows]), ww, hh, 1.0
 
     def tid(name, kind):                                    # kind: 'wall', 'flat' or 'sprite'
         key = (name, kind)
         if key in index: return index[key]
-        if name == 'F_SKY1':
-            yy = np.linspace(0, 1, TS)[:, None, None]
-            rgb = np.broadcast_to(np.array([0.30, 0.42, 0.75]) * (0.75 + 0.25 * yy), (TS, TS, 3))
-            im = np.concatenate([rgb, np.ones((TS, TS, 1))], 2); ww = hh = TS
+        if name == 'F_SKY1':                                 # (a flat: 64 map units a tile, as the texture it was)
+            yy = (np.arange(TS) % 64 / 63.0)[:, None, None]
+            rgb = np.broadcast_to(np.array([0.30, 0.42, 0.75]) * (0.75 + 0.25 * yy), (TS, 64, 3))
+            im = np.concatenate([rgb, np.ones((TS, 64, 1))], 2); ww, hh, vs = 64, 64, 1.0
         else:
             try:
                 raw = w.flat(name).astype(int) if kind == 'flat' else w.patch(name) if kind == 'sprite' else w.texture(tx, name)
-                im, ww, hh = resample(raw)
+                im, ww, hh, vs = native(raw, kind)
             except Exception:
-                im = np.concatenate([np.full((TS, TS, 3), 0.45), np.ones((TS, TS, 1))], 2); ww = hh = TS
-        index[key] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+                im = np.concatenate([np.full((TS, 64, 3), 0.45), np.ones((TS, 64, 1))], 2); ww, hh, vs = 64, TS, 1.0
+        index[key] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(vs)
         return index[key]
 
     # Doom's light: colormap level = startmap - 1280 / distance (clamped to 0..31), startmap = (15 - light/16) * 4.
@@ -119,7 +129,7 @@ def build(lv, mp, ml, monsters=False):
                     # standing on the higher floor when lower-unpegged; the opening clips it
                     mt = tid(sd['mid'], 'wall'); mw, mh = sizes[mt]
                     top = (max(fr['f'], bk['f']) + mh if lower_unpeg else min(fr['c'], bk['c'])) + sd['y']
-                    seen.add(mt); see = [mt, top / 4096.0, (top - mh) / 4096.0, TS / mw, TS / mh, 1.0]
+                    seen.add(mt); see = [mt, top / 4096.0, (top - mh) / 4096.0, TS / mw, vsc[mt], 1.0]
                     d['k18'] = sd['y'] + (mh if lower_unpeg else 0.0); d['amf18'] = float(lower_unpeg)
                     d['amc18'] = float(not lower_unpeg); d['k19'] = -mh
             E_ = ml.B[j] - ml.A[j]; ln = np.hypot(*E_)
@@ -127,8 +137,8 @@ def build(lv, mp, ml, monsters=False):
             ln_ = fr['light'] >> 4
             fake = -1 if E_[1] == 0 else (1 if E_[0] == 0 else 0); d['fake'] = fake
             sky = fr['ct'] == 'F_SKY1'
-            a[j] = [lt, lv_ + sd['y'], TS / sizes[lt][0], TS / sizes[lt][1],
-                    ut, uv_ + sd['y'], TS / sizes[ut][0], TS / sizes[ut][1],
+            a[j] = [lt, lv_ + sd['y'], TS / sizes[lt][0], vsc[lt],
+                    ut, uv_ + sd['y'], TS / sizes[ut][0], vsc[ut],
                     sd['x'] + (ln if s_i == 1 else 0.0), -1.0 if s_i == 1 else 1.0,   # u = base + sign * along
                     tid(fr['ft'], 'flat'), tid(fr['ct'], 'flat'),
                     sm(ln_ + fake), sm(ln_), 0.0 if sky else sm(ln_), ffe / 4096.0, fce / 4096.0] + see   # sky: fullbright
@@ -149,7 +159,7 @@ def build(lv, mp, ml, monsters=False):
         top = z + to
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 1.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
               0.0 if bright else sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0,
-              st, top / 4096.0, (top - sh) / 4096.0, TS / sw, TS / sh, 1.0]
+              st, top / 4096.0, (top - sh) / 4096.0, TS / sw, vsc[st], 1.0]
         sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
         spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid))
     # ---- status bar and weapon (Doom's 320x200 screen). The bar background is STBAR with the arms panel, the face and
@@ -166,7 +176,7 @@ def build(lv, mp, ml, monsters=False):
 
     def add(name, raw):
         im, ww, hh = resample(raw)
-        index[(name, 'ui')] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+        index[(name, 'ui')] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(TS / hh)
         return index[(name, 'ui')]
     ui = dict(bar=[add('BAR%d' % i, bar[:, 64 * i:64 * i + 64]) for i in range(5)])
     for d_ in range(10):
@@ -191,7 +201,7 @@ def build(lv, mp, ml, monsters=False):
             cv = -np.ones((ch_, cw), int); onto(cv, GUN[0] + f + '0')
             if fl: onto(cv, GUN[2])
             im, ww, hh = resample(cv); nm = GUN[0] + f + ('+F' if fl else '')
-            index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+            index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(TS / hh)
             ui['gun'][(f, fl)] = index[(nm, 'sprite')]; seen.add(ui['gun'][(f, fl)])
     ui['gcanvas'] = (x0, y0, cw, ch_)
     # ---- the face (Doom's status bar, ST_FACESX = 143): every face on one canvas size (the union of their
@@ -250,19 +260,19 @@ def build(lv, mp, ml, monsters=False):
         spr.append(dict(o, t=BALL, mon=BALL, dep=dep, fields=list(o['fields'][:12]) + [0.0] + list(o['fields'][13:])))
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
-    tex = np.stack(imgs)                                    # T, rows, cols, rgba
+    tex = imgs                                              # per texture: (rows, cols, rgba), native sizes
     # posts (Doom's word): each see-through column's opaque runs, as map units below the texture's top, start and end.
     # The renderer's row lookup takes row floor(vt + HALF), so a run of rows [a, b) is vt in [a - HALF, b - HALF) (it
     # said + 0.01 after the old nudge: with the half-texel shift that left half a row under each run where the run said
     # opaque but the fetched texel was the transparent one below it: dark fringes under grate bars and sprite parts).
     # Unused posts are (0, 0): an empty run.
-    posts = np.zeros((len(tex), TS, MAXP, 2))
+    posts = [None] * len(tex)                               # per see-through texture: (columns, MAXP, 2)
     for t in seen:
-        op = tex[t][..., 3] > 0.5; hs = sizes[t][1] / TS
-        for col in range(TS):
+        op = tex[t][..., 3] > 0.5; hs = 1.0 / vsc[t]; posts[t] = np.zeros((op.shape[1], MAXP, 2))
+        for col in range(op.shape[1]):
             d = np.diff(np.concatenate([[0], op[:, col].astype(int), [0]]))
             st, en = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
             while len(st) > MAXP:                            # close the smallest gap (at TS 128 one lamp has 16 runs)
                 g = int(np.argmin(st[1:] - en[:-1])); en = np.delete(en, g); st = np.delete(st, g + 1)
-            posts[t, col, :len(st), 0] = (st - HALF) * hs; posts[t, col, :len(st), 1] = (en - HALF) * hs
-    return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts, mon
+            posts[t][col, :len(st), 0] = (st - HALF) * hs; posts[t][col, :len(st), 1] = (en - HALF) * hs
+    return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts, mon, vsc

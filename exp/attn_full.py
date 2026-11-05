@@ -569,7 +569,7 @@ def _compile_vis(tex=False, control=False):
     dxp, dyp = ca - c.mul(pu, sa), sa + c.mul(pu, ca)
     X, Y = px + c.mul(dxp, tf), py + c.mul(dyp, tf)
     # (flats: map units are their native 64x64 texels; stored at TS)
-    ut = c.sel(isW, ut_w) + c.sel(isFC, X * (SC * TS / 64)) + HALF; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * (-SC * TS / 64)) + HALF
+    ut = c.sel(isW, ut_w) + c.sel(isFC, X * (SC * TS / 64)) + HALF; vt = c.sel(isW, vt_w2) + c.sel(isFC, Y * -SC) + HALF
     tid = c.sel(isW, tid_w) + c.sel(isFC, tid_f)
     u_t, v_t = wrap(ut), wrap(vt)
     for nm, e_ in (("dbg_ut", ut), ("dbg_vt", vt), ("dbg_u", u_t), ("dbg_tid", tid), ("dbg_tw", tw), ("dbg_uw", uw)): c.output(nm, e_)
@@ -1101,7 +1101,8 @@ def spr_rows():
     * 8 + rotation, e = (texture id, width, height, left offset, top offset, mirrored, present) as the fields."""
     E_ = [e for tab in tex_data()[9].values() for row in tab for e in row]
     col = lambda fn: np.array([float(fn(e)) for e in E_])
-    return dict(tid=col(lambda e: e[0]), sw=col(lambda e: TS / e[1]), sh=col(lambda e: TS / e[2]),
+    vsc = tex_data()[10]
+    return dict(tid=col(lambda e: e[0]), sw=col(lambda e: TS / e[1]), sh=col(lambda e: vsc[e[0]]),
                 fl8=col(lambda e: e[1] if e[5] else 0.0), fl9=col(lambda e: -1.0 if e[5] else 1.0),
                 k18=col(lambda e: e[4]), k19=col(lambda e: -e[2]), aoff=col(lambda e: -e[3] / SC),
                 boff=col(lambda e: (e[1] - e[3]) / SC), pres=col(lambda e: e[6]))
@@ -1163,7 +1164,7 @@ def layout(c):
     static data comes first: columns fetch see-through posts from the texture tokens (and it is the cacheable prefix)."""
     tex = 'pk1' in c.inputs
     nper = NPER[1] - NPER[0] if tex else 0
-    ntex = (len(tex_data()[0]) + len(tex_data()[4])) * TS * NBLK if tex else 0   # all textures, then see-through ones
+    ntex = sum(len(tex_tokens(ids)[0]) for ids in tex_sets()) if tex else 0   # all textures, then see-through ones
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
     ntab = thk.ntokens(c) if tex else 0                        # table rows (thinker.py: Doom's state table)
     o = dict(per=0, tex=nper, tab=nper + ntex, sec=nper + ntex + ntab)
@@ -1185,6 +1186,32 @@ def layout(c):
     return o
 
 
+def tex_sets():
+    """The two sets of texture tokens: every texture, then the see-through ones again (their own keys)."""
+    return [np.arange(len(tex_data()[0])), np.array(tex_data()[4])]
+
+
+_tt = {}
+def tex_tokens(ids):
+    """Texture tokens for textures ids, at native sizes: per texture, per column, per block of RB rows (rows padded to
+    whole blocks, transparent). Returns per token: texture id, column, block, the column's centre in stored u (0..TS:
+    TS / width apart), its RB texels (RB, rgba), and (see-through) its posts (2 MAXP)."""
+    key = tuple(int(i) for i in ids)
+    if key in _tt: return _tt[key]
+    tex, posts = tex_data()[0], tex_data()[8]
+    T, C, Bk, Pz, BL, PO = [], [], [], [], [], []
+    for t in ids:
+        im = tex[t]; nr, nc = im.shape[:2]; nb = -(-nr // RB)
+        im = np.concatenate([im, np.zeros((nb * RB - nr, nc, 4))]) if nb * RB > nr else im
+        T.append(np.full(nc * nb, t)); C.append(np.repeat(np.arange(nc), nb)); Bk.append(np.tile(np.arange(nb), nc))
+        Pz.append(np.repeat((np.arange(nc) + 0.5) * TS / nc, nb))
+        BL.append(im.transpose(1, 0, 2).reshape(nc, nb, RB, 4).reshape(-1, RB, 4))
+        po = posts[t] if posts[t] is not None else np.zeros((nc, MAXP, 2))
+        PO.append(np.repeat(po.reshape(nc, 2 * MAXP), nb, axis=0))
+    _tt[key] = tuple(np.concatenate(a) for a in (T, C, Bk, Pz, BL, PO))
+    return _tt[key]
+
+
 _pre_in = {}
 def prefix_inputs(c):
     """The prefix tokens' non-zero inputs (row, channel, value), never a dense matrix: periods, then the texture
@@ -1201,23 +1228,20 @@ def prefix_inputs(c):
     nn = np.arange(*NPER); rp = np.arange(len(nn))
     pk1, pk2 = 2 * (nn + 0.5), 1.0 - (nn + 0.5) ** 2          # + 1: the winner scores >= x^2 + 3/4, above 0
     put(rp, 'pn', nn); put(rp, 'pk1', pk1); put(rp, 'pk2', pk2); put(rp, 'pkpad', pad(pk1 ** 2 + pk2 ** 2))
-    start = len(nn); ids_ = {'t': np.arange(len(txs)), 's': np.array(see)}
-    for pf in 'ts':
-        nt = len(ids_[pf]); rows = start + np.arange(nt * TS * NBLK); start = rows[-1] + 1
-        ti = np.repeat(ids_[pf], TS * NBLK); cc = np.tile(np.repeat(np.arange(TS), NBLK), nt); bb = np.tile(np.arange(NBLK), nt * TS)
+    start = len(nn)
+    for pf, ids in zip('ts', tex_sets()):
+        ti, cc, bb, pos, blk, po_ = tex_tokens(ids)
+        rows = start + np.arange(len(ti)); start = rows[-1] + 1
         for i in range(nhi()): put(rows, '%sh%d' % (pf, i), ti // 16 == i)
         for i in range(16): put(rows, '%sl%d' % (pf, i), ti % 16 == i)
         for i in range(NBLK): put(rows, '%sb%d' % (pf, i), bb == i)
         put(rows, 'tbn', bb)                                       # the block's number (fetch returns it)
-        k1, k2 = 2 * (cc + 0.5), -(cc + 0.5) ** 2
+        k1, k2 = 2 * pos, -pos ** 2                                # nearest column centre (stored u: TS / width apart)
         put(rows, pf + 'k1', k1); put(rows, pf + 'k2', k2); put(rows, pf + 'kpad', pad(3 * 100.0 ** 2 + k1 ** 2 + k2 ** 2))
-        sub_ = txs[ids_[pf]]                                       # T, rows, cols, rgba
-        blk = sub_.transpose(0, 2, 1, 3).reshape(nt, TS, NBLK, RB, 4).reshape(-1, RB, 4)   # per (texture, column, block)
         for r in range(RB):
             for ch in range(3): put(rows, 'tx%d' % (3 * r + ch), blk[:, r, ch])
             put(rows, 'ta%d' % r, blk[:, r, 3])
         if pf == 's':                                          # posts: (start, end) x MAXP per (texture, column)
-            po_ = np.repeat(tex_data()[8][ids_[pf]].reshape(-1, 2 * MAXP), NBLK, axis=0)
             for i in range(2 * MAXP): put(rows, 'tp%d' % i, po_[:, i])
     tabs, start = thk.prefix_puts(c, start)                     # then the tables' rows
     for rows, name, vals_ in tabs: put(rows, name, vals_)
@@ -1461,21 +1485,22 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
-        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64)); pix('bv', inb, Yb * 2 * (TS / 64))   # (64-pixel tiles, stored at TS)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) + HALF); pix('bv', inb, Yb * 2 * (TS / 64) + HALF)   # (64-pixel tiles, stored at TS)
         dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
         for n_, right in enumerate(td.UI_NUM):
             for p_ in range(3):
                 x0 = right - (p_ + 1) * td.UI_DW
                 m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
-                dsum['du'] += m_ * (X - x0) * TS / td.UI_DW; dsum['dv'] += m_ * (Yb - td.UI_NUMY) * TS / td.UI_DH
+                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW + HALF); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH + HALF)
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
+        # (texel coordinates on whole numbers tie two texels: sampled HALF on, as the scene's, the upper one wins)
         fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
         m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
-        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0); pix('fv', m_, (Yb - fy0) * TS / 128.0)
+        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 + HALF); pix('fv', m_, (Yb - fy0) * TS / 128.0 + HALF)
         x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_); pix('wv', m_, (Y - ytop) * TS / sh_)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ + HALF); pix('wv', m_, (Y - ytop) * TS / sh_ + HALF)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
