@@ -1072,7 +1072,7 @@ the MLP from the compiler's sparse matrices. `exp/setup_check.py`: identical to 
 order; snap.py cmp: 0 pixels differ. The stock model is unchanged (the "runs in plain transformers" check).
 **Planning now:** full res ~13 + 35 + 20 + 7 s (~1.3 min, from ~6); 160x100 plans in ~37 s.
 
-### Open from the owner's playtest (2026-11-04, after imps fight back)
+### Open from the owner's playtest (2026-11-04, after imps fight back; all done 2026-11-05, see below)
 - **Imps don't collide with solid things** (barrels, pillars, lamps: the player's movement tests them, the movers' line
   tests do not: `lw` excludes the thing copies), nor with each other. They walk through grates (possibly the same
   cause, or a grate line not flagged blocking: check) and won't walk onto the "beds" in the start area.
@@ -1113,6 +1113,52 @@ non-zero on which tokens:
   (first layer where a token holds a non-zero the analysis calls 0), `exp/head_of.py` (which attend is head (l, h)).
 - Not done: token groups and units per group could also come from the structure (they already follow from the open
   and visible sets, which are now structural); probe-free planning would still need margins (hard picks, lookups).
+
+### The owner's playtest items, done (2026-11-05)
+- **Wall phasing: not a movement bug.** `exp/imp_phase.py W H K [tics] [walk]` wakes every imp and checks every move
+  against Doom's rules in Python (box touching a blocking line, the centre crossing a one-sided line, too low an
+  opening or too high a step, solid things, other imps, floorz). 600 tics (player walking a loop), 2,595 moves: no
+  wall or opening violations, before or after the fixes below. What did look like phasing, in the renderer: a
+  sprite picture is wider than its thing (attack frames: arms out), and the per-column depth test cut it where it
+  crossed a wall's line (sinking into walls it stands against; poking through walls it stands behind). Now Doom's
+  rule (R_DrawSprite): a wall hides a sprite only when the sprite's centre is behind the wall's line (the line's
+  inverse depth on the centre's column, `ia + uT ib`; sprite slots carry uT, wall slots ia, ib), and never when the
+  wall is > 32 units behind it at this column (Doom skips segs wholly behind: a line's far extension must not clip).
+  `exp/sprite_wall.py` shows it (an attacking imp against the start room's north wall, seen along it). 0 pixels
+  changed on the snap views; one more layer (64), +2 ms at full res.
+- **Grates:** every grate line is flagged blocking or has an opening under 56 (the start room's, line 1052: 40), so
+  Doom blocks them too, and the movement check confirms the imps never cross one.
+- **Solid things and other imps block imps** (PIT_CheckThing): thing copies test each step's box (strict overlap,
+  Doom's things are infinitely tall; fireballs explode on them too). Imps: each decision token reads every mover's
+  position and liveness (one equal-weight read); a step towards a live imp within 56 per axis is blocked (the boxes
+  touch at 40, and both may step in the same tic: Doom moves them one after another), a step away is free (so
+  overlapping imps part). Fireballs still pass other imps (Doom: they explode on them without damage; not done).
+- **Floorz (the "beds", and sprites drawn at the wrong height):** an imp kept its spawn sector's floor. Now Doom's
+  floorz (P_CheckPosition), on the line copies in parallel with the existing reads (no extra depth): the highest
+  opening bottom of the two-sided lines the box touches (a max-read: keys 2 + bot/256, the own key 1 means "none");
+  touching none, the centre's sector floor `mcf`, which only changes when the centre crosses a line (and the box then
+  touches it): the centre-side floor of the nearest touched segment (a second max-read, keys 2 - distance/64; the
+  distance to the segment, not the line: a short segment's extension once won and gave the wrong side). One tic of
+  lag right after a step (computed where the imp stood this tic). `mz` is now every mover's bottom: the sprite's
+  height too (texdata: imps' af18 = 0). New inputs `mcf`, `llen` (line length); FEED copies `mcf`. The embed takes an
+  imp's floor from its sector id (tests move imps and set only 'sec'). imp_phase: 919 checks off the spawn floor,
+  all equal to Doom's floorz.
+- **Bullets pass what is not shootable** (MF_SHOOTABLE): sprite field 13 (unused for sprites) = shootable (a live imp;
+  `shoot` input: barrels, which only stop bullets for now); the crosshair aims at the first shootable sprite in front of
+  the wall, folded into the same step as visibility (no extra layer). `exp/shoot_through.py`: the crosshair shows a
+  lamp, shots hit the imp behind it until it dies, then the one behind that.
+- Still open: an imp's light comes from its spawn sector (sprite field 12 via its static 'sec'); fireballs vs other
+  imps; barrels have no health; Doom's pistol spread on refire (the crosshair is always exact).
+- Channels at full res: 15,327 of 16,384 (the cliff is close: pool new gameplay stages, see big-picture item 5).
+
+### The play recorder (2026-11-05, the owner's suggestion)
+play_live records every tic without stopping (`exp/playrec.py`): the host's inputs for that tic (af.writable's
+channels on the player and mover rows, ~1.5 KB a tic) to `exp/recs/rec_<time>.npz` (saved every 350 tics and at the
+end), and a readable line per tic to `logs/play_<time>.log` (player position, angle, health, ammo, buttons; every awake
+imp's state, position, floorz, health; flying fireballs). F2 in the window writes a MARK line. `exp/replay.py REC|last
+[t0 [t1 [step]]]` rebuilds those tics exactly (a picture, or a numbered contact sheet) and checks the recording against
+the network (the copy-back must give the next recorded tic: "matches" over a 120-tic headless run). So: play, press F2
+when something looks wrong, then point at the tic numbers in the log. REC=0 turns it off.
 
 ### qwenlab (github.com/DeepakSingh98/qwenlab, read 2026-11-05)
 Qwen3.5-9B with 2,382 constructed layers appended (a tiny ML lab: trains six small transformers in DeltaNet-state
@@ -1213,6 +1259,10 @@ it assumes (all plan-time decisions are made on one probe frame and fixed until 
     headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`;
   - speed tools: `graph_prof.py` (each layer's graph timed, lookups found), `head_time.py` (each head eager),
     `pixel_units.py` (a pixel's MLP units by source line), `kernel_prof.py` (torch.profiler: useless on this build);
+  - play recordings: `playrec.py` (play_live's recorder), `replay.py REC|last [t0 [t1 [step]]]`;
+  - gameplay checks: `imp_phase.py` (every imp move vs Doom's rules), `shoot_through.py` (bullets pass non-shootables),
+    `shoot_test.py`, `attack_test.py`; `sprite_wall.py` (sprite clipping against walls);
+  - structural planning debug: `struct_trace.py`, `struct_sound.py`, `head_of.py`;
   - monsters: `imp_test.py` (8 rotations, then 48 tics of the thinker vs its Python reference), `imp_walk.py W H K [tics] [x y]` (an imp walking);
     `stack_test.py W H K [x,y,deg ...]` (see-through stacking: sprites moved into a row);
   - `tex_test.py`, `fps.py`, `engine_test.py`, `engine_prof.py`, `bf16_test.py`, `seams.py`, `show.py`.
