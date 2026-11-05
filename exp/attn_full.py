@@ -1485,22 +1485,23 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
-        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) + HALF); pix('bv', inb, Yb * 2 * (TS / 64) + HALF)   # (64-pixel tiles, stored at TS)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - HALF); pix('bv', inb, Yb * 2 * (TS / 64) - HALF)   # (64-pixel tiles, stored at TS)
         dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
         for n_, right in enumerate(td.UI_NUM):
             for p_ in range(3):
                 x0 = right - (p_ + 1) * td.UI_DW
                 m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
-                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW + HALF); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH + HALF)
+                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW - HALF); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH - HALF)
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
-        # (texel coordinates on whole numbers tie two texels: sampled HALF on, as the scene's, the upper one wins)
+        # (texel coordinates on whole numbers tie two texels: sampled HALF before: the left / upper one wins, so the
+        # bar's left borders stay on screen at 160 wide, where a pixel's centre falls between two bar pixels)
         fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
         m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
-        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 + HALF); pix('fv', m_, (Yb - fy0) * TS / 128.0 + HALF)
+        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - HALF); pix('fv', m_, (Yb - fy0) * TS / 128.0 - HALF)
         x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ + HALF); pix('wv', m_, (Y - ytop) * TS / sh_ + HALF)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - HALF); pix('wv', m_, (Y - ytop) * TS / sh_ - HALF)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
