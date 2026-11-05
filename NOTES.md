@@ -1329,6 +1329,22 @@ Order agreed with the owner: pickups and keys, then dying and the exit, then the
 - Not done: the screen melt between level and tally, the tally's sounds, "you are here" on the next map, monsters
   opening doors, crushing; the player's death scream and corpse (not visible in first person anyway).
 
+### Vertical bar artefacts: a sliver run took the column (2026-11-05, owner's playtest snaps)
+- The owner's two snaps (one wrong column each) were rebuilt exactly (fp32 = float64: the network's real answer).
+  `exp/col_check.py snap.npz | x y angle` compares every pixel's wall (d0..d2) with truth25's ray cast and, built with
+  `DBGCOL=1` (extra debug outputs; its own cache key), prints the bad column's wall list, its span runs and the run
+  each pixel matched. The column's list and runs were right; every wrong pixel had matched a run of near-zero width
+  (a door frame's lower run, [-0.0142, -0.0142)) whose `valid` step had overshot to 1.03: the key's penalty
+  -2 (1 - valid) became a +0.06 bonus, above any real run's score (~0.005 for a far wall's narrow window). Fix: the
+  penalty is -2 relu(1 - valid) (it can never reward).
+- `exp/col_sweep.py W H K [poses]`: random poses, wrong-wall columns (pixels the ray cast credits to invisible lines
+  are skipped: it credits floors to them, the renderer skips those lines). After the fix: K=24 0.04% of columns
+  (5 single columns in 40 views, not yet looked at), K=16 0.66% (mostly lists running out of slots).
+- The owner's snapshots were taken at K=16 (an explicit argument to play_live): use 24 (the default).
+- `exp/play_doom.py`: real Doom (ViZDoom, freedoom1 E1M1, skill 3, status bar, real time) to compare by hand.
+- A full-res DBGCOL compile/plan crashed the owner's PC (PSU power spikes, 2026-11-05; a new PSU is coming): keep GPU
+  runs small until then.
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).

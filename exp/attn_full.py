@@ -455,6 +455,10 @@ def _compile_vis(tex=False, control=False):
             slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
                          [q[2], q[3], f_[13], f_[14], p[11], p[12]])
             IAW = len(slots[-1]) - 2                           # its line's inverse depth on u, ia + u ib (sprite clipping)
+            if DBGCOL:                                         # (debugging: each column's list, exp/col_check.py)
+                kk_ = len(slots) - 1
+                for nm_, e_ in [('id', p[0] * 256.0 + p[1] * 16.0 + p[2]), ('t', t)] + [('th%d' % h, thr[h]) for h in range(4)]:
+                    c.output('dbg_c%d_%s' % (kk_, nm_), c.on(iscol, e_))
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
             # 22-23 1/dh, 24-25 flat light, 26-27 the line's ia, ib
         else:
@@ -523,14 +527,20 @@ def _compile_vis(tex=False, control=False):
         a_ = c.on(slo, Bp) + c.on(shi, Tk + ov) + c.on(smid, Bk)            # the run [a, b) in v
         b_ = c.on(slo, Bk - ov) + c.on(shi, Tp) + c.on(smid, Tk)
         valid = c.cstep(c.clamp1((b_ - a_) * 1e4) - 0.5, S=100)
+        if DBGCOL:
+            for nm_, e_ in (('a', a_), ('b', b_), ('valid', valid), ('id', F_[0] * 256.0 + F_[1] * 16.0 + F_[2])):
+                c.output('dbg_s_' + nm_, c.on(isspan, e_))
         # the key: -(v - a)(v - b) = v (a + b) - a b is > 0 inside the run, the best there; an empty run scores -2. With
         # the column's id digits (2 per matching digit) the engine buckets the keys by column (a lookup).
-        skey = [c.on(isspan, c.sel(valid, a_ + b_)), c.on(isspan, c.sel(valid, -c.mul(a_, b_)) - 2.0 * (1.0 - valid))]
+        # (the penalty is relu(1 - valid): valid's step overshoots to ~1.03 for runs of near-zero width, and 2 (1 - valid)
+        # then was a bonus of 0.06, more than any real run's score (~0.005 for a far wall): one sliver took the column)
+        skey = [c.on(isspan, c.sel(valid, a_ + b_)), c.on(isspan, c.sel(valid, -c.mul(a_, b_)) - 2.0 * c.relu(1.0 - valid))]
         skey += [c.on(isspan, d_ * 2 ** 0.5) for d_ in cxd]
         skeys = [[c.on(spg[g], z) for z in skey] for g in range(WG)]   # per group its own keys (only its spans)
         side = lambda i_lo, i_hi: c.on(slo, F_[i_lo]) + c.on(shi, F_[i_hi])   # the lower or the upper wall's field
         spvals = [F_[0], F_[1], F_[2], F_[7], F_[8]] + [side(9 + i, 13 + i) for i in range(4)] +                  [F_[17], F_[19], F_[24], F_[18], F_[20], F_[25], F_[21], F_[5], F_[6], 1.0 - smid, F_[IAW], F_[IAW + 1],
                   F_[22], F_[23]]
+        if DBGCOL: spvals += [a_, b_, valid]                  # (debugging: the run a pixel matched)
         spvals = [c.on(isspan, z) for z in spvals]
         # span: 0-2 id, 3 t, 4 u, 5-8 wall tid, v, sx, sy, 9-11 floor tid, height, light, 12-14 the ceiling's, 15 wall
         # light, 16 floor stop, 17 ceiling stop (thresholds on v), 18 has a wall (not the middle run), 19-20 ia ib,
@@ -594,6 +604,8 @@ def _compile_vis(tex=False, control=False):
     sps_ = [c.attend([d_ * 2 ** 0.5 for d_ in cxd] + [v, lit(1.0)], skeys[g][2:] + skeys[g][:2], spvals, ispix * 50.0 - 25.0,
                      beta=1e7 * 2.3) for g in range(WG)]
     dg = [sp_g[3] + 100.0 * (1.0 - sp_g[18]) for sp_g in sps_]
+    if DBGCOL:
+        for i_, nm_ in enumerate(('pa', 'pb', 'pvalid')): c.output('dbg_' + nm_, sps_[0][-3 + i_])
     # g wins against h when nearer (on an exact tie: the lower group); clamp first, so the step stays sharp
     le = lambda g, h: c.cstep(c.clamp1((dg[h] - dg[g] + (2e-5 if h > g else -2e-5)) * 1e3), S=1e3)   # (as nearer_than)
     win = [c.cstep(sum((le(g, h) for h in range(WG) if h != g), lit(0.0)) - (WG - 1.5), S=100) for g in range(WG)]
@@ -1694,7 +1706,8 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
+DBGCOL = os.environ.get('DBGCOL', '0') != '0'
+ENVS = ('DBGCOL', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
