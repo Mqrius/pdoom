@@ -18,6 +18,7 @@ dsec = af.mp['D'][af.ml.LD[LINE][6]]['sec']; srow = lay['sec'] + dsec
 fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
 eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs())
+eng.capture(x); DIRTY = fb.dirty.cuda()                        # as play_live runs it: graphs, only the written rows copied
 W_ = af.world_data(); top = float(W_['sec']['sdtop'][dsec]); fl0 = float(af.mp['S'][dsec]['f'])
 print(f'door line {LINE}: sector {dsec}, floor {fl0:.0f}, ceiling {float(x[srow, ch("sc")]):.0f}, opens to {top:.0f}; '
       f'player at ({P[0]:.0f}, {P[1]:.0f})', flush=True)
@@ -42,7 +43,7 @@ for t in range(T + 40):
     b = ct.button_inputs(1 if act == 'fwd' else 0, 0, 0)
     for k, v in b.items(): x[pl, ch(k)] = v
     x[pl, ch('buse')] = 1.0 if act == 'use' else 0.0
-    o = eng(x, OC); o = o * (BALL / o[:, :1])
+    o = eng(x, OC, dirty=DIRTY); o = o * (BALL / o[:, :1])
     if t % 8 == 0: imgs.append(np.nan_to_num(o[lay['pix']:lay['pix'] + npix, 1:4].cpu().numpy()).reshape(af.HT, af.W, 3).clip(0, 1))
     fb.apply(x, o)
     if t < T:

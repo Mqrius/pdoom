@@ -20,10 +20,10 @@ def demo_imp():
 def chans(c):
     """Per row kind: the input names recorded (what the host may write there: af.writable, by name)."""
     names = {v: k for k, v in c.inputs.items()}
-    out = {'player': [], 'movers': [], 'sectors': []}
+    out = {'player': [], 'movers': [], 'sectors': [], 'pickups': []}
     for fl, ch in af.writable(c):
         kind = {c.inputs.get('isply'): 'player', c.inputs.get('ismon'): 'movers',
-                c.inputs.get('issec'): 'sectors'}.get(fl[0]) if len(fl) == 1 else None
+                c.inputs.get('issec'): 'sectors', c.inputs.get('ispick'): 'pickups'}.get(fl[0]) if len(fl) == 1 else None
         if kind: out[kind] += [names[k] for k in ch if names[k] not in out[kind]]
     return out
 
@@ -35,8 +35,10 @@ class Recorder:
         s.pch = torch.tensor([c.inputs[k] for k in s.names['player']], device=x.device)
         s.mch = torch.tensor([c.inputs[k] for k in s.names['movers']], device=x.device)
         s.sch = torch.tensor([c.inputs[k] for k in s.names['sectors']], device=x.device, dtype=torch.long)
+        s.kch = torch.tensor([c.inputs[k] for k in s.names['pickups']], device=x.device, dtype=torch.long)
+        s.krows = torch.nonzero(x[:, c.inputs['ispick']] > 0.5).flatten() if 'ispick' in c.inputs else torch.zeros(0, dtype=torch.long, device=x.device)
         lay = af.layout(c); s.srows = torch.arange(lay['sec'], lay['sec'] + len(af.mp['S']), device=x.device)
-        s.P, s.M, s.S, s.marks = [], [], [], []
+        s.P, s.M, s.S, s.K, s.marks = [], [], [], [], []
         stamp = time.strftime('%Y%m%d_%H%M%S'); os.makedirs(REC_DIR, exist_ok=True); os.makedirs('logs', exist_ok=True)
         s.path = os.path.join(REC_DIR, f'rec_{stamp}.npz'); s.logpath = os.path.join('logs', f'play_{stamp}.log')
         s.meta = dict(meta, W=af.W, H=af.HT, K=af.K)
@@ -50,6 +52,7 @@ class Recorder:
         p = x[s.pl, s.pch].float().cpu().numpy(); m = x[s.mrows][:, s.mch].float().cpu().numpy()
         s.P.append(p); s.M.append(m)
         sv = x[s.srows][:, s.sch].float().cpu().numpy() if len(s.sch) else np.zeros((0, 0)); s.S.append(sv)
+        s.K.append(x[s.krows][:, s.kch].float().cpu().numpy() if len(s.kch) and len(s.krows) else np.zeros((0, 0)))
         ln = s.line(len(s.P) - 1, p, m)
         if len(s.sch):                                             # sectors in motion (doors, lifts)
             S_ = {k: sv[:, j] for j, k in enumerate(s.names['sectors'])}
@@ -66,7 +69,8 @@ class Recorder:
         ang = np.degrees(np.arctan2(P.get('sa', 0.0), P.get('ca', 1.0)))
         btn = ''.join(k_ for k_, n_ in (('W', 'bfw'), ('S', 'bbk'), ('D', 'bsr'), ('A', 'bsl'), ('F', 'bfire')) if P.get(n_, 0) > 0.5)
         out = [f'tic {t:5d}  player ({P.get("px", 0) * SC:7.1f},{P.get("py", 0) * SC:7.1f}) z {P.get("pz", 0):5.1f} '
-               f'ang {ang:6.1f} hp {P.get("hp", 0):3.0f} am {P.get("am", 0):3.0f} {btn:5s}']
+               f'ang {ang:6.1f} hp {P.get("hp", 0):3.0f} ap {P.get("ap", 0):3.0f} am {P.get("am", 0):3.0f} '
+               f'sh {P.get("sh", 0):2.0f} keys {"".join(k_ for k_, n_ in (("B", "kb"), ("Y", "ky"), ("R", "kr")) if P.get(n_, 0) > 0.5) or "-":3s} {btn:5s}']
         for i, row in enumerate(m):
             M = dict(zip(s.names['movers'], row)); st = th.STATES[int(round(M['mst']))][0]
             if i < s.NI and st.startswith('TROO_STND'): continue          # asleep: nothing to say
@@ -79,6 +83,7 @@ class Recorder:
     def save(s):
         if not s.P: return
         np.savez(s.path, P=np.stack(s.P), M=np.stack(s.M), S=np.stack(s.S), snames=np.array(s.names['sectors']),
+                 K=np.stack(s.K), knames=np.array(s.names['pickups']), krows=s.krows.cpu().numpy(),
                  pnames=np.array(s.names['player']),
                  mnames=np.array(s.names['movers']), marks=np.array(s.marks, int), mrows=s.mrows.cpu().numpy(),
                  pl=s.pl, meta=repr(s.meta))
@@ -98,3 +103,7 @@ def restore(c, x, rec, t, pl, mrows):
         sch = torch.tensor([c.inputs[str(k)] for k in rec['snames']], device=x.device)
         lay = af.layout(c); sr = torch.arange(lay['sec'], lay['sec'] + rec['S'].shape[1], device=x.device)
         x[sr[:, None], sch[None, :]] = torch.as_tensor(rec['S'][t], device=x.device, dtype=x.dtype)
+    if 'knames' in rec and len(rec['knames']) and rec['K'].shape[1]:   # the pickups taken
+        kch = torch.tensor([c.inputs[str(k)] for k in rec['knames']], device=x.device)
+        kr = torch.as_tensor(rec['krows'], device=x.device)
+        x[kr[:, None], kch[None, :]] = torch.as_tensor(rec['K'][t], device=x.device, dtype=x.dtype)

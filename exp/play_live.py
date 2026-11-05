@@ -35,7 +35,7 @@ mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'ms
 import thinker as th
 if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
-dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
+dirty = torch.unique(torch.cat([torch.tensor([pl], device='cuda'), mrows, fb.dirty.cuda()]))   # (+ sectors, pickups: doors, lifts, items taken)
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
 
@@ -119,7 +119,7 @@ while running:
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
-    o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
+    o = eng(x, OC, dirty=dirty)                               # only the rows the host writes change
     sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)

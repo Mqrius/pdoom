@@ -26,7 +26,7 @@ row, dec = int(mrows[0]), int(drows[0]); pe = lay['pend']
 x[row, ch('mst')], x[row, ch('mtics')] = th.SID['TROO_RUN1'], 0.0          # this imp is awake
 x[pl, ch('bfire')] = 1.0                                                  # fire held throughout
 fb = af.Feedback(c, x, 4)                                                 # the copy-back (af.FEED)
-LOG = ['dbg_fire', 'dbg_shid', 'dbg_dsum']
+LOG = ['dbg_fire', 'dbg_shid', 'dbg_dsum', 'nam']   # (nam: the shot's ammo; the host copies the player's last token's, + pickups)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs[k])) for k in LOG]
 col = dict(fb.col, **{k: 4 + len(fb.OC) + j for j, k in enumerate(LOG)})
 eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + fb.rows + mrows.tolist(), OC)

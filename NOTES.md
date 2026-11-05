@@ -309,8 +309,8 @@ Baseline 351 ms a frame at 160x100 (58 layers, ~80 heads); `snap.py ... cmp sl` 
    (hiprtc, as in the ROCm notes) for the sparse MLP; then prefix caching of the static tokens.
 4. **Monsters as state tokens (4a DONE: rotations and walk animation; not moving yet).**
    - Decision (for review): **imps only** (`texdata.MONTYPES`). One type's walk frames x rotations is 20 textures
-     (Doom stores rotation pairs as one lump, e.g. TROOA2A8: 2 as is, 8 mirrored); we are at 224 of the 256 that
-     two base-16 digits allow. More types need 3-digit texture ids (one-hots in `onehots()`, the texture keys).
+     (Doom stores rotation pairs as one lump, e.g. TROOA2A8: 2 as is, 8 mirrored); (2026-11-05: no longer a limit:
+     `nhi()` widens the high digit with the texture count, so ids are not capped at 256).
    - The 10 E1M1 imps are sprite tokens with `ismon`, a facing (`mca`, `msa`) and a tic counter `mtic`. The network
      picks Doom's rotation image, `(angle to the camera - facing + 202.5 deg) / 45` (three sign tests after a fixed
      turn), and the walk frame (A A B B C C D D, 3 tics each, from `mtic`); the image's texture id, size, offsets
@@ -1255,6 +1255,42 @@ here. So `WG=1` (sequential) is the default. Found on the way (kept, both modes)
   each peel considers a few hundred lines. **For raw speed:** big-picture items 2 (per-group residual storage) and 3
   (fusing runs of MLP-only layers).
 
+### Pickups, keys, armour, palette flashes, more status bar (2026-11-05, gameplay step 1 of the owner's list)
+Order agreed with the owner: pickups and keys, then dying and the exit, then the other monster types (E1M1 at skill 3:
+10 shotgun guys, 4 zombiemen, 5 demons besides the 10 imps), then weapons (shotgun, chainsaw, fist, switching).
+- **Pickups** (`texdata.PICKUPS`: health, armour, ammo of all four kinds, keys, berserk, soulsphere, the chainsaw) are
+  the sprite tokens they already were, plus `ispick` and static inputs: the state each checks (`pn_<state>` one-hot,
+  `pcap`; `palw`: always taken) and what it gives (`pg_<bucket>`, `texdata.PGAIN`). `pickup_stage` on the item's own
+  token: touched when the player's last step ended with the boxes overlapping strictly (20 + 16; only after a step:
+  P_TryMove), heights within [-8, 56], alive, wanted; output `ngone` (copied back into `gone`, FEED 'pick' ->
+  'pickups'), and `gone` is subtracted from the sprite's present field (no longer drawn).
+- **The player's last token** sums what was taken this tic (`thinker.sum_read`, one more read: up to 16 items a tic)
+  and applies Doom's caps (health/armour to 100 never lowered, bonuses to 200; ammo maxima 200/50/50/300; keys; armour
+  type: suits set it, a bonus gives type 1 if none). Ammo: the shot token's count after firing is read here, plus
+  pickups (FEED copies `npam` now). Several items in one tic are summed (Doom: one at a time; only differs when caps
+  interact in the same tic).
+- **Armour** (P_DamageMobj): saved = damage / 3 (green) or / 2 (blue), at most what is left (then the type goes).
+- **Palette flashes** (ST_doPaletteStuff): `dcnt` (damagecount: + damage, at most 100) red, else `bcnt` (bonuscount,
+  + 6 an item) gold; both count down a tic. PLAYPAL's palettes are exact linear blends of the base towards one
+  colour (fitted to < 1/255, `pal_rows`), so each pixel does colour * (1 - pf) + (ptr, ptg, ptb), status bar included.
+- **Status bar:** every number of `texdata.UI_NUMS` (the three big ones and Doom's small ammo table, with its maxima
+  pasted static), the key boxes (`UI_KEYS`: blue, yellow, red; skulls count as their card and show the card), the arms
+  panel numbers (static: pistol owned). `exp/hud_snap.py W H K state=value...` shows the bar enlarged.
+- **Locked doors:** 26/27/28 (DR with blue/yellow/red key) are usable only with the key (`lkb/lky/lkr`). E1M1's blue
+  door (line 421, sector 71).
+- **Bug found and fixed on the way: play_live never showed world state.** The engine's fused frames copy only the
+  rows the host marks dirty, and play_live marked the player and monsters only, so doors and lifts (sector rows) moved
+  in the network's outputs but never in what was rendered; the tests copied whole frames and passed. Feedback now
+  lists every row it writes (`fb.dirty`), play_live uses it, and door_test, pickup_test and armour_test run as
+  play_live does (graphs, dirty rows).
+- Tests: `pickup_test.py` (17 walks onto items with set health/armour/ammo, every tic vs a reference written from
+  P_TouchSpecialThing, every item in reach, palette included; the blue door without and with the key),
+  `armour_test.py` (green, blue, running out, none; every tic incl. the red palette). All match; imp, attack, shoot,
+  door, lift, ride tests still pass (shoot_test reads the shot's `nam` itself now).
+- Cost: full res 43 -> 44 ms of layers (74 layers; x still 16,384 wide).
+- Not done: weapons switching on pickup (chainsaw, berserk fist), backpack, other powerups, dropped items (monsters'
+  drops), pickup messages and sounds, the face's evil grin.
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
@@ -1357,7 +1393,8 @@ it assumes (all plan-time decisions are made on one probe frame and fixed until 
   - `move_ref.py`: movement in Python (the reference); `move_probe.py`, `move_cmp.py`: against ViZDoom;
   - `play_net.py`: closed-loop play beside ViZDoom;
   - `play_live.py`: the live window (WASD, mouse; `IMP=1` an imp in front; `FRAMES=n` + `SDL_VIDEODRIVER=dummy`
-    headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`;
+    headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`; `pickup_test.py`, `armour_test.py`, `hud_snap.py`
+    (pickups, armour, the status bar);
   - speed tools: `graph_prof.py` (each layer's graph timed, lookups found), `head_time.py` (each head eager),
     `pixel_units.py` (a pixel's MLP units by source line), `kernel_prof.py` (torch.profiler: useless on this build);
   - play recordings: `playrec.py` (play_live's recorder), `replay.py REC|last [t0 [t1 [step]]]`;

@@ -36,7 +36,9 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), llen=(0.0, 4096.0), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 255.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0))   # every other input is a flag (ranges.py)
+              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 255.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
+              am=(0.0, 200.0), hp=(0.0, 200.0), ap=(0.0, 200.0), pcap=(0.0, 300.0),
+              **{"pg_" + b: (0.0, 200.0) for b in ("h100", "h200", "a100", "a200", "am", "sh", "rk", "ce")})   # every other input is a flag (ranges.py)
 
 
 def inp(c, name):

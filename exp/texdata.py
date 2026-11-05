@@ -31,6 +31,29 @@ SPRITES = {
     52: ('GOR4A0', 68), 53: ('GOR5A0', 52), 59: ('GOR2A0', 84), 60: ('GOR4A0', 68), 61: ('GOR3A0', 52),
     62: ('GOR5A0', 52), 63: ('GOR1A0', 68),
 }
+# Pickups (Doom's P_TouchSpecialThing, skill 3, no backpack): type -> (the player state it checks or None: always
+# taken, the cap it must be below, {gain bucket: amount}). The buckets are summed on the player's last token
+# (attn_full.player_stage): h100 / a100 raise health / armour to at most 100 (and never lower it), h200 / a200 add up to
+# 200; am sh rk ce: bullets, shells, rockets, cells; kb ky kr: keys (cards and skulls alike); wcs: the chainsaw (no
+# chainsaw yet: picked up, not wielded); at: the armour type a suit sets; abon: armour bonuses (type 1 if none).
+# Berserk heals to 100 (no berserk fist yet). Not here (stay scenery): backpack, weapons other than the chainsaw,
+# powerups other than berserk and soulsphere.
+AMAX = dict(am=200.0, sh=50.0, rk=50.0, ce=300.0)
+PICKUPS = {2014: (None, 0, dict(h200=1)), 2015: (None, 0, dict(a200=1, abon=1)), 2013: (None, 0, dict(h200=100)),
+           2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100)),
+           2018: ('ap', 100, dict(a100=100, at=1)), 2019: ('ap', 200, dict(a200=200, at=2)),
+           2007: ('am', 200, dict(am=10)), 2048: ('am', 200, dict(am=50)), 2008: ('sh', 50, dict(sh=4)),
+           2049: ('sh', 50, dict(sh=20)), 2010: ('rk', 50, dict(rk=1)), 2046: ('rk', 50, dict(rk=5)),
+           2047: ('ce', 300, dict(ce=20)), 17: ('ce', 300, dict(ce=100)),
+           5: (None, 0, dict(kb=1)), 40: (None, 0, dict(kb=1)), 6: (None, 0, dict(ky=1)), 39: (None, 0, dict(ky=1)),
+           13: (None, 0, dict(kr=1)), 38: (None, 0, dict(kr=1)), 2005: ('wcs', 1, dict(wcs=1))}
+PNEED = ['hp', 'ap', 'am', 'sh', 'rk', 'ce', 'wcs']                  # the states a pickup may check (one-hot inputs)
+PGAIN = ['h100', 'h200', 'a100', 'a200', 'am', 'sh', 'rk', 'ce', 'kb', 'ky', 'kr', 'wcs', 'at', 'abon']
+# the status bar's numbers: (player state, right edge x, top y in the bar, glyph prefix): ammo, health, armour (big),
+# then Doom's small ammo table (bullets, shells, rockets, cells: ST_AMMO0..3; the maxima beside them are static)
+UI_NUMS = [('am', 44, 3, 'STTNUM'), ('hp', 90, 3, 'STTNUM'), ('ap', 221, 3, 'STTNUM'),
+           ('am', 288, 5, 'STYSNUM'), ('sh', 288, 11, 'STYSNUM'), ('rk', 288, 17, 'STYSNUM'), ('ce', 288, 23, 'STYSNUM')]
+UI_KEYS = [('kb', 'STKEYS0', 239, 3), ('ky', 'STKEYS1', 239, 13), ('kr', 'STKEYS2', 239, 23)]   # (Doom's ST_KEY0X/Y..)
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
@@ -184,6 +207,7 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
               st, top / 4096.0, (top - sh) / 4096.0, TS / sw, vsc[st], 1.0]
         sid = next(i for i, S_ in enumerate(lv.m['S']) if S_ is sec)
         spr.append(dict(x=x, y=y, t=t, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid))
+        if t in PICKUPS: spr[-1]['pick'] = t
     # ---- status bar and weapon (Doom's 320x200 screen). The bar background is STBAR with the arms panel, the face and
     # the percent signs pasted on (static), cut into five 64-wide textures; the big digits are textures of their own
     # (consecutive ids), their transparent texels filled with the colour under the number boxes.
@@ -193,6 +217,12 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
         reg[m_] = im[:reg.shape[0], :reg.shape[1]][m_]
     bar = -np.ones((32, 320), int); paste(bar, 'STBAR', 0, 0); paste(bar, 'STARMS', 104, 0); paste(bar, 'STFST00', 143, 0)
     for x_ in UI_NUM[1:]: paste(bar, 'STTPRCNT', x_, UI_NUMY)
+    def num_at(n, right, y, pf):                             # a number drawn into the bar (Doom's STlib_drawNum)
+        gw = w.patch_offsets(pf + '0')[0]
+        for p_, ch in enumerate(reversed(str(int(n)))): paste(bar, pf + ch, right - (p_ + 1) * gw, y)
+    for (_, _, y_, _), mx in zip(UI_NUMS[3:], (200, 50, 50, 300)): num_at(mx, 314, y_, 'STYSNUM')   # the maxima (static)
+    for i_, n_ in enumerate(range(2, 8)):                   # the arms panel (ST_WEAPON0X..): yellow owned (the pistol), grey
+        paste(bar, ('STYSNUM%d' if n_ == 2 else 'STGNUM%d') % n_, 111 + 12 * (i_ % 3), 4 + 10 * (i_ // 3))   # (static for now)
     under = np.concatenate([bar[UI_NUMY:UI_NUMY + 16, x_ - 3 * UI_DW:x_].ravel() for x_ in UI_NUM])
     fillc = np.bincount(under[under >= 0]).argmax()
 
@@ -203,9 +233,25 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
     fx_, fy_ = ui_px
     ui = dict(k=dict(bar=(ui_k(TS / 64, fx_), ui_k(TS / 32, fy_)), dig=(ui_k(TS / UI_DW, fx_), ui_k(TS / UI_DH, fy_))))
     ui['bar'] = [add('BAR%d' % i, bar[:, 64 * i:64 * i + 64], ui['k']['bar']) for i in range(5)]
-    for d_ in range(10):
-        g = w.patch('STTNUM%d' % d_); g = np.where(g >= 0, g, fillc); i_ = add('STTNUM%d' % d_, g, ui['k']['dig'])
-        if d_ == 0: ui['dig0'] = i_
+    # the glyph sets: their transparent texels filled with the commonest colour under their numbers; per number of
+    # UI_NUMS (state, right edge, top, glyph width, height, first glyph's texture id); the box filter per glyph set
+    ui['nums'], gbase = [], {}
+    for pf in dict.fromkeys(n_[3] for n_ in UI_NUMS):
+        gw, gh = w.patch_offsets(pf + '0')[:2]
+        und = np.concatenate([bar[y_:y_ + gh, r_ - 3 * gw:r_].ravel() for _, r_, y_, p2 in UI_NUMS if p2 == pf])
+        fc = np.bincount(und[und >= 0]).argmax(); ui['k'][pf] = (ui_k(TS / gw, fx_), ui_k(TS / gh, fy_))
+        for d_ in range(10):
+            g = w.patch(pf + str(d_)); g = np.where(g >= 0, g, fc); i_ = add(pf + str(d_), g, ui['k'][pf])
+            if d_ == 0: gbase[pf] = i_
+    ui['dig0'] = gbase['STTNUM']
+    for st_, r_, y_, pf in UI_NUMS:
+        gw, gh = w.patch_offsets(pf + '0')[:2]; ui['nums'].append((st_, r_, y_, gw, gh, gbase[pf], ui['k'][pf]))
+    # the keys: each its own picture over the bar under it (opaque), at Doom's place; (state, tid, x0, y0, w, h, k)
+    ui['keys'] = []
+    for st_, nm, x_, y_ in UI_KEYS:
+        kw, kh, lo_, to_ = w.patch_offsets(nm); x0_, y0_ = x_ - lo_, y_ - to_
+        cv = bar[y0_:y0_ + kh, x0_:x0_ + kw].copy(); km = w.patch(nm); cv[km >= 0] = km[km >= 0]
+        kk = (ui_k(TS / kw, fx_), ui_k(TS / kh, fy_)); ui['keys'].append((st_, add(nm, cv, kk), x0_, y0_, kw, kh, kk))
     # ---- the weapon (Doom's psprites): every frame of the gun, alone and with the muzzle flash on top, pasted on one
     # canvas in screen coordinates (the union of their rectangles; Doom's placement: x = 1 - left offset, top =
     # 84 - (100.5 - (32 - top offset))), so where a pixel is on the canvas is static and only the texture id changes
