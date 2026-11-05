@@ -32,7 +32,9 @@ from texdata import HALF                                    # (posts are built w
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
 KG = int(__import__("os").environ.get("KG", 4))                    # grate list entries per column (see-through middles)
-NSPAN = 2 * K + 1                                                   # span tokens per column: each wall-list entry from below
+WG = int(__import__("os").environ.get("WG", 1))                    # wall-list groups, peeled side by side (WG=6: see NOTES)
+KP = -(-K // WG)                                                    # entries per group: K slots in all, rounded up
+NSPAN = WG * (2 * KP + 1)                                           # span tokens per column: per group, each entry from below
                                                                     # and from above, and the run nothing stops
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
 NBLK = TS // RB
@@ -266,6 +268,7 @@ def _compile_vis(tex=False, control=False):
     # (>= 1). An empty peel then takes it decisively instead of a faint blend of every earlier token (garbage, and
     # slow: the engine adds the zero-score keys' share by a cumsum over all of them).
     key[0] = key[0] + 0.5 * isply
+    wpen = [I('wng%d' % g) for g in range(WG)] if tex else []   # wall-list groups: -LAM where a line is not in group g
     if tex: keyS[0] = keyS[0] + 0.5 * isply
     if tex:
         # the grate list: lines with a see-through middle texture on either side, peeled into a short list of their own
@@ -300,6 +303,8 @@ def _compile_vis(tex=False, control=False):
         # a sprite's centre T, as a screen column u (for Doom's sprite clipping, below): T = A - aoff * (screen right),
         # so cross(T - P, d_u) = pA - aoff + u qA, zero at u = (aoff - pA) / depth, and a sprite's ia is 1 / depth
         payload.append(c.mul(aoff - pA, ia)); UT = len(payload) - 1
+        # a wall says it is one: an empty peel takes the fallback (the player token), whose entry is garbage and carries 0
+        payload.append(isw); RW = len(payload) - 1
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
@@ -415,8 +420,23 @@ def _compile_vis(tex=False, control=False):
         po = column_of(tid + (1.0 - pres) * SEE0, ut, tpo[:2 * n], True, iscol)
         return [c.mul(invc, top - e - h / SC) for h in po]
 
+    def peel_group(n, g):
+        """The wall list's group g (lines j with j mod WG == g), n entries nearest first. Every group shares the walls'
+        coverage keys; a line of another group carries -LAM in this group's penalty dimension (below the empty
+        fallback's 1/2), and only this group's lines' 'taken' channels are in the query and running totals, so the
+        groups peel in the same layers (the depth is n, not K)."""
+        grp = [j for j in range(NL) if j % WG == g]
+        q_ = therm + [check[j] if j % WG == g else lit(0.0) for j in range(NL)] + [lit(1.0 if h == g else 0.0) for h in range(WG)]
+        outs = []
+        for k in range(n):
+            out = c.attend(q_, key + wpen, [wone[j] for j in grp] + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W),
+                           into=[check[j] for j in grp] + [None] * len(payload))
+            outs.append(out[len(grp):])
+        return outs
+
     slots = []
-    for p in peel(K, key, check, wone[:NL]):
+    entries = [p for g in range(WG) for p in peel_group(KP, g)] if tex else peel(K, key, check, wone[:NL])
+    for p in entries:
         thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]    # threshold on v in this column
         inv = p[11] + c.mul(u, p[12])
         shade = c.pwl(inv, [0.0, 2.0, 5.0, 10.0, 20.0, 40.0], [0.35, 0.5, 0.68, 0.85, 1.0, 1.0])  # light fades with distance
@@ -466,22 +486,29 @@ def _compile_vis(tex=False, control=False):
         # owns [B_k-1, min(B_k, T_k)) from below and (max(T_k, B_k), T_k-1] from above; the run between B_K-1 and T_K-1,
         # where nothing stops the ray, goes to the last entry (no wall: fuzz, as before).
         QC_ = thk.QC
-        lo_ = [c.clamp1(sl_[3]) for sl_ in slots]; hi_ = [c.clamp1(sl_[4]) for sl_ in slots]   # (|v| < 0.6: lossless)
-        Bs, Ts, r_ = lo_, hi_, 1
-        while r_ < K:                                          # running max / min: log2(K) rounds (Hillis-Steele)
-            Bs = [Bs[k] + c.relu(Bs[k - r_] - Bs[k]) if k >= r_ else Bs[k] for k in range(K)]
-            Ts = [Ts[k] - c.relu(Ts[k] - Ts[k - r_]) if k >= r_ else Ts[k] for k in range(K)]
-            r_ *= 2
+        # (per group: each group's own spans; a pixel takes the nearest of the groups' answers, below)
         SPF = [0, 1, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, IAW, IAW + 1, 5, 6]
-        sk = [I('spk%d' % k) for k in range(K)]                   # a span token's entry (one-hot)
+        sk = [I('spk%d' % k) for k in range(KP)]                  # a span token's entry in its group (one-hot)
+        spg = [I('spg%d' % g) for g in range(WG)]                 # ... and its group (one-hot)
         isspan, slo, shi, smid = I('isspan'), I('slo'), I('shi'), I('smid')
-        # every span token reads its entry's fields and bounds from its column: one head per entry, into shared channels
         spv = None
-        for k in range(K):
-            vals_ = [slots[k][i] for i in SPF] + [Bs[k - 1] if k else lit(-2.0), Bs[k], Ts[k - 1] if k else lit(2.0), Ts[k]]
-            out_ = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]], vals_, sk[k] * 50.0 - 25.0,
-                            beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)), into=spv)
-            spv = spv or out_
+        for g in range(WG):
+            gs = slots[g * KP:(g + 1) * KP]; real = [entries[g * KP + k][RW] for k in range(KP)]
+            # (|v| < 0.6: lossless; an entry that is not a real line blocks nothing)
+            # (sentinels at +-1, not further: a run's key term -(v - a)(v - b) must stay <= 1, under one id digit's 2)
+            lo_ = [c.sel(real[k], c.clamp1(sl_[3]) + 1.0) - 1.0 for k, sl_ in enumerate(gs)]
+            hi_ = [1.0 - c.sel(real[k], 1.0 - c.clamp1(sl_[4])) for k, sl_ in enumerate(gs)]
+            Bs, Ts, r_ = lo_, hi_, 1
+            while r_ < KP:                                     # running max / min: log2(KP) rounds (Hillis-Steele)
+                Bs = [Bs[k] + c.relu(Bs[k - r_] - Bs[k]) if k >= r_ else Bs[k] for k in range(KP)]
+                Ts = [Ts[k] - c.relu(Ts[k] - Ts[k - r_]) if k >= r_ else Ts[k] for k in range(KP)]
+                r_ *= 2
+            # every span token reads its entry's fields and bounds from its column: one head per entry, into shared channels
+            for k in range(KP):
+                vals_ = [gs[k][i] for i in SPF] + [Bs[k - 1] if k else lit(-1.0), Bs[k], Ts[k - 1] if k else lit(1.0), Ts[k]]
+                out_ = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]], vals_,
+                                (sk[k] + spg[g] - 1.5) * 50.0, beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)), into=spv)
+                spv = spv or out_
         F_ = dict(zip(SPF, spv[:len(SPF)])); Bp, Bk, Tp, Tk = spv[len(SPF):]
         c.pool('spans')
         ov = c.relu(Bk - Tk)
@@ -492,6 +519,7 @@ def _compile_vis(tex=False, control=False):
         # the column's id digits (2 per matching digit) the engine buckets the keys by column (a lookup).
         skey = [c.on(isspan, c.sel(valid, a_ + b_)), c.on(isspan, c.sel(valid, -c.mul(a_, b_)) - 2.0 * (1.0 - valid))]
         skey += [c.on(isspan, d_ * 2 ** 0.5) for d_ in cxd]
+        skeys = [[c.on(spg[g], z) for z in skey] for g in range(WG)]   # per group its own keys (only its spans)
         side = lambda i_lo, i_hi: c.on(slo, F_[i_lo]) + c.on(shi, F_[i_hi])   # the lower or the upper wall's field
         spvals = [F_[0], F_[1], F_[2], F_[7], F_[8]] + [side(9 + i, 13 + i) for i in range(4)] +                  [F_[17], F_[19], F_[24], F_[18], F_[20], F_[25], F_[21], F_[5], F_[6], 1.0 - smid, F_[IAW], F_[IAW + 1],
                   F_[22], F_[23]]
@@ -553,8 +581,15 @@ def _compile_vis(tex=False, control=False):
 
     # ================= textures: where did the ray hit, in texture space? One lookup: this pixel's span (the column's
     # run of rows it lies in: the bucket is the column, the key -(v - a)(v - b) picks the run)
-    spq = [d_ * 2 ** 0.5 for d_ in cxd] + [v, lit(1.0)]
-    sp = c.attend(spq, skey[2:] + skey[:2], spvals, ispix * 50.0 - 25.0, beta=1e7 * 2.3)
+    # one lookup per wall-list group (side by side), then the nearest of their answers: the first wall that stops this
+    # row. A group whose run here stops nothing (its middle run) counts as far away (+100 in depth)
+    sps_ = [c.attend([d_ * 2 ** 0.5 for d_ in cxd] + [v, lit(1.0)], skeys[g][2:] + skeys[g][:2], spvals, ispix * 50.0 - 25.0,
+                     beta=1e7 * 2.3) for g in range(WG)]
+    dg = [sp_g[3] + 100.0 * (1.0 - sp_g[18]) for sp_g in sps_]
+    # g wins against h when nearer (on an exact tie: the lower group); clamp first, so the step stays sharp
+    le = lambda g, h: c.cstep(c.clamp1((dg[h] - dg[g] + (2e-5 if h > g else -2e-5)) * 1e3), S=1e3)   # (as nearer_than)
+    win = [c.cstep(sum((le(g, h) for h in range(WG) if h != g), lit(0.0)) - (WG - 1.5), S=100) for g in range(WG)]
+    sp = [sum((c.sel(win[g], sps_[g][i]) for g in range(WG)), lit(0.0)) for i in range(len(spvals))]
     for i in range(3): c.output('d%d' % i, sp[i])
     tw, uw = sp[3], sp[4]                                      # depth and texture u of the stopping wall
     tid_w, vt_w, sx_w, sy_w = sp[5:9]
@@ -1411,7 +1446,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'KG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
+ENVS = ('KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -1544,6 +1579,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln; vals['wlen'][w] = ln / SC
         vals['issee'][w] = (side[0][:, 22] > 0) | (side[1][:, 22] > 0)        # a see-through middle: the grate list
         vals['nopeel'][w] = invisible_lines()
+        for g in range(WG): vals['wng%d' % g][w] = np.where(np.arange(NL) % WG != g, -LAM, 0.0)   # wall-list groups
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
         for s_i, pf in ((0, 'dR'), (1, 'dL')):
             for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_
@@ -1608,12 +1644,14 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     vals['ispix'][ps] = 1.0
     yy, xx = np.mgrid[0:HT, 0:W]
     if 'isspan' in vals:                                      # span tokens: per column x, entry k from below / above, the middle
-        sp0 = lay['spans']; xs_ = np.repeat(np.arange(W), NSPAN); ii = np.tile(np.arange(NSPAN), W)
+        sp0 = lay['spans']; xs_ = np.repeat(np.arange(W), NSPAN); jj = np.tile(np.arange(NSPAN), W)
+        gg, ii = jj // (2 * KP + 1), jj % (2 * KP + 1)            # per column: per group, 2 KP + 1 runs
         sps = slice(sp0, sp0 + NSPAN * W); vals['rdply'][sps] = 0.0
         vals['isspan'][sps] = 1.0; vals['pxi'][sps] = xs_
-        kk_ = np.where(ii < 2 * K, ii // 2, K - 1)
-        for k in range(K): vals['spk%d' % k][sps] = kk_ == k
-        vals['slo'][sps] = (ii < 2 * K) & (ii % 2 == 0); vals['shi'][sps] = (ii < 2 * K) & (ii % 2 == 1); vals['smid'][sps] = ii == 2 * K
+        kk_ = np.where(ii < 2 * KP, ii // 2, KP - 1)
+        for k in range(KP): vals['spk%d' % k][sps] = kk_ == k
+        for g in range(WG): vals['spg%d' % g][sps] = gg == g
+        vals['slo'][sps] = (ii < 2 * KP) & (ii % 2 == 0); vals['shi'][sps] = (ii < 2 * KP) & (ii % 2 == 1); vals['smid'][sps] = ii == 2 * KP
         for rows_, xv in ((sps, xs_), (ps, xx.ravel())):          # the column's id digits: span keys, pixel queries
             for i in range((W + 15) // 16): vals['cxh%d' % i][rows_] = xv // 16 == i
             for i in range(16): vals['cxl%d' % i][rows_] = xv % 16 == i

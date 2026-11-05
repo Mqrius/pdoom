@@ -1227,6 +1227,23 @@ K=20 0.46%, K=24 0.09%, the worst needs 31. Since spans, K costs only the peels'
 at K 16 / 20 / 24. play_live's default is now K=20. Another 34 lines change only the flat or light (same heights): a
 short "flat boundary" list (like the grates) could take them out of the wall list too (0 overflows at the start).
 
+### Wall-list groups: peeling in parallel (2026-11-05, the owner's idea; built, measured, off by default)
+`WG=6`: the wall list as 6 groups (line index mod 6), each peeled ceil(K / 6) deep side by side (shared coverage keys;
+a line of another group carries -LAM in the group's penalty dimension, `wng#`, below the empty fallback; each group's
+own 'taken' channels), per-group spans, and per pixel 6 bucketed lookups (one per group: keys gated by `spg#`) then the
+nearest answer (pairwise depth tests, nearer_than's scale; ties: the lower group). Matches ground truth exactly as the
+single list does (ml.truth: 0.27% / 0% at view 2; snap vs sequential K=24: 1 pixel). Over the map, overflowing
+columns: 6x6 0.18%, 6x7 0.03%, 8x6 0.06% (sequential: K=20 0.46%, K=24 0.09%). But it is slower at full res: 6x6 is
+58 ms of layers vs 40 (K=20) / 43 (K=24) sequential: a peel layer with 6 heads over all 1,376 walls plus 6 entries'
+column work costs ~2.6 ms (vs 0.55), and the 6 pixel lookups 4.9 ms. The per-entry work, not the depth, sets the cost
+here. So `WG=1` (sequential) is the default. Found on the way (kept, both modes):
+- an empty peel takes the fallback (the player token): its entry is garbage. Walls now carry their `isw` in the payload
+  (`RW`), and an entry without it blocks nothing (a running total read later shows the group's final count, not the
+  count at that peel: that version failed).
+- the spans' sentinels are +-1, not +-2: a run's key term -(v - a)(v - b) must stay <= 1, below one column digit's
+  score 2 (an empty group's run [-2, 2] scored 3.8 and beat the right column's run).
+- clamp1 on values ~1e6 (depth differences x 1e6) breaks in fp32: keep the step inputs as nearer_than scales them.
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
