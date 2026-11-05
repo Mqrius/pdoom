@@ -54,7 +54,7 @@ for t in range(n):
     got_w = tuple(int(round(O(sh, k))) for k in ('nwst', 'nwtics', 'nam', 'nprnd'))
     hitnet = O(sh, 'dbg_shid') > 0.5 and int(round(O(sh, 'dbg_shid'))) == af.NL + i + 1
     # ---- reference: the imp's damage (its walk is imp_walk's business: its state comes from the network's own row)
-    hp = float(x[row, ch('mhp')]); dmg = 5 * (RND[g['prnd']] % 3 + 1) if fire and hitnet and hp > 0 else 0
+    hp = float(x[row, ch('mhp')]); dmg = 5 * (RND[(g['prnd'] + 3) % 256] % 3 + 1) if fire and hitnet and hp > 0 else 0   # (thinker.rndw: draw 3)
     want_hp = hp - dmg
     jump = None
     if dmg and want_hp <= 0: jump = th.SID[info['death']]

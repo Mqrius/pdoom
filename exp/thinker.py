@@ -16,12 +16,27 @@ from compiler import lit, E
 # ---- Doom's state table (info.c), the rows for what we have. (name, frame letter index, tics, action, next)
 # tics -1: forever (the corpse). Frames: A = 0.
 ACTIONS = ['none', 'look', 'chase', 'facetarget', 'troopattack', 'pain', 'scream', 'fall', 'xscream',
-           'weaponready', 'firepistol', 'refire', 'light1', 'posattack', 'sposattack', 'sargattack']
+           'weaponready', 'firepistol', 'refire', 'light1', 'posattack', 'sposattack', 'sargattack',
+           'lower', 'raise', 'punch', 'saw', 'fireshotgun', 'light2']
 STATES = [
     ('PISTOL', 0, 1, 'weaponready', 'PISTOL'), ('PISTOL1', 0, 4, 'none', 'PISTOL2'),
     ('PISTOL2', 1, 6, 'firepistol', 'PISTOL3'), ('PISTOL3', 2, 4, 'none', 'PISTOL4'),
     ('PISTOL4', 1, 5, 'refire', 'PISTOL'),
     ('PISTOLFLASH', 0, 7, 'light1', 'LIGHTDONE'), ('LIGHTDONE', 0, -1, 'none', 'LIGHTDONE'),   # the flash (2nd psprite)
+    ('PISTOLDOWN', 0, 1, 'lower', 'PISTOLDOWN'), ('PISTOLUP', 0, 1, 'raise', 'PISTOLUP'),
+    # the other weapons (info.c): fist, shotgun (its flash: SHTF A, B), chainsaw (SAW3's 0 tics are 1 here: the
+    # thinker cannot chain two rows in a tic)
+    ('PUNCH', 0, 1, 'weaponready', 'PUNCH'), ('PUNCHDOWN', 0, 1, 'lower', 'PUNCHDOWN'), ('PUNCHUP', 0, 1, 'raise', 'PUNCHUP'),
+    ('PUNCH1', 1, 4, 'none', 'PUNCH2'), ('PUNCH2', 2, 4, 'punch', 'PUNCH3'), ('PUNCH3', 3, 5, 'none', 'PUNCH4'),
+    ('PUNCH4', 2, 4, 'none', 'PUNCH5'), ('PUNCH5', 1, 5, 'refire', 'PUNCH'),
+    ('SGUN', 0, 1, 'weaponready', 'SGUN'), ('SGUNDOWN', 0, 1, 'lower', 'SGUNDOWN'), ('SGUNUP', 0, 1, 'raise', 'SGUNUP'),
+    ('SGUN1', 0, 3, 'none', 'SGUN2'), ('SGUN2', 0, 7, 'fireshotgun', 'SGUN3'), ('SGUN3', 1, 5, 'none', 'SGUN4'),
+    ('SGUN4', 2, 5, 'none', 'SGUN5'), ('SGUN5', 3, 4, 'none', 'SGUN6'), ('SGUN6', 2, 5, 'none', 'SGUN7'),
+    ('SGUN7', 1, 5, 'none', 'SGUN8'), ('SGUN8', 0, 3, 'none', 'SGUN9'), ('SGUN9', 0, 7, 'refire', 'SGUN'),
+    ('SGUNFLASH1', 0, 4, 'light1', 'SGUNFLASH2'), ('SGUNFLASH2', 1, 3, 'light2', 'LIGHTDONE'),
+    ('SAW', 2, 4, 'weaponready', 'SAWB'), ('SAWB', 3, 4, 'weaponready', 'SAW'), ('SAWDOWN', 2, 1, 'lower', 'SAWDOWN'),
+    ('SAWUP', 2, 1, 'raise', 'SAWUP'), ('SAW1', 0, 4, 'saw', 'SAW2'), ('SAW2', 1, 4, 'saw', 'SAW3'),
+    ('SAW3', 1, 1, 'refire', 'SAW'),
     ('TROO_STND', 0, 10, 'look', 'TROO_STND2'), ('TROO_STND2', 1, 10, 'look', 'TROO_STND'),
     ('TROO_RUN1', 0, 3, 'chase', 'TROO_RUN2'), ('TROO_RUN2', 0, 3, 'chase', 'TROO_RUN3'),
     ('TROO_RUN3', 1, 3, 'chase', 'TROO_RUN4'), ('TROO_RUN4', 1, 3, 'chase', 'TROO_RUN5'),
@@ -90,6 +105,12 @@ MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='
         3002: dict(spawn='SARG_STND', see='SARG_RUN1', pain='SARG_PAIN', death='SARG_DIE1', melee='SARG_ATK1',
                    missile=None, health=150, painchance=180, radius=30.0, height=56.0, speed=10.0),
         BALL: dict(spawn='BALNULL', fly='BAL1', death='BAL1X1', radius=6.0, height=8.0, speed=10.0)}
+# the weapons (weaponinfo): 0 fist, 1 pistol, 2 shotgun, 3 chainsaw (our numbering); sprite, ammo, rows, flash row
+WEAPONS = [dict(sprite='PUNG', ammo=None, ready='PUNCH', down='PUNCHDOWN', up='PUNCHUP', atk='PUNCH1', flash=None),
+           dict(sprite='PISG', ammo='am', ready='PISTOL', down='PISTOLDOWN', up='PISTOLUP', atk='PISTOL1', flash='PISTOLFLASH'),
+           dict(sprite='SHTG', ammo='sh', ready='SGUN', down='SGUNDOWN', up='SGUNUP', atk='SGUN1', flash='SGUNFLASH1'),
+           dict(sprite='SAWG', ammo=None, ready='SAW', down='SAWDOWN', up='SAWUP', atk='SAW1', flash=None)]
+NOWPN = 9                                            # no weapon pending
 RNDTABLE = [                                        # Doom's random numbers (m_random.c), drawn per thing and tic
     0, 8, 109, 220, 222, 241, 149, 107, 75, 248, 254, 140, 16, 66, 74, 21,
     211, 47, 80, 242, 154, 27, 205, 128, 161, 89, 77, 36, 95, 110, 85, 48,
@@ -135,7 +156,17 @@ def _rnds_rows():
     return {f'{f}_{off}': base[f][(i + off) % 256] for off, f in ROLLS}
 
 
-TABLES = {'st': _state_rows, 'rnd': _rnd_rows, 'rnds': _rnds_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
+# the shot token's draws (attn_full.shot_stage): per read j (0..6) two spread draws (3j + 1, 3j + 2) and a damage draw
+# (3j + 3: % 3 for bullets, % 10 for fist and chainsaw), from 'rndw' in one read
+def _rndw_rows():
+    base = _rnd_rows(); i = np.arange(256); out = {}
+    for j in range(7):
+        out[f'v_{3 * j + 1}'] = base['v'][(i + 3 * j + 1) % 256]; out[f'v_{3 * j + 2}'] = base['v'][(i + 3 * j + 2) % 256]
+        out[f'v3_{3 * j + 3}'] = base['v3'][(i + 3 * j + 3) % 256]; out[f'v10_{3 * j + 3}'] = base['v10'][(i + 3 * j + 3) % 256]
+    return out
+
+
+TABLES = {'st': _state_rows, 'rnd': _rnd_rows, 'rnds': _rnds_rows, 'rndw': _rndw_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
 QC = 100.0                                           # a constant query part keeps |q| steady (as the period tokens)
 
 

@@ -1381,6 +1381,37 @@ Order agreed with the owner: pickups and keys, then dying and the exit, then the
 - Not done: drops (zombieman: a clip; shotgun guy: the shotgun: with the weapons), gibs (X death frames), monsters
   hurting monsters (infighting), the reaction time (Doom: 8 tics before a first missile).
 
+### Weapons and drops (2026-11-05, gameplay step 4)
+- Doom's psprite rows (thinker.STATES, info.c) for the fist (PUNCH*), pistol (+ PISTOLDOWN/UP), shotgun (SGUN*,
+  flash SHTF A/B: SGUNFLASH1/2) and chainsaw (SAW*; SAW3's 0 tics are 1 here: the thinker cannot chain two rows in
+  a tic, so a chainsaw cycle is 9 tics, not 8); thinker.WEAPONS (0 fist, 1 pistol, 2 shotgun, 3 chainsaw).
+- **shot_stage** (p_pspr.c): A_WeaponReady lowers when a weapon is pending or the player is dead, else fires with fire
+  held and ammo; P_CheckAmmo out of ammo: the best weapon with ammo (shotgun, pistol, chainsaw, fist) becomes pending
+  and this one lowers; A_Lower 6 a tic, at the bottom the pending one swaps in (its raise rows); A_Raise 6 a tic, then
+  ready; A_ReFire again while fire is held (counts `refire`; the pistol spreads then). Weapon keys 1 (fist, or the
+  chainsaw when owned), 2, 3 (`bw1..3`; play_live keys 1-3) set the pending weapon the same tic, before the psprites
+  run (P_PlayerThink). Pickups set it a tic later (P_GiveWeapon: a new shotgun or chainsaw; berserk: the fist).
+- **Hits:** up to 7 reads of the crosshair row's pixels by column (`qk1, qk2, qkpad` on those pixels, the table trick):
+  the pellet's angle (P_Random() - P_Random()) << 18 is a column (u = tan: linear here, under 0.1 column at 5.6
+  degrees); the read gives the shootable sprite shown there (`shid`) and its depth (`shd`; melee: within 64 of its
+  edge, radius ~20). Damage: bullets and pellets 5 (P_Random() % 3 + 1), fist (P_Random() % 10 + 1) * 2 (x10 berserk),
+  chainsaw (P_Random() % 10 + 1) * 2; the draws from one read of `rndw` (thinker). Per monster its own damage
+  (pellets may hit several). Not done: autoaim up and down (a target must cover the crosshair row; Doom aims at
+  any height), the fist and chainsaw turning the player to the target, monsters' bullets hitting monsters.
+- **Pictures:** one canvas per weapon (texdata: native size, cropped to the view, every frame and flash combination;
+  the pistol is now as sharp as Doom's); per pixel its place on each canvas (`isweap#`, `wu#`, `wv#`), chosen by the
+  ready weapon; psp table row = state * 3 + flash frame. The big ammo number is the ready weapon's (`wam`, none for
+  fist and chainsaw); the arms panel's 3 turns yellow when the shotgun is owned.
+- **Drops** (P_KillMobj, MF_DROPPED): per zombieman a clip (5 bullets), per shotgun guy a shotgun (the weapon and 4
+  shells: wanted when new or shells below 50); a pickup that follows its monster (FEED from its decision token:
+  position, floor `mz`, health `dhp`), drawn and takeable once the monster is dead (`isdrop`).
+- Tests: `weapon_test.py` (switching with and without the weapon, lowering, swapping, raising, the shotgun's pellets
+  against what each column shows, the chainsaw and refire: every tic vs Doom), `drop_test.py` (a zombieman's clip and
+  a shotgun guy's shotgun appear only at death, at the body, and give what Doom gives); shoot_test updated (the
+  pistol's damage draw), death_test (the gun drops 6 a tic: A_Lower only).
+- Cost: full res 61 -> 66 ms of layers (76 -> 79 layers: the shot token's chain of reads and decisions). Every
+  earlier test rerun and matching.
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).

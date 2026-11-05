@@ -178,6 +178,10 @@ def _compile_vis(tex=False, control=False):
             mon_dep = {'k18': g['k18'] + c.on(ismon, ct.inp(c, 'mz')), 'k19': g['k19']}   # (its bottom: mz, its own)
             mon_off = (g['aoff'], g['boff'])                   # sprite ends
 
+        if control:                                            # a drop: drawn at its monster's floor, once it is dead
+            isdrop = ct.inp(c, 'isdrop')
+            mon_dep['k18'] = mon_dep.get('k18', 0.0) + c.on(isdrop, ct.inp(c, 'mz'))
+            dalive = c.on(isdrop, c.cstep(ct.inp(c, 'dhp') - 0.5, S=100))
         def from_sectors(own, bk, pf):
             """The side's sector-dependent fields (texdata's dep: constants and 0/1 coefficients)."""
             D = lambda k: I(pf + k) + mon_dep.get(k, 0.0); on = c.on
@@ -202,6 +206,7 @@ def _compile_vis(tex=False, control=False):
         if hud:                                                # a sprite's field 13 (a wall's light): shootable
             shoot = I('shoot'); sR[13] = sR[13] + shoot; sL[13] = sL[13] + shoot
             gone = ct.inp(c, 'gone'); sR[22] = sR[22] - gone; sL[22] = sL[22] - gone   # a pickup taken: not drawn
+            if control: sR[22] = sR[22] - dalive; sL[22] = sL[22] - dalive              # (a drop: not before its monster dies)
         # A sprite turns with the camera: its ends are T + offset * (screen right), screen right = (sin, -cos), and
         # its normal points back at the camera. Walls have all of these coefficients zero.
         spr, aoff, boff, cwx, cwy = I('spr'), I('aoff') + mon_off[0], I('boff') + mon_off[1], I('cwx'), I('cwy')
@@ -655,6 +660,7 @@ def _compile_vis(tex=False, control=False):
         q2 = sum((c.cstep(N - 100.0 * k + 0.5, S=100) for k in range(1, 5)), lit(0.0))   # floor(N / 100)
         dig = c.on(bp[0], N - 10.0 * q1) + c.on(bp[1], q1 - 10.0 * q2) + c.on(bp[2], q2)
         show = bp[0] + c.on(bp[1], c.cstep(q1 - 0.5, S=100)) + c.on(bp[2], c.cstep(q2 - 0.5, S=100))
+        show = c.cstep(show + c.cstep(N + 0.5, S=100) - 1.5, S=100)   # (a negative number: none)
         btid, bu, bv, du, dv = I('btid'), I('bu'), I('bv'), I('du'), I('dv')
         tid_b = btid + c.on(show, I('dbase') + dig - btid)     # (dbase: the number's glyph set, static)
         u_b, v_b = bu + c.on(show, du - bu), bv + c.on(show, dv - bv)
@@ -729,6 +735,7 @@ def _compile_vis(tex=False, control=False):
         csh = [c.cstep(csx[k] + 2.0 * ssl[k][8 + 2 * MAXP] - 6.5, S=100) for k in range(len(cs))]
         shf = [c.cstep(csh[k] - 2.0 * sum(csh[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
         c.output('shid', sum((c.sel(shf[k], ssl[k][7 + 2 * MAXP]) for k in range(len(cs))), lit(0.0)))
+        c.output('shd', sum((c.sel(shf[k], ssl[k][0]) for k in range(len(cs))), lit(0.0)))   # its depth (melee range)
         c.output('dbg_vsid', spk(7 + 2 * MAXP))                # (the sprite it shows: exp/shoot_through.py)
     gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
@@ -741,10 +748,12 @@ def _compile_vis(tex=False, control=False):
     if hud:
         colour = [c.on(1.0 - isbar, colour[i]) + c.on(isbar, texel[i]) for i in range(3)]   # the bar is unlit
         # ---- weapon: one more see-through layer on top, at a static place on the screen
-        isw = I('isweap')
-        # the frame (and flash) is the texture id: the canvas place is static (texdata's gun canvas)
-        gsh = ui['gcanvas'][3]
-        wv_ = I('wv') - c.shared['wdy'] * (TS / gsh)            # lowered by wdy (Doom's psprite sy - WEAPONTOP)
+        # the frame (and flash) is the texture id: each weapon's canvas place is static (texdata's gun canvases), the
+        # ready weapon picks which (native rows: lowered by wdy rows, Doom's psprite sy - WEAPONTOP)
+        wsel = [c.cstep(c.shared['wpn'] - k + 0.5, S=100) - c.cstep(c.shared['wpn'] - k - 0.5, S=100) for k in range(len(ui['gcanvas']))]
+        isw = sum((c.sel(wsel[k], I('isweap%d' % k)) for k in range(len(wsel))), lit(0.0))
+        wu_g = sum((c.sel(wsel[k], I('wu%d' % k)) for k in range(len(wsel))), lit(0.0))
+        wv_ = sum((c.sel(wsel[k], I('wv%d' % k)) for k in range(len(wsel))), lit(0.0)) - c.shared['wdy']
         vok = c.cstep(wv_ + 0.5, S=100)
         # the intermission's numbers (WI_drawPercent, WI_drawTime): field in# (value wn#, -1: not drawn), digit ip#
         # (leading zeros where ibz), or the field's sign (% or :, isy, its texture isyt); drawn with the gun's fetch
@@ -760,7 +769,7 @@ def _compile_vis(tex=False, control=False):
         gtid = UI_['num0'] + digi + c.sel(symi, I('isyt') - UI_['num0'] - digi)
         gshow = c.cstep(showi + symi - 0.5, S=100)
         wtid_ = c.shared['wtid'] + c.sel(inter, gtid - c.shared['wtid'])
-        wu0 = I('wu'); wu_ = wu0 + c.sel(inter, I('gu') - wu0); wv2 = wv_ + c.sel(inter, I('gv') - wv_)
+        wu_ = wu_g + c.sel(inter, I('gu') - wu_g); wv2 = wv_ + c.sel(inter, I('gv') - wv_)
         tex_w = fetch(wtid_, wu_, wv2, alpha=True)   # every pixel asks: gating it to the gun's rectangle split the pixel group (slower)
         opw = c.cstep(isw + tex_w[3] + vok - 2.5 - 3.0 * inter, S=100) + c.cstep(gshow + tex_w[3] + inter - 2.5, S=100)
         colour = [c.sel(inter, texel[i]) + c.sel(1.0 - inter, colour[i]) for i in range(3)]   # (the picture: unlit)
@@ -1021,7 +1030,8 @@ def monster_stage(c, mfloor):
     # damage taken (Doom's P_DamageMobj): the sum of every hit on it (thinker.sum_read), then health, and a jump to
     # the pain row (P_Random() < painchance) or the death row (health <= 0), taken next tic
     if hasattr(c, 'shot'):
-        dsum = thk.sum_read(c, mdq, [c.shot['h'][m] if m < NI else lit(0.0) for m in range(NM)], c.shot['dmg'], c.shot['who'])
+        dl_ = thk.sum_read(c, mdq, [c.shot['h'][m] if m < NI else lit(0.0) for m in range(NM)], c.shot['dmg'], c.shot['who'])
+        dsum = sum((c.on(mdq[m], dl_[m]) for m in range(NI)), lit(0.0))
     else: dsum = lit(0.0)
     alive = c.cstep(ohp - 0.5, S=100)
     hurt = AND(alive, c.cstep(dsum - 0.5, S=100))
@@ -1192,41 +1202,98 @@ def world_stage(c):
 
 
 def shot_stage(c):
-    """The player's weapon (MVP: the pistol), on one shot token after the pixels. Its thinker runs Doom's pistol rows:
-    A_WeaponReady and A_ReFire start the attack rows while fire is held (and there is ammo, and the player lives);
-    A_FirePistol (once per shot, 4 tics after the press) spends a bullet and fires along the view: the target is
-    whatever the crosshair pixel shows (the renderer already decided that, see-through gaps included), so a hitscan
-    shot is a pixel query. Damage 5 * (P_Random() % 3 + 1). Sets c.shot: per imp a flag "this shot hit it", the
-    damage, and the token."""
+    """The player's weapons (Doom's p_pspr.c), on one shot token after the pixels. The weapon thinker runs the ready
+    weapon's rows (thinker.WEAPONS): A_WeaponReady lowers it when another is pending or the player is dead, else fires
+    while fire is held and there is ammo (P_CheckAmmo: none -> the best weapon with ammo becomes pending, and this one
+    lowers); A_Lower drops it 6 a tic and at the bottom swaps in the pending one (its raise rows); A_Raise lifts it 6 a
+    tic, then its ready row; A_ReFire fires again while fire is held (the pistol then spreads). Hits are reads of the
+    crosshair row's pixels by column: each pellet's angle (P_Random() - P_Random()) << 18 is a column; the read gives
+    the shootable sprite shown there (the renderer decided it, see-through gaps included) and its depth (melee: within
+    64). Damage: pistol and shotgun pellets 5 (P_Random() % 3 + 1), fist (P_Random() % 10 + 1) * 2 (x10 berserk),
+    chainsaw (P_Random() % 10 + 1) * 2. Sets c.shot: per monster "hit" and its damage, and the token."""
     I = lambda n: ct.inp(c, n)
     isshot = I('isshot')
     AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
     OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
     is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
-    am, fire_b = I('am'), I('bfire')
+    WP = thk.WEAPONS; NWP = len(WP)
+    am, sh, fire_b, wpn, wpend, wdy0 = I('am'), I('sh'), I('bfire'), I('wpn'), I('wpend'), I('wdy')
+    ws = [is_(wpn, float(k)) for k in range(NWP)]                 # the ready weapon, one-hot
+    row = lambda key, sel_: sum((sel_[k] * float(thk.SID[WP[k][key]]) for k in range(NWP)), lit(0.0))
+    alive = c.cstep(I('hp') - 0.5, S=100); play = c.cstep(0.5 - I('wis'), S=100)
+    owns = [lit(1.0), lit(1.0), I('wsg'), I('wcs')]
+    hasam = [lit(1.0), c.cstep(am - 0.5, S=100), c.cstep(sh - 0.5, S=100), lit(1.0)]
+    have = sum((c.sel(ws[k], hasam[k]) for k in range(NWP)), lit(0.0))
+    pend = c.cstep(float(NWP) - 0.5 - wpend, S=100)               # a weapon is pending
+    # P_CheckAmmo's choice when out: shotgun (with shells), pistol (with bullets), chainsaw, fist
+    b_sg = AND(owns[2], hasam[2]); b_pi = AND(1.0 - b_sg, hasam[1]); b_cs = AND(1.0 - b_sg, 1.0 - b_pi, owns[3])
+    best = 2.0 * b_sg + 1.0 * b_pi + 3.0 * b_cs
+    # weapon keys (P_PlayerThink, BT_CHANGE): 1 the fist (the chainsaw when owned), 2 the pistol, 3 the shotgun
+    key1, key2, key3 = I('bw1'), I('bw2'), I('bw3')
+    kw = c.sel(key1, 3.0 * owns[3]) + c.sel(key2, lit(1.0)) + c.sel(key3, lit(2.0))
+    kok = AND(c.cstep(key1 + key2 + c.on(key3, owns[2]) - 0.5, S=100), 1.0 - is_(kw - wpn, 0.0), alive, play)
+    wpend = wpend + c.sel(kok, kw - wpend)                        # (P_PlayerThink sets it before the psprites run)
+    pend = c.cstep(float(NWP) - 0.5 - wpend, S=100)
+    A_ = {}
     def jumps(T):
-        ready = OR(thk.action(c, T['act'], 'weaponready'), thk.action(c, T['act'], 'refire'))
-        return [(AND(ready, fire_b, c.cstep(am - 0.5, S=100), c.cstep(I('hp') - 0.5, S=100), c.cstep(0.5 - I('wis'), S=100)), float(thk.SID['PISTOL1']))]
+        rdy, rf = thk.action(c, T['act'], 'weaponready'), thk.action(c, T['act'], 'refire')
+        A_['lower'], A_['raise'] = thk.action(c, T['act'], 'lower'), thk.action(c, T['act'], 'raise')
+        fok = AND(fire_b, alive, play, have, 1.0 - pend)
+        drop = AND(rdy, OR(pend, 1.0 - alive))                    # A_WeaponReady: pending or dead -> lower
+        A_['fire'] = OR(AND(rdy, fok, 1.0 - drop), AND(rf, fok))
+        A_['noammo'] = AND(1.0 - have, OR(AND(rdy, fire_b), rf), alive)   # P_CheckAmmo failed: the best one, lower
+        A_['refire'] = AND(rf, fok)
+        swap = AND(A_['lower'], c.cstep(wdy0 + 6.0 - 95.5, S=100), alive)   # A_Lower at the bottom: the pending one
+        A_['swap'] = swap
+        raised = AND(A_['raise'], c.cstep(6.5 - wdy0, S=100))              # A_Raise at the top: ready
+        nws = [is_(wpend, float(k)) for k in range(NWP)]
+        return [(c.cstep(drop + A_['noammo'] - 0.5, S=100), row('down', ws)), (A_['fire'], row('atk', ws)),
+                (swap, row('up', nws)), (raised, row('ready', ws))]
     T = thk.step(c, isshot, I('wst'), I('wtics'), jumps)
-    fire = thk.action(c, T['act'], 'firepistol')
-    # the flash: its own thinker, set going by A_FirePistol (P_SetPsprite(ps_flash)); lit while in its flash row
-    F = thk.step(c, isshot, I('fst'), I('ftics'), lambda F: [(fire, float(thk.SID['PISTOLFLASH']))])
-    flash = is_(F['st'], float(thk.SID['PISTOLFLASH']))
-    wtid = thk.read(c, 'psp', T['st'] * 2.0 + flash, isshot)['tid']     # what the next frame shows
-    prnd = I('prnd')
-    v3 = thk.read(c, 'rnd', prnd, isshot, ['v3'])['v3']
-    dmg = c.on(isshot, c.sel(fire, 5.0 * (v3 + 1.0)))
-    shid = c.attend([lit(1.0)], [I('iscross')], [c.outputs['shid']], isshot * 50.0 - 25.0, beta=1e3)[0]
+    act = lambda n: thk.action(c, T['act'], n)
+    fpi, fsg, fpu, fsa = act('firepistol'), act('fireshotgun'), act('punch'), act('saw')
+    # the flash thinker (P_SetPsprite(ps_flash)): the pistol's or the shotgun's flash rows
+    F = thk.step(c, isshot, I('fst'), I('ftics'), lambda F: [(fpi, float(thk.SID['PISTOLFLASH'])), (fsg, float(thk.SID['SGUNFLASH1']))])
+    ff = is_(F['st'], float(thk.SID['PISTOLFLASH'])) + is_(F['st'], float(thk.SID['SGUNFLASH1'])) + 2.0 * is_(F['st'], float(thk.SID['SGUNFLASH2']))
+    flash = c.cstep(ff - 0.5, S=100)
+    wtid = thk.read(c, 'psp', T['st'] * 3.0 + ff, isshot)['tid']   # what the next frame shows
+    # ---- the hits: up to 7 reads of the crosshair row by column (thinker.WROLLS: each read's draws in one read)
+    prnd = I('prnd'); RW = thk.read(c, 'rndw', prnd, isshot)
+    refire = I('refire'); spread0 = c.cstep(refire - 0.5, S=100)   # the pistol is accurate unless refiring
     spr = tex_data()[3]
-    ids = [NL + j + 1 for j, o in enumerate(spr) if o.get('mon', thk.BALL) != thk.BALL]   # each imp's sprite id (as the walls' digits)
-    h = [c.on(isshot, c.sel(fire, is_(shid, float(i)))) for i in ids]
-    c.shot = dict(h=h, dmg=dmg, who=isshot)
-    dead = c.cstep(0.5 - I('hp'), S=100)
-    wdy = I('wdy') + 6.0; c.output('nwdy', c.on(isshot, c.sel(dead, wdy - c.relu(wdy - 96.0))))
-    c.output('nwst', T['st']); c.output('nwtics', T['tics']); c.output('nam', am - fire)
+    ids = [NL + j + 1 for j, o in enumerate(spr) if o.get('mon', thk.BALL) != thk.BALL]   # each monster's sprite id
+    melee = OR(fpu, fsa)
+    on_j = [OR(fpi, fsg, fpu, fsa)] + [fsg] * 6
+    dmgs, hs = [], [[] for _ in ids]
+    for j in range(7):
+        s_ = RW['v_%d' % (3 * j + 1)] - RW['v_%d' % (3 * j + 2)]
+        if j == 0: s_ = c.sel(OR(spread0, fsg, fpu, fsa), s_)
+        col = float(W // 2) - s_ * (2.0 * np.pi / 16384.0) * (W / 2.0)   # (P_Random() - P_Random()) << 18 BAM -> column
+        sid_, sd_ = c.attend([col, lit(1.0), lit(thk.QC), lit(0.0)], [I('qk1'), I('qk2'), lit(0.0), I('qkpad')],
+                             [c.outputs['shid'], c.outputs['shd']], isshot * 50.0 - 25.0,
+                             beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + thk.QC ** 2)))
+        inr = 1.0 - c.sel(melee, c.cstep(sd_ * SC - 64.0 - 20.0, S=100))   # melee: within 64 of its edge (radius ~20)
+        r3 = RW['v3_%d' % (3 * j + 3)]; r10 = RW['v10_%d' % (3 * j + 3)]
+        d_ = c.sel(OR(fpi, fsg), 5.0 * (r3 + 1.0)) + c.sel(fpu, c.mul(2.0 * (r10 + 1.0), 1.0 + 9.0 * I('pstr'))) + \
+            c.sel(fsa, 2.0 * (r10 + 1.0))
+        dmgs.append(d_)
+        for m, i in enumerate(ids): hs[m].append(AND(on_j[j], inr, is_(sid_, float(i))))
+    h = [c.on(isshot, OR(*hm)) for hm in hs]
+    dm = [c.on(isshot, sum((c.sel(hm[j], dmgs[j]) for j in range(7)), lit(0.0))) for hm in hs]
+    c.shot = dict(h=h, dmg=dm, who=isshot)
+    # ---- the gun's height: lowering, raising, dead (P_DropWeapon: down to the bottom and staying)
+    dead = 1.0 - alive
+    wdy = wdy0 + 6.0 * OR(A_['lower'], dead) - 6.0 * A_['raise']   # (dead: lowering, once a tic; P_DropWeapon)
+    wdy = c.relu(wdy) - c.relu(wdy - 96.0)
+    c.output('nwdy', c.on(isshot, wdy))
+    nwpn = wpn + c.sel(A_['swap'], wpend - wpn)
+    npend = wpend + c.sel(A_['swap'], float(thk.NOWPN) - wpend) + c.sel(A_['noammo'], best - wpend)
+    c.output('nwpn_s', c.on(isshot, nwpn)); c.output('nwpend_s', c.on(isshot, npend))
+    c.output('nrefire', c.on(isshot, c.sel(1.0 - act('refire'), refire) + c.sel(A_['refire'], refire + 1.0)))   # A_ReFire
+    c.output('nwst', T['st']); c.output('nwtics', T['tics']); c.output('nam', am - fpi); c.output('nsh_s', sh - fsg)
     c.output('nfst', F['st']); c.output('nftics', F['tics']); c.output('nwtid', wtid); c.output('nxlight', flash)
     c.output('nprnd', prnd + 1.0 - 256.0 * c.cstep(prnd - 254.5, S=100))
-    c.output('dbg_fire', fire); c.output('dbg_shid', shid)
+    c.output('dbg_fire', OR(fpi, fsg, fpu, fsa)); c.output('dbg_shid', sum((c.sel(hm[0], float(i)) for hm, i in zip(hs, ids)), lit(0.0)))
 
 
 def pickup_stage(c, sfloor):
@@ -1247,13 +1314,16 @@ def pickup_stage(c, sfloor):
     PX, PY = S_['px'] * SC, S_['py'] * SC
     dx, dy = I('ax') * SC - PX, I('ay') * SC - PY
     RR = 20.0 + ct.R                                               # the item's radius + the player's
+    isdrop = I('isdrop'); sfloor = sfloor + c.on(isdrop, I('mz') - sfloor)   # (a drop lies on its monster's floor)
     dz = sfloor - S_['pz']
     zok = AND(gt(56.5 - dz), gt(dz + 8.5))                         # (whole heights: delta <= 56, >= -8)
     stp = ab(PX - S_['opx'] * SC) + ab(PY - S_['opy'] * SC); stp = stp - c.relu(stp - 1.0)
     moved = c.step(c.clamp1((stp - 1e-3) * 1e4), S=1e3)              # the last tic moved the player (P_TryMove ran)
     cur = sum((c.on(I('pn_' + r), S_[r]) for r in td.PNEED), lit(0.0))   # the state this item checks
-    want = OR(I('palw'), c.cstep(I('pcap') - cur - 0.5, S=100))
-    take = c.on(ispick, AND(gt(RR - ab(dx)), gt(RR - ab(dy)), zok, moved, c.cstep(S_['hp'] - 0.5, S=100), want, 1.0 - gone))
+    cur2 = sum((c.on(I('pn2_' + r), S_[r]) for r in td.PNEED), lit(0.0))   # a second state it may check (the shotgun:
+    want = OR(I('palw'), c.cstep(I('pcap') - cur - 0.5, S=100), c.cstep(I('pcap2') - cur2 - 0.5, S=100))   # its shells)
+    dal = c.on(isdrop, c.cstep(I('dhp') - 0.5, S=100))            # a drop whose monster still lives: not there
+    take = c.on(ispick, AND(gt(RR - ab(dx)), gt(RR - ab(dy)), zok, moved, c.cstep(S_['hp'] - 0.5, S=100), want, 1.0 - gone, 1.0 - dal))
     c.output('ngone', c.on(ispick, gone + take))
     c.pick = dict(take=take, src=ispick, gain=[c.on(ispick, c.sel(take, I('pg_' + b))) for b in td.PGAIN])
     c.output('dbg_take', take)
@@ -1299,10 +1369,19 @@ def player_stage(c):
     suit = c.cstep(g['at'] - 0.5, S=100)
     at1 = at0 + c.sel(suit, mn(g['at'], 2.0) - at0)
     at1 = at1 + c.cstep(c.cstep(g['abon'] - 0.5, S=100) - at1 - 0.5, S=100)   # a bonus: type 1 if it had none
-    fired = c.attend([lit(1.0)], [I('isshot')], [c.outputs['nam']], ispend * 50.0 - 25.0, beta=1e3)[0]   # (ammo after the shot)
-    c.output('npam', c.on(ispend, mn(fired + g['am'], td.AMAX['am'])))
-    for r in ('sh', 'rk', 'ce'): c.output('n' + r, c.on(ispend, mn(I(r) + g[r], td.AMAX[r])))
-    for r in ('kb', 'ky', 'kr', 'wcs'): c.output('n' + r, c.on(ispend, mn(I(r) + g[r], 1.0)))
+    fired, fsh, swpn, swpend = c.attend([lit(1.0)], [I('isshot')], [c.outputs[k_] for k_ in ('nam', 'nsh_s', 'nwpn_s', 'nwpend_s')],
+                                        ispend * 50.0 - 25.0, beta=1e3)   # (the shot token's: after firing, switching)
+    nam_ = mn(fired + g['am'], td.AMAX['am']); nsh_ = mn(fsh + g['sh'], td.AMAX['sh'])
+    c.output('npam', c.on(ispend, nam_)); c.output('nsh', c.on(ispend, nsh_))
+    for r in ('rk', 'ce'): c.output('n' + r, c.on(ispend, mn(I(r) + g[r], td.AMAX[r])))
+    for r in ('kb', 'ky', 'kr', 'wcs', 'wsg', 'pstr'): c.output('n' + r, c.on(ispend, mn(I(r) + g[r], 1.0)))
+    newsg = c.cstep(c.cstep(g['wsg'] - 0.5, S=100) - I('wsg') - 0.5, S=100)    # the shotgun, newly
+    newcs = c.cstep(c.cstep(g['wcs'] - 0.5, S=100) - I('wcs') - 0.5, S=100)    # the chainsaw, newly
+    bers = c.cstep(c.cstep(g['pstr'] - 0.5, S=100) + c.cstep(swpn - 0.5, S=100) - 1.5, S=100)   # berserk, not on the fist
+    npend = swpend + c.sel(newsg, 2.0 - swpend) + c.sel(newcs, 3.0 - swpend) + c.sel(bers, 0.0 - swpend)
+    c.output('nwpend', c.on(ispend, npend)); c.output('nwpn', c.on(ispend, swpn))
+    is1, is2 = c.cstep(1.5 - c.relu(swpn - 1.0) - c.relu(1.0 - swpn), S=100), c.cstep(swpn - 1.5, S=100) - c.cstep(swpn - 2.5, S=100)
+    c.output('nwam', c.on(ispend, c.sel(is1, nam_ + 1.0) + c.sel(is2, nsh_ + 1.0) - 1.0))   # (fist, chainsaw: -1)
     # ---- armour takes its share of the damage (P_DamageMobj: a third, or half for blue; at most what is left)
     d3 = sum((c.cstep(d - 3.0 * k + 0.5, S=100) for k in range(1, 41)), lit(0.0))      # floor(d / 3), d <= 122
     d2 = sum((c.cstep(d - 2.0 * k + 0.5, S=100) for k in range(1, 61)), lit(0.0))      # floor(d / 2)
@@ -1405,14 +1484,15 @@ def player_stage(c):
 FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz',
                                  pvz='npvz', pfz='npfz', psf='npsf', psc='npsc', pth='npth', psid='npsid', opx='nopx',
                                  opy='nopy', pvh='npvh')),
-        ('shot', 'player', dict(wst='nwst', wtics='nwtics', wdy='nwdy', prnd='nprnd', fst='nfst', ftics='nftics',
+        ('shot', 'player', dict(wst='nwst', wtics='nwtics', wdy='nwdy', refire='nrefire', prnd='nprnd', fst='nfst', ftics='nftics',
                                 wtid='nwtid', xlight='nxlight')),
         ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0',
-                                am='npam', sh='nsh', rk='nrk', ce='nce', ap='nap', at='nat', kb='nkb', ky='nky', kr='nkr',
+                                am='npam', sh='nsh', wpn='nwpn', wpend='nwpend', wsg='nwsg', pstr='npstr', wam='nwam', rk='nrk', ce='nce', ap='nap', at='nat', kb='nkb', ky='nky', kr='nkr',
                                 wcs='nwcs', kcnt='nkcnt', icnt='nicnt', scnt='nscnt', ltic='nltic', lsec='nlsec',
                                 lmod='nlmod', wis='nwis', wip='nwip', wck='nwck', wci='nwci', wcx='nwcx', wct='nwct',
                                 wcp='nwcp', pbu='npbu', pbf='npbf', **{'wn%d' % i: 'nwn%d' % i for i in range(7)}, kilx='nkilx', kily='nkily', dcnt='ndcnt', bcnt='nbcnt', pf='npf', ptr='nptr', ptg='nptg', ptb='nptb')),
         ('pick', 'pickups', dict(gone='ngone')),
+        ('mdrop', 'drops', dict(ax='nmx', bx='nmx', ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', dhp='nmhp', mz='nmz')),
         ('swc', 'switches', dict(swon='nswon')), ('swc', 'swcopies', dict(swon='nswon', swt='nswt')),
         ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', mcf='nmcf', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
                                 ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa')),
@@ -1420,7 +1500,7 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
          'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
          'sspd', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
-         'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt'} | {'wn%d' % i for i in range(7)}
+         'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt', 'wpn', 'wpend', 'wsg', 'pstr', 'refire', 'wam'} | {'wn%d' % i for i in range(7)}
 
 
 class Feedback:
@@ -1434,13 +1514,16 @@ class Feedback:
         pk = torch.nonzero(x[:, c.inputs['ispick']] > 0.5).flatten() if 'ispick' in c.inputs else torch.zeros(0, dtype=torch.long)
         nz_ = lambda f_: torch.nonzero(x[:, c.inputs[f_]] > 0.5).flatten() if f_ in c.inputs else torch.zeros(0, dtype=torch.long)
         sw, swc = nz_('isswitch'), nz_('isswc')                    # switch lines: their wall tokens, their copies
+        dr = nz_('isdrop')                                         # drops, and their monsters' decision tokens
+        drs = [o['dropper'] for o in tex_data()[3] if o.get('dropper') is not None]
+        mdr = torch.tensor([lay['mdec'] + m_ for m_ in drs], dtype=torch.long) if 'mdec' in lay and drs else torch.zeros(0, dtype=torch.long)
         s.groups = {'player': torch.tensor([lay['player']]), 'movers': mov,
                     'sectors': torch.arange(lay['sec'], lay['sec'] + len(mp['S'])), 'pickups': pk, 'switches': sw,
-                    'swcopies': swc}
-        frm = lambda k: pk if k == 'pick' else swc if k == 'swc' else torch.arange(lay['mdec'], lay['mdec'] + len(mov)) if k == 'mdec' else             torch.arange(lay['sdec'], lay['sdec'] + len(mp['S'])) if k == 'sdec' else torch.tensor([lay[k]])
+                    'swcopies': swc, 'drops': dr}
+        frm = lambda k: pk if k == 'pick' else swc if k == 'swc' else mdr if k == 'mdrop' else torch.arange(lay['mdec'], lay['mdec'] + len(mov)) if k == 'mdec' else             torch.arange(lay['sdec'], lay['sdec'] + len(mp['S'])) if k == 'sdec' else torch.tensor([lay[k]])
         s.items, s.outs, s.rows = [], [], []
         for src, dst, mp_ in FEED:
-            if src not in lay and not (src == 'pick' and len(pk)) and not (src == 'swc' and len(swc)): continue
+            if src not in lay and not (src == 'pick' and len(pk)) and not (src == 'swc' and len(swc)) and not (src == 'mdrop' and len(mdr)): continue
             pairs = [(i, o_) for i, o_ in mp_.items() if i in c.inputs and o_.lstrip('-') in c.outputs]
             if not pairs: continue
             rs = frm(src).to(x.device); s.rows += rs.tolist()
@@ -1483,10 +1566,10 @@ def writable(c):
     edits (all FEED inputs) and sector edits (edit_demo: world state as tokens)."""
     I = c.inputs; out = []
     to = {'player': 'isply', 'movers': 'ismon', 'sectors': 'issec', 'pickups': 'ispick', 'switches': 'isswitch',
-          'swcopies': 'isswc'}
+          'swcopies': 'isswc', 'drops': 'isdrop'}
     for _, dst, mp_ in FEED:
         if to[dst] in I: out.append(([I[to[dst]]], sorted({I[i] for i in mp_ if i in I})))
-    btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire', 'buse'] if k in I]
+    btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire', 'buse', 'bw1', 'bw2', 'bw3'] if k in I]
     if btn: out.append(([I['isply']], btn))
     zh = [I['zh%d' % i] for i in range(16) if 'zh%d' % i in I]
     sec = [I[k] for k in ('sf', 'sc', 'slev', 'sft', 'sct') if k in I]
@@ -1594,7 +1677,8 @@ GAME = dict(wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), bfire=[0.0, 
             ftics=(-1.0, 10.0), wtid=(0.0, 1024.0), xlight=[0.0, 1.0],
             flook=(0.0, 2.0), fcnt=(0.0, 17.0), frage=(0.0, 70.0), ftid=(0.0, 1024.0), fu0=(0.0, 128.0), fv0=(0.0, 128.0),
             sh=(0.0, 50.0), rk=(0.0, 50.0), ce=(0.0, 300.0), at=[0.0, 1.0, 2.0], kb=[0.0, 1.0], ky=[0.0, 1.0], kr=[0.0, 1.0],
-            wcs=[0.0, 1.0], kcnt=(0.0, 64.0), icnt=(0.0, 64.0), scnt=(0.0, 16.0), ltic=(0.0, 34.0), lsec=(0.0, 3600.0),
+            wcs=[0.0, 1.0], wpn=[0.0, 1.0, 2.0, 3.0], wpend=(0.0, 9.0), wsg=[0.0, 1.0], pstr=[0.0, 1.0], refire=(0.0, 255.0),
+            wam=(-1.0, 300.0), bw1=[0.0, 1.0], bw2=[0.0, 1.0], bw3=[0.0, 1.0], kcnt=(0.0, 64.0), icnt=(0.0, 64.0), scnt=(0.0, 16.0), ltic=(0.0, 34.0), lsec=(0.0, 3600.0),
             lmod=(0.0, 31.0), wis=(0.0, 10.0), wip=(0.0, 35.0), wck=(-1.0, 100.0), wci=(-1.0, 100.0), wcx=(-1.0, 100.0),
             wct=(-1.0, 3600.0), wcp=(-1.0, 3600.0), pbu=[0.0, 1.0], pbf=[0.0, 1.0],
             **{'wn%d' % i: (-1.0, 100.0) for i in range(7)}, pvh=(6.0, 41.0), wdy=(0.0, 96.0), kilx=(-8192.0, 8192.0), kily=(-8192.0, 8192.0), bcnt=(0.0, 1000.0), dcnt=(0.0, 100.0), pf=(0.0, 1.0), ptr=(0.0, 1.0), ptg=(0.0, 1.0), ptb=(0.0, 1.0))
@@ -1635,11 +1719,14 @@ thk.TABLES['spr'] = spr_rows
 
 
 def psp_rows():
-    """The weapon's picture (thinker.TABLES['psp']): row state * 2 + flash on -> the gun canvas texture."""
-    gun = tex_data()[7]['gun']; tid = np.zeros(2 * len(thk.STATES))
+    """The weapon's picture (thinker.TABLES['psp']): row state * 3 + flash frame (0 none, 1 A, 2 B) -> its weapon's
+    canvas texture with that frame (and flash)."""
+    gun = tex_data()[7]['gun']; tid = np.zeros(3 * len(thk.STATES))
+    pre = [('PUNCH', 0), ('PISTOL', 1), ('SGUN', 2), ('SAW', 3)]
     for i, s_ in enumerate(thk.STATES):
-        if s_[0].startswith('PISTOL') and s_[0] != 'PISTOLFLASH':
-            for fl in (0, 1): tid[2 * i + fl] = gun[('ABC'[s_[1]], bool(fl))]
+        w_ = next((k for p_, k in pre if s_[0].startswith(p_) and 'FLASH' not in s_[0]), None)
+        if w_ is None: continue
+        for fl in (0, 1, 2): tid[3 * i + fl] = gun.get((w_, chr(65 + s_[1]), fl), gun[(w_, chr(65 + s_[1]), 0)])
     return dict(tid=tid)
 thk.TABLES['psp'] = psp_rows
 
@@ -1960,11 +2047,20 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
                     vals['isbdec'][lay['mdec'] + NI_ + j] = 1.0; vals['mob%d' % j][lay['mdec'] + NI_ + j] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         if 'shoot' in vals: vals['shoot'][sp] = [float(o['t'] == 2035) for o in spr]   # barrels (no health yet: they only stop bullets)
+        if 'isdrop' in vals:                                  # drops: their monster's floor and health to start
+            mvz = [o for o in spr if 'mon' in o]
+            for j, o in enumerate(spr):
+                if o.get('dropper') is None: continue
+                r_ = w0 + NL + j; mo = mvz[o['dropper']]; vals['isdrop'][r_] = 1.0
+                vals['dhp'][r_] = thk.MOBJ[mo['mon']]['health']; vals['mz'][r_] = mp['S'][mo['sec']]['f']
         if 'ispick' in vals:                                  # pickups: what each checks and gives (texdata.PICKUPS)
             import texdata as td
             for j, o in enumerate(spr):
                 if 'pick' not in o: continue
-                r_ = w0 + NL + j; need, cap, gain = td.PICKUPS[o['pick']]; vals['ispick'][r_] = 1.0
+                r_ = w0 + NL + j; need, cap, gain = (td.PICKUPS_DROP if o.get('dropper') is not None else td.PICKUPS)[o['pick']][:3]
+                alt = (td.PICKUPS_DROP if o.get('dropper') is not None else td.PICKUPS)[o['pick']][3:]
+                vals['ispick'][r_] = 1.0
+                if alt: vals['pn2_' + alt[0][0]][r_] = 1.0; vals['pcap2'][r_] = alt[0][1]
                 if need: vals['pn_' + need][r_] = 1.0; vals['pcap'][r_] = cap
                 else: vals['palw'][r_] = 1.0
                 for b_, a_ in gain.items(): vals['pg_' + b_][r_] = a_
@@ -2020,14 +2116,18 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['wst'][pl], vals['wtics'][pl] = thk.SID['PISTOL'], 1.0          # the pistol, ready; random index 0
         vals['pvh'][pl] = ct.VIEW                                            # (Doom's viewheight: 41 while alive)
         vals['fst'][pl], vals['ftics'][pl] = thk.SID['LIGHTDONE'], -1.0      # no flash
-        vals['wtid'][pl] = ui['gun'][('A', False)]
+        vals['wtid'][pl] = ui['gun'][(1, 'A', 0)]; vals['wpn'][pl] = 1.0; vals['wpend'][pl] = float(thk.NOWPN)   # the pistol
+        crow = (yy.ravel() == int(84 * HT / 200)); kk_ = xx.ravel().astype(float); n2_ = 4 * kk_ ** 2 + (0.5 - kk_ ** 2) ** 2
+        vals['qk1'][ps] = np.where(crow, 2.0 * kk_, 0.0); vals['qk2'][ps] = np.where(crow, 0.5 - kk_ ** 2, 0.0)
+        vals['qkpad'][ps] = np.where(crow, np.sqrt(4 * (W - 1) ** 2 + (0.5 - (W - 1) ** 2) ** 2) * 1.0001 - 0.0, 0.0)
+        vals['qkpad'][ps] = np.where(crow, np.sqrt(np.maximum(vals['qkpad'][ps] ** 2 - n2_, 0.0)), 0.0)   # (equal lengths)
         vals['ftid'][pl], vals['fu0'][pl], vals['fv0'][pl] = ui['face'][0]            # looking straight, healthy
-        vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
+        if 'iscross' in vals: vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
         vals['isshot'][lay['shot']] = 1.0
         if 'ispend' in vals: vals['ispend'][lay['pend']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         # each screen pixel samples the centre of the first texel of its box (the pictures are pre-filtered over it)
-        kb, kd, kf, kg = (ui['k'][n_] for n_ in ('bar', 'dig', 'face', 'gun'))
+        kb, kd, kf = (ui['k'][n_] for n_ in ('bar', 'dig', 'face'))
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
         pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - kb[0] / 2 + 0.5); pix('bv', inb, Yb * 2 * (TS / 64) - kb[1] / 2 + 0.5)   # (64-pixel tiles, stored at TS)
@@ -2049,9 +2149,11 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
         m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
         pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - kf[0] / 2 + 0.5); pix('fv', m_, (Yb - fy0) * TS / 128.0 - kf[1] / 2 + 0.5)
-        x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
-        m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - kg[0] / 2 + 0.5); pix('wv', m_, (Y - ytop) * TS / sh_ - kg[1] / 2 + 0.5)
+        for k_, (x1, ytop, sw_, sh_) in enumerate(ui['gcanvas']):   # each weapon's canvas (Doom's psprite placement)
+            kg = ui['k']['gun%d' % k_]
+            m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
+            pix('isweap%d' % k_, m_, 1.0); pix('wu%d' % k_, m_, (X - x1) * TS / sw_ - kg[0] / 2 + 0.5)
+            pix('wv%d' % k_, m_, (Y - ytop) - kg[1] / 2 + 0.5)   # (native rows)
         # the intermission: every pixel's place in the tally picture (64x50 tiles), and the numbers' cells
         IU = ui['inter']; ki = ui['k']['inter']; kn = ui['k']['wnum']
         tr, tq = np.clip(Y // IU['th'], 0, 3).astype(int), np.clip(X // IU['tw'], 0, 4).astype(int)

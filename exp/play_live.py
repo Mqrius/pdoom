@@ -116,6 +116,8 @@ while running:
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
     x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
     if buse is not None: x[pl, buse] = float(k[pygame.K_SPACE] or k[pygame.K_e])               # use: doors, switches
+    for n_, key_ in (('bw1', pygame.K_1), ('bw2', pygame.K_2), ('bw3', pygame.K_3)):        # weapons: 1 fist / chainsaw,
+        if n_ in c.inputs: x[pl, c.inputs[n_]] = float(k[key_])                              # 2 pistol, 3 shotgun
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]

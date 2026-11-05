@@ -40,21 +40,29 @@ SPRITES = {
 # powerups other than berserk and soulsphere.
 AMAX = dict(am=200.0, sh=50.0, rk=50.0, ce=300.0)
 PICKUPS = {2014: (None, 0, dict(h200=1, cnt=1)), 2015: (None, 0, dict(a200=1, abon=1, cnt=1)), 2013: (None, 0, dict(h200=100, cnt=1)),
-           2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100, cnt=1)),
+           2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100, pstr=1, cnt=1)),
            2018: ('ap', 100, dict(a100=100, at=1)), 2019: ('ap', 200, dict(a200=200, at=2)),
            2007: ('am', 200, dict(am=10)), 2048: ('am', 200, dict(am=50)), 2008: ('sh', 50, dict(sh=4)),
            2049: ('sh', 50, dict(sh=20)), 2010: ('rk', 50, dict(rk=1)), 2046: ('rk', 50, dict(rk=5)),
            2047: ('ce', 300, dict(ce=20)), 17: ('ce', 300, dict(ce=100)),
            5: (None, 0, dict(kb=1)), 40: (None, 0, dict(kb=1)), 6: (None, 0, dict(ky=1)), 39: (None, 0, dict(ky=1)),
-           13: (None, 0, dict(kr=1)), 38: (None, 0, dict(kr=1)), 2005: ('wcs', 1, dict(wcs=1))}
-PNEED = ['hp', 'ap', 'am', 'sh', 'rk', 'ce', 'wcs']                  # the states a pickup may check (one-hot inputs)
-PGAIN = ['h100', 'h200', 'a100', 'a200', 'am', 'sh', 'rk', 'ce', 'kb', 'ky', 'kr', 'wcs', 'at', 'abon', 'cnt']   # cnt: MF_COUNTITEM
+           13: (None, 0, dict(kr=1)), 38: (None, 0, dict(kr=1)), 2005: ('wcs', 1, dict(wcs=1)),
+           2001: ('wsg', 1, dict(wsg=1, sh=8), ('sh', 50))}       # the shotgun: new, or shells below the maximum
+PNEED = ['hp', 'ap', 'am', 'sh', 'rk', 'ce', 'wcs', 'wsg']                  # the states a pickup may check (one-hot inputs)
+PGAIN = ['h100', 'h200', 'a100', 'a200', 'am', 'sh', 'rk', 'ce', 'kb', 'ky', 'kr', 'wcs', 'wsg', 'pstr', 'at', 'abon', 'cnt']   # cnt: MF_COUNTITEM
 PAR = 30                                                             # E1M1's par time (seconds)
 # the status bar's numbers: (player state, right edge x, top y in the bar, glyph prefix): ammo, health, armour (big),
 # then Doom's small ammo table (bullets, shells, rockets, cells: ST_AMMO0..3; the maxima beside them are static)
-UI_NUMS = [('am', 44, 3, 'STTNUM'), ('hp', 90, 3, 'STTNUM'), ('ap', 221, 3, 'STTNUM'),
+UI_NUMS = [('wam', 44, 3, 'STTNUM'), ('hp', 90, 3, 'STTNUM'), ('ap', 221, 3, 'STTNUM'),
            ('am', 288, 5, 'STYSNUM'), ('sh', 288, 11, 'STYSNUM'), ('rk', 288, 17, 'STYSNUM'), ('ce', 288, 23, 'STYSNUM')]
-UI_KEYS = [('kb', 'STKEYS0', 239, 3), ('ky', 'STKEYS1', 239, 13), ('kr', 'STKEYS2', 239, 23)]   # (Doom's ST_KEY0X/Y..)
+UI_KEYS = [('kb', 'STKEYS0', 239, 3), ('ky', 'STKEYS1', 239, 13), ('kr', 'STKEYS2', 239, 23),   # (Doom's ST_KEY0X/Y..)
+           ('wsg', 'STYSNUM3', 123, 4)]                    # (the arms panel's 3: yellow when the shotgun is owned)
+WPN_ROWS = [['PUNCH', 'PUNCH1', 'PUNCH2', 'PUNCH3'], ['PISTOL', 'PISTOL2', 'PISTOL3'], ['SGUN', 'SGUN3', 'SGUN4', 'SGUN5'],
+            ['SAW', 'SAWB', 'SAW1', 'SAW2']]               # (rows showing each frame of each weapon)
+FLASH_ROWS = [[], ['PISTOLFLASH'], ['SGUNFLASH1', 'SGUNFLASH2'], []]
+DROPS = {3004: 2007, 9: 2001}                     # what a monster leaves (P_KillMobj): a clip, a shotgun
+# dropped pickups give half (MF_DROPPED): a clip 5 bullets, a shotgun 4 shells
+PICKUPS_DROP = {2007: ('am', 200, dict(am=5)), 2001: ('wsg', 1, dict(wsg=1, sh=4), ('sh', 50))}
 SWITCH_SPECIALS, SWITCH_REPEAT = {11, 23, 62}, {62}       # E1M1's switch lines (exit, floor, lift); SR: back after 35 tics
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
@@ -261,23 +269,32 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
     # with the frame. ui['gun'][(frame letter, flash on)] = texture id; ui['gcanvas'] = (x0, y0, width, height).
     def prect(nm):
         sw_, sh_, lo_, to_ = w.patch_offsets(nm); return 1 - lo_, 84.0 - (100.5 - (32 - to_)), sw_, sh_
-    gl = [GUN[0] + f + '0' for f in GUN[1]] + [GUN[2]]
-    R_ = [prect(nm) for nm in gl]
-    x0, y0 = min(r[0] for r in R_), min(r[1] for r in R_)
-    cw, ch_ = int(max(r[0] + r[2] for r in R_) - x0), int(round(max(r[1] + r[3] for r in R_) - y0))
-    def onto(cv, nm):
-        im = w.patch(nm); x_, y_, _, _ = prect(nm); x_, y_ = int(x_ - x0), int(round(y_ - y0))
-        m_ = im >= 0; cv[y_:y_ + im.shape[0], x_:x_ + im.shape[1]][m_] = im[m_]
-    ui['gun'] = {}
-    for f in GUN[1]:
-        for fl in (False, True):
-            cv = -np.ones((ch_, cw), int); onto(cv, GUN[0] + f + '0')
-            if fl: onto(cv, GUN[2])
-            ui['k']['gun'] = (ui_k(TS / cw, fx_), ui_k(TS / ch_, fy_))
-            im, ww, hh = resample(cv); im = box(im, *ui['k']['gun']); nm = GUN[0] + f + ('+F' if fl else '')
-            index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((ww, hh)); vsc.append(TS / hh)
-            ui['gun'][(f, fl)] = index[(nm, 'sprite')]; seen.add(ui['gun'][(f, fl)])
-    ui['gcanvas'] = (x0, y0, cw, ch_)
+    # one canvas per weapon (thinker.WEAPONS): the union of its frames' and flashes' rectangles, cropped to the view,
+    # at native size (one texel a screen pixel at 320x200; pre-filtered for smaller screens). ui['gun'][(weapon, frame
+    # letter, flash frame: 0 none, 1 A, 2 B)] = texture id; ui['gcanvas'][weapon] = (x0, y0, width, height)
+    import thinker as thk_
+    ui['gun'], ui['gcanvas'] = {}, []
+    for wi_, wp in enumerate(thk_.WEAPONS):
+        sp_ = wp['sprite']; frames = sorted({chr(65 + s_[1]) for s_ in thk_.STATES if s_[0] in WPN_ROWS[wi_]})
+        fls = [] if not wp['flash'] else sorted({chr(65 + s_[1]) for s_ in thk_.STATES if s_[0] in FLASH_ROWS[wi_]})
+        fsp = {1: 'PISF', 2: 'SHTF'}.get(wi_)
+        lumps = [sp_ + f + '0' for f in frames] + [fsp + f + '0' for f in fls]
+        R_ = [prect(nm) for nm in lumps]
+        x0, y0 = max(0, min(r[0] for r in R_)), min(r[1] for r in R_)
+        cw, ch_ = int(min(320, max(r[0] + r[2] for r in R_)) - x0), int(round(min(168.0, max(r[1] + r[3] for r in R_)) - y0))
+        def onto(cv, nm):
+            im = w.patch(nm); x_, y_, _, _ = prect(nm); x_, y_ = int(x_ - x0), int(round(y_ - y0))
+            full = -np.ones((ch_ + 400, cw + 400), int); sub = full[200 + y_:200 + y_ + im.shape[0], 200 + x_:200 + x_ + im.shape[1]]
+            sub[im >= 0] = im[im >= 0]; m_ = full[200:200 + ch_, 200:200 + cw] >= 0; cv[m_] = full[200:200 + ch_, 200:200 + cw][m_]
+        kk = (ui_k(1.0, fx_), ui_k(1.0, fy_)); ui['k']['gun%d' % wi_] = kk
+        for f in frames:
+            for fl in [0] + [k_ + 1 for k_ in range(len(fls))]:
+                cv = -np.ones((ch_, cw), int); onto(cv, sp_ + f + '0')
+                if fl: onto(cv, fsp + fls[fl - 1] + '0')
+                im = box(rgba(cv), *kk); nm = sp_ + f + ('+' + fls[fl - 1] if fl else '')
+                index[(nm, 'sprite')] = len(names); names.append(nm); imgs.append(np.asarray(im, float)); sizes.append((cw, ch_)); vsc.append(1.0)
+                ui['gun'][(wi_, f, fl)] = index[(nm, 'sprite')]; seen.add(index[(nm, 'sprite')])
+        ui['gcanvas'].append((x0, y0, cw, ch_))
     # ---- the face (Doom's status bar, ST_FACESX = 143): every face on one canvas size (the union of their
     # rectangles), backed by the bar under it, packed 16 to a texture at one texel a bar pixel (an atlas: 3 textures,
     # not 42). Doom's order, face i: per pain level p (0: healthy .. 4), 8 faces (straight x3, turn right, turn left,
@@ -367,6 +384,20 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
     for o in [o for o in spr if o.get('mon') == 3001]:
         dep = {k: 0.0 for k in DEP}
         spr.append(dict(o, t=BALL, mon=BALL, dep=dep, fields=list(o['fields'][:12]) + [0.0] + list(o['fields'][13:])))
+    # drops (P_KillMobj): per zombieman a clip, per shotgun guy a shotgun; a pickup that follows its monster (the host
+    # copies its position, floor and health) and is shown and takeable once the monster is dead. After everything
+    # else (the movers keep their order)
+    movers = [o for o in spr if 'mon' in o]
+    for m_, o in enumerate(movers):
+        if o['mon'] not in DROPS: continue
+        t_ = DROPS[o['mon']]; lump = SPRITES[t_][0]; sw, sh, lo, to = w.patch_offsets(lump)
+        st = tid(lump, 'sprite'); seen.add(st); sec = S[o['sec']]
+        dep = {k: 0.0 for k in DEP}; dep['g12'] = 1.0; dep['k18'] = to; dep['k19'] = -sh   # (its bottom: its monster's mz)
+        f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 1.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
+              sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0,
+              st, (sec['f'] + to) / 4096.0, (sec['f'] + to - sh) / 4096.0, TS / sw, vsc[st], 1.0]
+        spr.append(dict(x=o['x'], y=o['y'], t=t_, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep,
+                        sec=o['sec'], pick=t_, dropper=m_))
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = imgs                                              # per texture: (rows, cols, rgba), native sizes
