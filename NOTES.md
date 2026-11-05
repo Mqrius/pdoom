@@ -1194,10 +1194,34 @@ sample HALF on (as the scene): their whole-number coordinates had tied two texel
 clear) and the bar's labels blended; now it picks hard and the bar is crisp. Not Doom-exact: a texture shorter than 128
 repeats from row 0 at 128 (Doom: garbage, "tutti-frutti").
 
+### World state: doors and lifts (2026-11-05, the owner's suggestion)
+- **Sector decision tokens** (`sdec`, one per sector, at the end; `issd`, `sdid`, digits `dzh#/dzl#`, static `stag`,
+  `sdtop` = lowest surrounding ceiling - 4, `slow` = lowest surrounding floor, `shome`, the sector's box widened by the
+  player's radius `sbx0..sby1`; `af.world_data()`) run Doom's sector thinkers in `world_stage`: a mode per sector
+  (`smode`: 0 none; door 1 opening, 2 waiting 150 tics, 3 closing, 4 opening for good, 5 open; lift 6 down 4 a tic,
+  7 waiting 105, 8 up; 9 floor lowering 1 a tic), `stimer`, `sspd` (2, blazing 8), outputs `nsf nsc nsmode nstimer
+  nsspd`, copied back into the sector tokens (FEED `sdec -> sectors`; `issec` marks sector rows: af.writable).
+- **Triggers** on the line copies: the use button (`buse`: space or E in play_live) casts a 64-unit ray (P_UseLines),
+  entering a line from its front, with a usable special (`luse`: manual doors 1 and 117 open their back sector `lbid`;
+  switches 62 lift / 23 floor-lower act on sectors with their tag `ltag`); walking over a line (the last step,
+  `opx, opy` -> `px, py`, crossed it: 88 lift, 2 door open for good). Each decision token reads both events with a
+  max-read (its own key 1: "nothing happened"). A closing door reopens while the player is in its sector's box.
+- **The player rides them:** the player's sector is tracked by id (`psid`: crossing reads carry the destination
+  sector's id) and its floor and ceiling are read live on the final token every tic (control.py), so lifts carry the
+  player (on the way up one tic behind: 4 units low while rising; Doom moves the player with the floor in the same tic).
+- Tests: `door_test.py` (line 537: every tic of a use, open, wait, close, reuse vs Doom's T_VerticalDoor; the player
+  then walks through), `lift_test.py` (line 593, walk-over 88: every tic vs T_PlatRaise), `ride_test.py` (the player
+  follows the lift). All match. Not done: keys (the blue-key doors 26 stay locked: no pickups), the exit (11), monsters
+  opening doors, lifts reversing on a blocking thing, W1 lines firing only once, switch textures changing.
+- The status bar at 160x100: each screen pixel covers 2x2 bar pixels; a single sample lost the face's pupils or the
+  ammo box's border (owner's reports). The bar, digits, face and gun are now pre-filtered for the render size
+  (`texdata.ui_k`, `box`: each stored texel holds the box one screen pixel covers) and each screen pixel samples one
+  texel at its centre: a clean half-size bar, unchanged at 320x200, no texel ties (the main fetch picks hard).
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
-- **World state:** doors, lifts (elevators) etc., so the game is playable beyond the first area (sector heights are
+- **World state (doors and lifts done, above):** doors, lifts (elevators) etc., so the game is playable beyond the first area (sector heights are
   already editable tokens: edit_demo; needs specials, use button, movers as thinkers).
 
 ### qwenlab (github.com/DeepakSingh98/qwenlab, read 2026-11-05)
