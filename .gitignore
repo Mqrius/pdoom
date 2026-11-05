@@ -10,3 +10,6 @@ exp/snaps/snap_test*
 exp/snaps/_trace_cache.pt
 .cache/
 logs/
+exp/recs/
+exp/replay_*.png
+logs/play_*.log

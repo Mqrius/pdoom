@@ -1,7 +1,8 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
 play_live.py [W H K] [imp]   (default 160 100 16; imp: an imp stands in front of the start, awake)
 Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
-Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
+F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
+exp/replay.py rebuilds any frame). Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
 note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
 exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
@@ -18,10 +19,8 @@ from compiler import B as BALL
 from progress import log
 
 SENS = 0.004                                                # radians of turn per pixel of mouse movement
-if IMP:                                                     # an imp stands in front of the start
-    spr = af.tex_data()[3]; i_ = next(j for j, o in enumerate(spr) if 'mon' in o); S_ = af.lv.m['S']
-    spr[i_]['x'], spr[i_]['y'] = -300.0, 256.0; sec_ = af.lv.sector_at(-300.0, 256.0)
-    spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
+import playrec
+if IMP: playrec.demo_imp()                                  # an imp stands in front of the start
 log(f'play_live {af.W}x{af.HT}: compiling, building, planning (about a minute; seconds when cached in .cache/)')
 c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
@@ -90,6 +89,7 @@ def inspect(a):
     return True
 
 
+rec = playrec.Recorder(c, x, pl, mrows, dict(imp=IMP)) if os.environ.get('REC', '1') != '0' else None
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
 paused = False; prof = []
@@ -97,6 +97,8 @@ while running:
     nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE): running = False
+        if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F2 and rec is not None:
+            rec.mark(); log(f'mark at tic {len(rec.P) - 1}')
         if ev.type == pygame.KEYDOWN and ev.key == pygame.K_TAB and a is not None:
             running = inspect(a) and running; t_last = time.time()
     if not pygame.key.get_focused() and not MAXF:              # no focus: the game pauses (no tics)
@@ -114,6 +116,7 @@ while running:
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
     x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
+    if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
     o = eng(x, OC, dirty=dirty)                               # only the player and monster rows change
     sync(); tp.append(time.perf_counter())
@@ -131,4 +134,5 @@ while running:
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
     t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
 pygame.quit()
+if rec is not None: rec.close()
 if MAXF: print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
