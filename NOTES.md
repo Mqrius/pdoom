@@ -65,8 +65,9 @@ monsters do not open doors; sight is a simplified P_CheckSight; sprites take the
    tokens** `sdec` (door and lift thinkers, secrets).
 
 ## Numbers (RX 7900 XT, fp32, Windows ROCm; `exp/graph_prof.py W H K`)
-- Full res 320x200, K=24: **54 ms of layers** (79 layers), whole frame ~72 ms with the full input copy (play_live
-  copies only the dirty rows). 66 before two exact engine fixes and the blockmap pairs (2026-11-05, below).
+- Full res 320x200, K=24: **49 ms of layers** (74 layers), whole frame ~57 ms (2026-11-05). 66 before two exact
+  engine fixes, the blockmap pairs and the see-through runs (below). GPU memory 11.4 GB steady, 17.5 GB peak while
+  planning (the owner's limit: ~18 GB of the 20; frames run in place in x, Engine.adopt).
 - Where the 55 ms go (2026-11-05): layers 0-12 ~17 ms (movement and monster line tests: copies 7,040 and mcop 4,224
   tokens, MLP-heavy, plus a pixel fetch at 7); wall-list peel 13-36 ~15 ms (~0.4 ms per peel, plus the pixel head at
   32/33, 4 ms); spans 37-52 ~2 ms; pixels 53-66 ~17 ms; gameplay tail 67-78 ~2.5 ms. A quiet MLP-only layer costs
@@ -74,7 +75,8 @@ monsters do not open doors; sight is a simplified P_CheckSight; sprites take the
 - Critical path (`exp/depth.py`): walls 1-13, peel 14-36, hit 37-46, spans 46-61, then **the shot reads the
   crosshair column (61)**, monsters 67-76, player 76-79. All gameplay waits for the renderer; pixels end at 73.
 - 160x100: not measured since the gameplay steps (was ~20 ms before them).
-- Channels ~12.2k of the 16,384 cliff (the residual doubles past it); x is 87k frame tokens x 16,384.
+- Channels 13.4k of 16,384 (the residual doubles past it; 12,288 would need <= 12,286); x is 127k frame tokens x
+  16,384 = 8.3 GB (38.7k of them post tokens).
 - Wall-list overflow over E1M1: K=16 1.54% of columns, K=24 0.09% (default 24; the owner's command line had 16).
 
 ## Engine fixes 2026-11-05 (both bit-identical: `exp/exact_ab.py`, 12 played tics at full res)
@@ -96,10 +98,12 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
   Sight by sector-pair lists does not pay: REJECT rules out 71% of pairs but the rest list up to 561 possible
   blockers (median 58). Per-sector visibility for the renderer: the same table idea, plus an engine change (the
   fused peel scans a fixed key set: keys switched off per frame must be compacted to save anything).
-1. **See-through runs: one lookup per pixel for sprites and grates** (the texture-slice item, reframed; design
-   2026-11-05 below, for review). A pixel runs ~1,580 MLP units (~100M token-units a frame, about half of all time).
-   The see-through part is ~650 of them: sprite post tests 320 (8 slots x 10 posts x 2 steps, layer 32, 4.1 ms),
-   grate post tests 160, the "first visible" logic, and the see-through fetch's texture-id one-hots.
+- **Done: see-through runs** (design below; commit 08d50bf): sprites and grates by one exact lookup per pixel over
+  post tokens, Doom's sprite clipping on the columns. Images match the old renderer; 54 -> 49 ms, 79 -> 74 layers.
+  Left on the table: the post tokens' 12 slot reads (layers 48-49, ~3.4 ms) and two row-table reads (~1 ms).
+1. **The fetch by numbers** (the owner's "apply the whole texture at once", squinted; see the design's last item):
+   an engine that buckets table-trick pairs (2k, -k^2) by round(query) would let fetches take tid, block and row as
+   plain numbers: texture-id one-hots (~170 units per pixel left) and block / row picking (~210) go.
 2. **Shot off the renderer + autoaim**: the shot token traces its own ray (nearest blocking line and nearest
    shootable sprite in front of it: argmin attentions over line and sprite tokens, early layers) instead of reading
    the crosshair column at 61; then gameplay runs beside the renderer. Autoaim (P_AimLineAttack's slope window
@@ -115,7 +119,7 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
    layer 0 (91 values to 72k tokens, 0.9 ms: pixels need few of them); a peel step's scoring (~0.25 ms per peel).
 8. Later: per-sector visibility for the peels; Doom's low-detail mode; 16-bit where safe; the LLM aspect.
 
-## Design: see-through runs (2026-11-05, for review; not built)
+## Design: see-through runs (2026-11-05; built, commit 08d50bf)
 **Why not "column texture slices" as first written.** The idea was: a column reads each surface's texture column
 once and lays out its pixels in its residual. But a pixel reads by attention, and a read returns the whole value
 vector: picking "my row" out of 200 rows' worth of channels costs a unit per row on every pixel, more than the
@@ -196,6 +200,14 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
   group (play_live once never showed doors). Tests should run as play_live does (`eng.capture`, `dirty=`).
 - **Per-type constants are free:** a mover's type is known at compile time, so speed, radius, state rows are sums of
   its one-hot (`mone#`, `mdq#`): linear, no units. Same for per-group constants (`mcg#`).
+- **Compiler pools decide channel sharing:** a value made while `c.pool('spans')` is set may share a channel with a
+  span token's value, and the planner then runs every earlier writer of a channel live on a group for that group
+  (span tokens ran the columns' whole texture work: +17 ms). Set the pool of the tokens a value lives on.
+- **One-hot inputs per token explode the structure analysis** (a row one-hot made every pixel its own input pattern:
+  124k patterns, tables over 10 GB): declare them in `onehot_families`.
+- **Debug taps:** `c.dbg_post` / `c.dbg_pix` dicts of expressions survive channel reuse (compiler maps them);
+  `exp/post_dbg.py` reads them at their own layer (attention outputs: one layer later than MLP outputs).
+- **Row geometry:** with the status bar the view is 168 rows centred on row 84 (`row_v`), not HT / 2.
 - **Tests must not pass vacuously:** require a minimum of cases (attacks, hits, taken items); the reference must be
   written from Doom's code, not from our tables. Exact ties (a killer exactly 180 or exactly 5 degrees off) can go
   either way: accept both explicitly.
