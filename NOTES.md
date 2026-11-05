@@ -142,25 +142,25 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
   front/far/occg/gvis tests and is closer to Doom than today's per-pixel solid-stop side test.
 - *Order:* rank every slot of a column by depth (sprites and grates merged: 12 x 12 depth tests per column), as
   Doom's R_DrawMasked sorts sprites and masked segs.
-- *One lookup per pixel:* bucketed by column (as the span lookup), the key scores "inside the run" as
-  s = 1 - ((v - m) / h)^2 (> 0 inside, m and h the run's centre and half height: bilinear in v^2, v, 1, with v^2 a static
-  pixel input), plus a small priority lam x (12 - rank). A "nothing here" key per column scores just under 0. The
-  winner's fields come back: texture id digits, u, mapping, light; the pixel computes vt and does the see-through
-  fetch as today, minus its one-hots.
-- *The one approximation:* where two runs overlap, a run beats a nearer one only within lam / 2 of the nearer run's
-  edge (in units of its half height). fp32 noise in s near edges is ~3e-3 for the thinnest posts, so lam ~ 1e-2:
-  at most ~0.5% of a post's half height (half a row for a post 100 rows tall), and only on overlaps. Everywhere else
-  the result is exact. (Priority cannot multiply the score: attention normalises keys, and padding keys to equal
-  length for factors like 10^30 overflows fp32.)
+nd does the
+  see-through fetch as today, minus its one-hots.
+- *Posts per column (measured):* most in one column 10 (ELECA0, a lamp; texdata already closes the smallest gaps
+  beyond 10), monsters up to 7 (SARG, TROO frames), 1.7 on average over drawn columns. Posts belong to one texture
+  column, not shared. With this design MAXP only sets the number of post tokens, not the per-pixel cost.
 - *The shot:* today it reads "first shootable sprite" from the crosshair pixels' post tests. It would read the post
   tokens of its 7 columns at the crosshair row instead (a second key with only shootable slots: 7 queries, cheap).
   (Doom's hitscan really tests the thing's box, not its picture: plan item 2 fixes that.)
 - *Expected:* ~650 of the ~1,580 units per pixel gone (~40M token-units, ~5 ms); costs: one 64000-query lookup with
   ~120 keys per bucket (~1-1.5 ms, like the span lookup), 38,400 post tokens of ~60 units (~2M token-units), the
   column-side clip and rank work (tiny). Net ~3-4 ms of 54, and 8 / 4 slots or 10 posts no longer multiply per-pixel cost.
-- *Open questions:* is half a row at overlap edges acceptable; post tokens add ~38k tokens to x (5.8 GB now: +2.5 GB
-  at 16,384 channels; within the 20 GB card, but check the plan's peak); the probe frame must have overlaps so the
-  lookup's margins get checked.
+- *Open questions:* post tokens add ~38k tokens to x (5.8 GB now: +2.5 GB at 16,384 channels; the owner's limit is
+  ~18 GB on the 20 GB card: check the plan's peak); the probe frame must have overlaps so the lookup gets checked.
+- *Next after it (the owner's idea, 'apply the whole texture to the wall at once', squinted):* the per-pixel fetch
+  already is that: one attention row per pixel picks its texel, a view-dependent resampling matrix. What costs is the
+  bookkeeping around it: texture ids as one-hot digits (264 units per pixel) and block / row picking (209), there
+  only so the engine can bucket the keys. An engine that buckets by whole numbers given as table-trick pairs
+  (2k, -k^2: the bucket is round(query)) would let the fetch take tid, block and row as plain numbers: ~470 units
+  per pixel less, and every table read gets bucketed too.
 
 ## Pitfalls already paid for (do not relearn)
 - **Exact zeros are what the engine skips:** a key is a candidate if non-zero at all, a query open if its gate is
