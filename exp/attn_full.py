@@ -149,7 +149,8 @@ def _compile_vis(tex=False, control=False):
             rot = sum((ro[k] * float(k) for k in range(1, 8)), lit(0.0))
             g = thk.read(c, 'spr', ct.inp(c, 'msb') + T['frm'] * 8.0 + rot, ismon)   # msb: the type's first row
             g = {k: c.on(ismon, v_) for k, v_ in g.items()}         # exactly 0 on every other token
-            mon_f = {17: g['tid'], 20: g['sw'], 21: g['sh'], 8: g['fl8'], 9: g['fl9'], 22: g['pres']}
+            mon_f = {17: g['tid'], 20: g['sw'], 21: g['sh'], 8: g['fl8'], 9: g['fl9'], 22: g['pres'],
+                     13: c.on(isimp, c.cstep(ct.inp(c, 'mhp') - 0.5, S=100))}   # shootable (Doom's MF_SHOOTABLE): a live imp
             mon_dep = {'k18': g['k18'] + c.on(ismon, ct.inp(c, 'mz')), 'k19': g['k19']}   # (its bottom: mz, its own)
             mon_off = (g['aoff'], g['boff'])                   # sprite ends
 
@@ -171,6 +172,8 @@ def _compile_vis(tex=False, control=False):
         for i, v_ in from_sectors(SR, SL[:2], 'dR').items(): sR[i] = v_
         for i, v_ in from_sectors(SL, SR[:2], 'dL').items(): sL[i] = v_
         for i, v_ in mon_f.items(): sR[i] = sR[i] + v_; sL[i] = sL[i] + v_
+        if hud:                                                # a sprite's field 13 (a wall's light): shootable
+            shoot = I('shoot'); sR[13] = sR[13] + shoot; sL[13] = sL[13] + shoot
         # A sprite turns with the camera: its ends are T + offset * (screen right), screen right = (sin, -cos), and
         # its normal points back at the camera. Walls have all of these coefficients zero.
         spr, aoff, boff, cwx, cwy = I('spr'), I('aoff') + mon_off[0], I('boff') + mon_off[1], I('cwx'), I('cwy')
@@ -413,8 +416,10 @@ def _compile_vis(tex=False, control=False):
             f_ = p[16:16 + NF]; inv, invc, t, uw, dl = hit(p)
             ut_k = c.mul(f_[20], uw) + HALF
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
-                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [p[0] * 256.0 + p[1] * 16.0 + p[2]])
-            # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id
+                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [p[0] * 256.0 + p[1] * 16.0 + p[2]] +
+                          ([f_[13]] if hud else []))
+            # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id,
+            # then (the game) shootable
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
     c.pool(None)
@@ -531,15 +536,22 @@ def _compile_vis(tex=False, control=False):
         return c.cstep(c.clamp1((t_far - t_near + 2e-5) * 1e3), S=1e3)
     # sprites: in a post, and nearer than what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
     # never by floors)
-    cs = []
+    cs, csx = [], []
     for k in range(len(ssl)):
         po = ssl[k][7:7 + 2 * MAXP]
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        cs.append(c.cstep(inpost + ssl[k][5] + nearer_than(t_stop, ssl[k][0]) - 2.5, S=100))
+        csx.append(inpost + ssl[k][5] + nearer_than(t_stop, ssl[k][0]))
+        cs.append(c.cstep(csx[-1] - 2.5, S=100))
     sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
     spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
     sw_ = sum(sfirst, lit(0.0))                                # a sprite wins
-    if hud: c.output('shid', spk(7 + 2 * MAXP))              # which (its id; 0: none): the crosshair pixel aims the gun
+    if hud:                                                    # the crosshair pixel aims the gun: the first sprite
+        # here that is shootable (Doom's hitscan passes through everything else: fireballs, corpses, decorations),
+        # still in front of the wall the ray meets; its id (0: none)
+        csh = [c.cstep(csx[k] + ssl[k][8 + 2 * MAXP] - 3.5, S=100) for k in range(len(cs))]
+        shf = [c.cstep(csh[k] - 2.0 * sum(csh[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
+        c.output('shid', sum((c.sel(shf[k], ssl[k][7 + 2 * MAXP]) for k in range(len(cs))), lit(0.0)))
+        c.output('dbg_vsid', spk(7 + 2 * MAXP))                # (the sprite it shows: exp/shoot_through.py)
     gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
     t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
@@ -1291,6 +1303,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
                 for j in range(len(mr) - NI_):                   # fireball j belongs to imp j
                     vals['isbdec'][lay['mdec'] + NI_ + j] = 1.0; vals['mob%d' % j][lay['mdec'] + NI_ + j] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
+        if 'shoot' in vals: vals['shoot'][sp] = [float(o['t'] == 2035) for o in spr]   # barrels (no health yet: they only stop bullets)
         fs = np.array([o['fields'] for o in spr]).reshape(-1, NF)
         for i in range(NF): vals['sR%d' % i][sp] = fs[:, i]; vals['sL%d' % i][sp] = fs[:, i]
         for pf in ('dR', 'dL'):
