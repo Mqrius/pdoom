@@ -31,6 +31,7 @@ SC = 4096.0
 from texdata import HALF                                    # (posts are built with the same shift)
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
+KG = int(__import__("os").environ.get("KG", 4))                    # grate list entries per column (see-through middles)
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
 NBLK = TS // RB
 LAM = 20.0
@@ -193,6 +194,9 @@ def _compile_vis(tex=False, control=False):
     ck = [I('ck1', (0.0, 2.0 * W)), I('ck2', (0.5 - W ** 2, 0.5)), I('ckpad', (0.0, 2.0 * W * W))]
     check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
     checkS = [I('chks%d' % j) for j in range(NW - NL)]          # the same for the sprite list
+    if tex:
+        sd_ = tex_data()[1]; SEEL = [j for j in range(NL) if sd_[0][j, 22] > 0 or sd_[1][j, 22] > 0]
+        checkG = [I('chkg%d' % j) for j in range(len(SEEL))]      # ... and the grate list
 
     # ================= wall program (per frame)
     c.pool('walls')                                            # (channel reuse within this stage: compiler.pool)
@@ -258,6 +262,13 @@ def _compile_vis(tex=False, control=False):
     # slow: the engine adds the zero-score keys' share by a cumsum over all of them).
     key[0] = key[0] + 0.5 * isply
     if tex: keyS[0] = keyS[0] + 0.5 * isply
+    if tex:
+        # the grate list: lines with a see-through middle texture on either side, peeled into a short list of their own
+        # (like the sprites), so the main list's entries test no posts: post tests per pixel no longer grow with K, and
+        # a far grate needs no room in the main list
+        issee = I('issee'); oneG = [wone[j] for j in SEEL]
+        keyG = [c.on(issee, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in oneG]
+        keyG[0] = keyG[0] + 0.5 * isply
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
@@ -384,6 +395,11 @@ def _compile_vis(tex=False, control=False):
         dl = 0.3125 * invc - c.relu(0.3125 * invc - 23.5)
         return inv, invc, t, uw, dl
 
+    def nearer_than(t_far, t_near):
+        # a thing standing on a wall line counts as a hair (2e-5) nearer, as in the peel. The step must be sharp, so
+        # clamp the difference first (clamp1: one op): a step fed ~64 * 1e6 rounds to garbage in fp32
+        return c.cstep(c.clamp1((t_far - t_near + 2e-5) * 1e3), S=1e3)
+    strictly = lambda t_far, t_near: c.cstep(c.clamp1((t_far - t_near - 2e-5) * 1e3), S=1e3)   # nearer by more than a hair
     SEE0 = float(tex_data()[4][0]) if tex else 0.0           # a see-through texture that exists
 
     def posts(tid, ut, top, invc, n, pres):
@@ -404,18 +420,27 @@ def _compile_vis(tex=False, control=False):
             inv, invc, t, uw, dl = hit(p)
             sthr = [q[4 + 2 * h] + c.mul(u, q[5 + 2 * h]) for h in range(2)]  # see-through top / bottom on v
             slots.append(p[:3] + thr + [t, uw] + f_[0:8] + f_[10:12] + [q[0], q[1], doom_light(f_[12], dl)] +
-                         [q[2], q[3], f_[13], f_[14]] + sthr + f_[17:18] + f_[18:19] + f_[20:23])
-            # masked middles: posts (they tile sideways, never up and down)
-            ut_k = wrap(c.mul(f_[20], uw) + HALF, iscol)
-            slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22])
-            slots[-1] += [p[11], p[12]]; IAW = len(slots[-1]) - 2   # its line's inverse depth on u, ia + u ib (sprite clipping)
+                         [q[2], q[3], f_[13], f_[14], p[11], p[12]])
+            IAW = len(slots[-1]) - 2                           # its line's inverse depth on u, ia + u ib (sprite clipping)
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
-            # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
-            # 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
+            # 22-23 1/dh, 24-25 flat light, 26-27 the line's ia, ib
         else:
             lit_walls = [c.mul(shade, z) for z in p[13:19]]
             slots.append(p[:3] + thr + lit_walls + p[19:25])
 
+    gslots = []
+    if tex:
+        # ---- the grate list: a line with a see-through middle (masked middle texture): where it is open, its posts
+        for p in peel(KG, keyG, checkG, oneG):
+            thr = [p[3 + 2 * h] + c.mul(u, p[4 + 2 * h]) for h in range(4)]
+            f_ = p[16:16 + NF]; q = p[16 + NF:]
+            inv, invc, t, uw, dl = hit(p)
+            ut_k = wrap(c.mul(f_[20], uw) + HALF, iscol)      # (masked middles tile sideways, never up and down)
+            gslots.append(thr[:2] + [t, ut_k, f_[17], f_[18], f_[21], f_[22], doom_light(f_[12], dl), p[11], p[12]] +
+                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [strictly(t, sl_[7]) for sl_ in slots])
+            # grate slot: 0-1 its line's low / high thresholds (its opening), 2 t, 3 u (wrapped), 4 tid, 5 top, 6 sy,
+            # 7 present, 8 light, 9-10 ia ib, 11.. post thresholds on v (start, end) x MAXP, then per wall-list entry:
+            # is it nearer than this grate (by more than a hair: the grate's own line is not)
     sslots = []
     if tex:
         # ---- the sprite list: only what a sprite needs, and its texture u needs no wrap (one copy, 0..64)
@@ -424,7 +449,7 @@ def _compile_vis(tex=False, control=False):
             ut_k = c.mul(f_[20], uw) + HALF
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
                           posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [p[0] * 256.0 + p[1] * 16.0 + p[2]] +
-                          ([f_[13]] if hud else []) + [p[UT], p[11]])
+                          ([f_[13]] if hud else []) + [strictly(t, g_[2]) for g_ in gslots] + [p[UT], p[11]])
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id,
             # then (the game) shootable
 
@@ -432,11 +457,12 @@ def _compile_vis(tex=False, control=False):
     c.pool(None)
     QC_ = thk.QC                                                 # (neighbouring columns: 1000 logits apart, as thinker.read)
     got = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]],
-                   [z for sl in slots + sslots for z in sl], ispix * 50.0 - 25.0,
+                   [z for sl in slots + gslots + sslots for z in sl], ispix * 50.0 - 25.0,
                    beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)))
-    NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0
+    NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0; NG_ = len(gslots[0]) if gslots else 0
     sl = [got[NS * k:NS * k + NS] for k in range(K)]
-    ssl = [got[NS * K + NSS * k:NS * K + NSS * k + NSS] for k in range(len(sslots))]
+    o_ = NS * K; gl = [got[o_ + NG_ * g:o_ + NG_ * g + NG_] for g in range(len(gslots))]
+    o_ += NG_ * len(gslots); ssl = [got[o_ + NSS * k:o_ + NSS * k + NSS] for k in range(len(sslots))]
     blocked, low, high, fl, ce = [], [], [], [], []
     for k in range(K):
         tlo, thi, tfl, tce = sl[k][3:7]
@@ -527,29 +553,29 @@ def _compile_vis(tex=False, control=False):
     # A wall-list entry is opaque here when it blocks the ray, or carries a see-through texture with v in one of that
     # texture column's posts. The first opaque entry is what the ray really meets (a wall or a grate); a sprite shows
     # when it is in a post and nearer than that. Any number of see-through things stack; only the winner fetches.
-    gpost, stop = [], []
-    for k in range(K):
-        po = sl[k][34:34 + 2 * MAXP]
+    t_sol = pick(first, 7)                                     # depth of the first solid stop in the wall list
+    # grates (the grate list, nearest first): in a post, inside their line's opening (not its own upper or lower wall),
+    # present, and no wall-list entry nearer than it blocks the ray here (the column's flags: no wait for t_sol); the
+    # first such is what the ray meets
+    gvis = []
+    for g in range(len(gl)):
+        po = gl[g][11:11 + 2 * MAXP]
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        gpost.append(c.cstep(inpost + sl[k][32] - 1.5, S=100))
-        stop.append(blocked[k] + gpost[-1])
-    firstany = [c.cstep((stop[k] if k < K - 1 else lit(1.0)) - 2.0 * sum(stop[:k], lit(0.0)) - 0.5, S=100) for k in range(K)]
-    t_stop = pick(firstany, 7)                                 # depth of the first opaque wall-list entry
-    gfirst = [c.cstep(firstany[k] + gpost[k] - blocked[k] - 1.5, S=100) for k in range(K)]   # ... when it is a grate
-    gp = lambda idx: pick(gfirst, idx)
+        sh_ = lambda a: c.cstep(c.clamp1(a), S=1e6)
+        inopen = 2.0 - sh_(gl[g][0] - v) - sh_(v - gl[g][1])
+        occ = sum((c.sel(gl[g][11 + 2 * MAXP + k], blocked[k]) for k in range(K)), lit(0.0))
+        gvis.append(c.cstep(inpost + gl[g][7] + inopen - 2.0 * occ - 3.5, S=100))
+    gfirst = [c.cstep(gvis[g] - 2.0 * sum(gvis[:g], lit(0.0)) - 0.5, S=100) for g in range(len(gl))]
+    gp = lambda idx: sum((c.sel(gfirst[g], gl[g][idx]) for g in range(len(gl))), lit(0.0))
     anyg = sum(gfirst, lit(0.0))
 
-    def nearer_than(t_far, t_near):
-        # a thing standing on a wall line counts as a hair (2e-5) nearer, as in the peel. The step must be sharp, so
-        # clamp the difference first (clamp1: one op): a step fed ~64 * 1e6 rounds to garbage in fp32
-        return c.cstep(c.clamp1((t_far - t_near + 2e-5) * 1e3), S=1e3)
     # sprites: in a post, and in front of what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
     # never by floors). In front as Doom decides it (R_DrawSprite): by which side of that wall's line the sprite's
     # centre is on, not by depth at this column, so a picture wider than its thing neither sinks into a wall it stands
     # against nor pokes through one it stands behind; and a wall more than 32 units behind the sprite here never hides
     # it (Doom skips segs wholly behind the sprite: a line's far extension must not clip)
-    if tex:
-        ia_s, ib_s = pick(firstany, IAW), pick(firstany, IAW + 1)
+    if tex:                                                     # (the solid stop's line; grates in front: by depth, below)
+        ia_s, ib_s = pick(first, IAW), pick(first, IAW + 1)
     cs, csx = [], []
     for k in range(len(ssl)):
         po = ssl[k][7:7 + 2 * MAXP]
@@ -557,10 +583,12 @@ def _compile_vis(tex=False, control=False):
         if tex:
             uT, iaT = ssl[k][-2], ssl[k][-1]
             front = c.cstep(c.clamp1((iaT - ia_s - c.mul(uT, ib_s) + 1e-3) * 1e3), S=1e3)
-            far = nearer_than(t_stop, ssl[k][0] + 32.0 / SC)
-            # in a post, present, and (front or far): weights 2, 2, 1, 1 over 4.5 (one step: no layer for the "or")
-            csx.append(2.0 * inpost + 2.0 * ssl[k][5] + front + far)
-        else: csx.append(2.0 * inpost + 2.0 * ssl[k][5] + nearer_than(t_stop, ssl[k][0]))
+            far = nearer_than(t_sol, ssl[k][0] + 32.0 / SC)
+            # no visible grate nearer than the sprite (the column's flags)
+            occg = sum((c.sel(ssl[k][-2 - len(gl) + g], gvis[g]) for g in range(len(gl))), lit(0.0))
+            # in a post, present, and (front or far), not behind a grate: weights 2, 2, 1, 1, -2 over 4.5 (one step)
+            csx.append(2.0 * inpost + 2.0 * ssl[k][5] + front + far - 2.0 * occg)
+        else: csx.append(2.0 * inpost + 2.0 * ssl[k][5] + nearer_than(t_sol, ssl[k][0]))
         cs.append(c.cstep(csx[-1] - 4.5, S=100))
     sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
     spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
@@ -574,7 +602,7 @@ def _compile_vis(tex=False, control=False):
         c.output('dbg_vsid', spk(7 + 2 * MAXP))                # (the sprite it shows: exp/shoot_through.py)
     gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
     twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
-    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((7, 0), (33, 6), (28, 2), (29, 3), (31, 4), (21, 1)))
+    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((2, 0), (3, 6), (4, 2), (5, 3), (6, 4), (8, 1)))
     vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + HALF
     tex_s = fetch(tid_s + (1.0 - gw_ - sw_) * SEE0, ut_s, vt_s, alpha=True)   # (nothing see-through: a real id)
     opaque = c.cstep(gw_ + sw_ + tex_s[3] - 1.5, S=100)              # and the texel agrees (edges)
@@ -1155,7 +1183,7 @@ def prefix_inputs(c):
 # ---- a disk cache for the slow start-up steps (compiling, building the engine, planning): keyed on every repo source
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
-ENVS = ('KS', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
+ENVS = ('KS', 'KG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -1286,6 +1314,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     if tex:
         txs, side, _, spr, see = tex_data()[:5]
         vals['ex'][w], vals['ey'][w] = E_[:, 0] / ln, E_[:, 1] / ln; vals['wlen'][w] = ln / SC
+        vals['issee'][w] = (side[0][:, 22] > 0) | (side[1][:, 22] > 0)        # a see-through middle: the grate list
         for i in range(NF): vals['sR%d' % i][w] = side[0][:, i]; vals['sL%d' % i][w] = side[1][:, i]
         for s_i, pf in ((0, 'dR'), (1, 'dL')):
             for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_

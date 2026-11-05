@@ -37,7 +37,11 @@ if mode == 'save':
 else:
     old = np.load(f'exp/snap_{name}.npz')['imgs']
     bad = np.abs(imgs - old).max(-1) > 8 / 255
-    for vi in range(len(imgs)): print(f'view {vi}: {bad[vi].sum()} of {npix} pixels differ')
+    for vi in range(len(imgs)):
+        print(f'view {vi}: {bad[vi].sum()} of {npix} pixels differ')
+        if 0 < bad[vi].sum() <= 20:                            # a few: where, and what (saved -> now, 0..255)
+            for y_, x_ in zip(*np.nonzero(bad[vi])):
+                print(f'   (x {x_}, y {y_}): {(old[vi, y_, x_] * 255).astype(int).tolist()} -> {(imgs[vi, y_, x_] * 255).astype(int).tolist()}')
     h = int(af.HT * 3 * 1.2); sheet = Image.new('RGB', (af.W * 9 + 12, len(imgs) * (h + 6)), 'white')
     for vi in range(len(imgs)):
         for j, a in enumerate((old[vi], imgs[vi], np.repeat(bad[vi][..., None], 3, -1) * 1.0)):
