@@ -187,7 +187,10 @@ def _compile_vis(tex=False, control=False):
     # ---- column and pixel positions
     therm = [I('t%d' % i) for i in range(2 * W)]
     u = I('u'); v = I('v')
-    xone = [I('x%d' % i) for i in range(W)]
+    # which column a pixel is in: its index, matched by the table trick (score 2 i k - k^2: thinker.read), 4 channels
+    # instead of W one-hots (the column tokens hold the keys)
+    pxi = I('pxi', (0.0, float(W - 1)))
+    ck = [I('ck1', (0.0, 2.0 * W)), I('ck2', (0.5 - W ** 2, 0.5)), I('ckpad', (0.0, 2.0 * W * W))]
     check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
     checkS = [I('chks%d' % j) for j in range(NW - NL)]          # the same for the sprite list
 
@@ -427,8 +430,10 @@ def _compile_vis(tex=False, control=False):
 
     # ================= pixels: read the column's list, find the first slot that stops the ray
     c.pool(None)
-    colkey = [therm[x] - therm[x + 1] if x + 1 < W else therm[x] for x in range(W)]
-    got = c.attend(xone, colkey, [z for sl in slots + sslots for z in sl], ispix * 50.0 - 25.0, beta=1e3)
+    QC_ = thk.QC                                                 # (neighbouring columns: 1000 logits apart, as thinker.read)
+    got = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]],
+                   [z for sl in slots + sslots for z in sl], ispix * 50.0 - 25.0,
+                   beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)))
     NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0
     sl = [got[NS * k:NS * k + NS] for k in range(K)]
     ssl = [got[NS * K + NSS * k:NS * K + NSS * k + NSS] for k in range(len(sslots))]
@@ -1348,7 +1353,10 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0 there
         vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=np.abs(vy) > 0.25 * dv)
         vals['pu'][ps] = u[xx.ravel()]
-    for x in range(W): vals['x%d' % x][ps] = (xx.ravel() == x)
+    vals['pxi'][ps] = xx.ravel()
+    kk = np.arange(W, dtype=float); n2 = 4 * kk ** 2 + (0.5 - kk ** 2) ** 2       # (thinker.read's key, padded to one length)
+    vals['ck1'][cs], vals['ck2'][cs] = 2.0 * kk, 0.5 - kk ** 2
+    vals['ckpad'][cs] = np.sqrt(n2.max() * 1.0001 - n2)
     if bar:
         import texdata as td
         ui = tex_data()[7]; HV = int(round(HT * 168 / 200))
