@@ -278,6 +278,9 @@ def _compile_vis(tex=False, control=False):
         # its length (walls: an input; sprites: their width, boff - aoff, per rotation frame for monsters): a hit is
         # clamped onto the entry it belongs to (last in the payload, so earlier indices stay put)
         payload.append(wlen); WLEN = len(payload) - 1
+        # a sprite's centre T, as a screen column u (for Doom's sprite clipping, below): T = A - aoff * (screen right),
+        # so cross(T - P, d_u) = pA - aoff + u qA, zero at u = (aoff - pA) / depth, and a sprite's ia is 1 / depth
+        payload.append(c.mul(aoff - pA, ia)); UT = len(payload) - 1
     else:
         payload = dig + th(lo, True) + th(hi, True) + th(ff, False) + th(fc, False) + [ia, ib]
         payload += [c.sel(left, a_) + c.sel(1.0 - left, b_) for a_, b_ in zip(colL, colR)]
@@ -402,6 +405,7 @@ def _compile_vis(tex=False, control=False):
             # masked middles: posts (they tile sideways, never up and down)
             ut_k = wrap(c.mul(f_[20], uw) + HALF, iscol)
             slots[-1] += [ut_k] + posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22])
+            slots[-1] += [p[11], p[12]]; IAW = len(slots[-1]) - 2   # its line's inverse depth on u, ia + u ib (sprite clipping)
             # slot: 0-2 id, 3-6 thresholds, 7 t, 8 u, 9-16 lower/upper tex, 17-18 flats, 19-20 heights, 21 light,
             # 22-23 1/dh, 24-25 flat light, 26-27 see-through v range, 28 tid, 29 top, 30-31 sx sy, 32 present,
             # 33 see-through u (wrapped), 34.. post thresholds on v (start, end) x MAXP
@@ -417,7 +421,7 @@ def _compile_vis(tex=False, control=False):
             ut_k = c.mul(f_[20], uw) + HALF
             sslots.append([t, doom_light(f_[12], dl), f_[17], f_[18], f_[21], f_[22], ut_k] +
                           posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [p[0] * 256.0 + p[1] * 16.0 + p[2]] +
-                          ([f_[13]] if hud else []))
+                          ([f_[13]] if hud else []) + [p[UT], p[11]])
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id,
             # then (the game) shootable
 
@@ -534,21 +538,32 @@ def _compile_vis(tex=False, control=False):
         # a thing standing on a wall line counts as a hair (2e-5) nearer, as in the peel. The step must be sharp, so
         # clamp the difference first (clamp1: one op): a step fed ~64 * 1e6 rounds to garbage in fp32
         return c.cstep(c.clamp1((t_far - t_near + 2e-5) * 1e3), S=1e3)
-    # sprites: in a post, and nearer than what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
-    # never by floors)
+    # sprites: in a post, and in front of what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
+    # never by floors). In front as Doom decides it (R_DrawSprite): by which side of that wall's line the sprite's
+    # centre is on, not by depth at this column, so a picture wider than its thing neither sinks into a wall it stands
+    # against nor pokes through one it stands behind; and a wall more than 32 units behind the sprite here never hides
+    # it (Doom skips segs wholly behind the sprite: a line's far extension must not clip)
+    if tex:
+        ia_s, ib_s = pick(firstany, IAW), pick(firstany, IAW + 1)
     cs, csx = [], []
     for k in range(len(ssl)):
         po = ssl[k][7:7 + 2 * MAXP]
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        csx.append(inpost + ssl[k][5] + nearer_than(t_stop, ssl[k][0]))
-        cs.append(c.cstep(csx[-1] - 2.5, S=100))
+        if tex:
+            uT, iaT = ssl[k][-2], ssl[k][-1]
+            front = c.cstep(c.clamp1((iaT - ia_s - c.mul(uT, ib_s) + 1e-3) * 1e3), S=1e3)
+            far = nearer_than(t_stop, ssl[k][0] + 32.0 / SC)
+            # in a post, present, and (front or far): weights 2, 2, 1, 1 over 4.5 (one step: no layer for the "or")
+            csx.append(2.0 * inpost + 2.0 * ssl[k][5] + front + far)
+        else: csx.append(2.0 * inpost + 2.0 * ssl[k][5] + nearer_than(t_stop, ssl[k][0]))
+        cs.append(c.cstep(csx[-1] - 4.5, S=100))
     sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
     spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
     sw_ = sum(sfirst, lit(0.0))                                # a sprite wins
     if hud:                                                    # the crosshair pixel aims the gun: the first sprite
         # here that is shootable (Doom's hitscan passes through everything else: fireballs, corpses, decorations),
         # still in front of the wall the ray meets; its id (0: none)
-        csh = [c.cstep(csx[k] + ssl[k][8 + 2 * MAXP] - 3.5, S=100) for k in range(len(cs))]
+        csh = [c.cstep(csx[k] + 2.0 * ssl[k][8 + 2 * MAXP] - 6.5, S=100) for k in range(len(cs))]
         shf = [c.cstep(csh[k] - 2.0 * sum(csh[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
         c.output('shid', sum((c.sel(shf[k], ssl[k][7 + 2 * MAXP]) for k in range(len(cs))), lit(0.0)))
         c.output('dbg_vsid', spk(7 + 2 * MAXP))                # (the sprite it shows: exp/shoot_through.py)
