@@ -15,6 +15,12 @@ g.set_render_decals(True); g.set_render_particles(True); g.set_render_effects_sp
 g.set_window_visible(not CHECK); g.set_sound_enabled(not CHECK)
 g.set_mode(vzd.Mode.ASYNC_SPECTATOR)                        # a person plays, in real time
 g.set_episode_timeout(0)
+# ViZDoom passes a spectator's input through only for the buttons declared available: without these the menu
+# worked but the player never moved (mouse turning: TURN_LEFT_RIGHT_DELTA)
+B = vzd.Button
+for b in (B.MOVE_FORWARD, B.MOVE_BACKWARD, B.MOVE_LEFT, B.MOVE_RIGHT, B.TURN_LEFT, B.TURN_RIGHT, B.ATTACK, B.USE,
+          B.SELECT_WEAPON1, B.SELECT_WEAPON2, B.SELECT_WEAPON3, B.TURN_LEFT_RIGHT_DELTA):
+    g.add_available_button(b)
 binds = [('w', '+forward'), ('s', '+back'), ('a', '+moveleft'), ('d', '+moveright'), ('uparrow', '+forward'),
          ('downarrow', '+back'), ('leftarrow', '+left'), ('rightarrow', '+right'), ('e', '+use'), ('space', '+use'),
          ('mouse1', '+attack'), ('ctrl', '+attack'), ('1', 'weapon 1'), ('2', 'weapon 2'), ('3', 'weapon 3')]
