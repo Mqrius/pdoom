@@ -1,6 +1,6 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
 play_live.py [W H K] [imp]   (default 160 100 16; imp: an imp stands in front of the start, awake)
-Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
+Space or E: use (doors, lift switches). Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
 exp/replay.py rebuilds any frame). Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
 note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
@@ -37,7 +37,7 @@ if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the 
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
 dirty = torch.cat([torch.tensor([pl], device='cuda'), mrows])
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
-bfire = c.inputs['bfire']
+bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
 
 log('opening the window'); S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
 pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
@@ -115,6 +115,7 @@ while running:
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
     x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
+    if buse is not None: x[pl, buse] = float(k[pygame.K_SPACE] or k[pygame.K_e])               # use: doors, switches
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]

@@ -20,9 +20,10 @@ def demo_imp():
 def chans(c):
     """Per row kind: the input names recorded (what the host may write there: af.writable, by name)."""
     names = {v: k for k, v in c.inputs.items()}
-    out = {'player': [], 'movers': []}
+    out = {'player': [], 'movers': [], 'sectors': []}
     for fl, ch in af.writable(c):
-        kind = {c.inputs.get('isply'): 'player', c.inputs.get('ismon'): 'movers'}.get(fl[0]) if len(fl) == 1 else None
+        kind = {c.inputs.get('isply'): 'player', c.inputs.get('ismon'): 'movers',
+                c.inputs.get('issec'): 'sectors'}.get(fl[0]) if len(fl) == 1 else None
         if kind: out[kind] += [names[k] for k in ch if names[k] not in out[kind]]
     return out
 
@@ -33,7 +34,9 @@ class Recorder:
         s.names = chans(c)
         s.pch = torch.tensor([c.inputs[k] for k in s.names['player']], device=x.device)
         s.mch = torch.tensor([c.inputs[k] for k in s.names['movers']], device=x.device)
-        s.P, s.M, s.marks = [], [], []
+        s.sch = torch.tensor([c.inputs[k] for k in s.names['sectors']], device=x.device, dtype=torch.long)
+        lay = af.layout(c); s.srows = torch.arange(lay['sec'], lay['sec'] + len(af.mp['S']), device=x.device)
+        s.P, s.M, s.S, s.marks = [], [], [], []
         stamp = time.strftime('%Y%m%d_%H%M%S'); os.makedirs(REC_DIR, exist_ok=True); os.makedirs('logs', exist_ok=True)
         s.path = os.path.join(REC_DIR, f'rec_{stamp}.npz'); s.logpath = os.path.join('logs', f'play_{stamp}.log')
         s.meta = dict(meta, W=af.W, H=af.HT, K=af.K)
@@ -46,7 +49,13 @@ class Recorder:
         """Call with this tic's inputs, just before running the network."""
         p = x[s.pl, s.pch].float().cpu().numpy(); m = x[s.mrows][:, s.mch].float().cpu().numpy()
         s.P.append(p); s.M.append(m)
-        s.log.write(s.line(len(s.P) - 1, p, m) + '\n')
+        sv = x[s.srows][:, s.sch].float().cpu().numpy() if len(s.sch) else np.zeros((0, 0)); s.S.append(sv)
+        ln = s.line(len(s.P) - 1, p, m)
+        if len(s.sch):                                             # sectors in motion (doors, lifts)
+            S_ = {k: sv[:, j] for j, k in enumerate(s.names['sectors'])}
+            for i in np.nonzero(S_.get('smode', np.zeros(0)) > 0.5)[0]:
+                ln += f' | sector{i} mode {S_["smode"][i]:.0f} floor {S_["sf"][i]:.0f} ceiling {S_["sc"][i]:.0f}'
+        s.log.write(ln + '\n')
         if len(s.P) % 350 == 0: s.save()
 
     def mark(s, note='mark'):
@@ -69,7 +78,8 @@ class Recorder:
 
     def save(s):
         if not s.P: return
-        np.savez(s.path, P=np.stack(s.P), M=np.stack(s.M), pnames=np.array(s.names['player']),
+        np.savez(s.path, P=np.stack(s.P), M=np.stack(s.M), S=np.stack(s.S), snames=np.array(s.names['sectors']),
+                 pnames=np.array(s.names['player']),
                  mnames=np.array(s.names['movers']), marks=np.array(s.marks, int), mrows=s.mrows.cpu().numpy(),
                  pl=s.pl, meta=repr(s.meta))
 
@@ -84,3 +94,7 @@ def restore(c, x, rec, t, pl, mrows):
     mch = torch.tensor([c.inputs[str(k)] for k in rec['mnames']], device=x.device)
     x[pl, pch] = torch.as_tensor(rec['P'][t], device=x.device, dtype=x.dtype)
     x[mrows[:, None], mch[None, :]] = torch.as_tensor(rec['M'][t], device=x.device, dtype=x.dtype)
+    if 'snames' in rec and len(rec['snames']):                 # the sectors' state (doors, lifts)
+        sch = torch.tensor([c.inputs[str(k)] for k in rec['snames']], device=x.device)
+        lay = af.layout(c); sr = torch.arange(lay['sec'], lay['sec'] + rec['S'].shape[1], device=x.device)
+        x[sr[:, None], sch[None, :]] = torch.as_tensor(rec['S'][t], device=x.device, dtype=x.dtype)

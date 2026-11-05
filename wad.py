@@ -19,7 +19,7 @@ class Wad:
             b=r('SIDEDEFS')[i:i+30]; x,y=struct.unpack('<hh',b[:4]); D.append(dict(x=x,y=y,up=sn(b[4:12]),lo=sn(b[12:20]),mid=sn(b[20:28]),sec=struct.unpack('<h',b[28:30])[0]))
         S=[]
         for i in range(0,len(r('SECTORS')),26):
-            b=r('SECTORS')[i:i+26]; f,c=struct.unpack('<hh',b[:4]); S.append(dict(f=f,c=c,ft=sn(b[4:12]),ct=sn(b[12:20]),light=struct.unpack('<h',b[20:22])[0]))
+            b=r('SECTORS')[i:i+26]; f,c=struct.unpack('<hh',b[:4]); S.append(dict(f=f,c=c,ft=sn(b[4:12]),ct=sn(b[12:20]),light=struct.unpack('<h',b[20:22])[0],special=struct.unpack('<h',b[22:24])[0],tag=struct.unpack('<h',b[24:26])[0]))
         T=[struct.unpack('<5h',r('THINGS')[i:i+10]) for i in range(0,len(r('THINGS')),10)]
         return dict(V=V,L=L,D=D,S=S,T=T)
     def palette(s): return np.frombuffer(s.lump('PLAYPAL')[:768],dtype=np.uint8).reshape(256,3)

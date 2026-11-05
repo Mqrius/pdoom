@@ -52,6 +52,7 @@ def _compile_vis(tex=False, control=False):
     isply = I('isply')
     hud = tex and control                                      # the game: status bar and weapon
     names = ['px', 'py', 'e', 'ca', 'sa'] + (ct.STATE + ct.BUTTONS if control else []) + (HUD + list(GAME) if hud else [])
+    if control and tex: names += ['psid', 'opx', 'opy', 'buse']           # (world state: doors and lifts)
     for n, r_ in (GAME.items() if hud else []): c.input(n, r_)
     raw = [ct.inp(c, n) for n in names]
     # (rdply: the tokens that use it; texture, period and sector tokens skip the read)
@@ -673,6 +674,7 @@ def _compile_vis(tex=False, control=False):
     if hud: shot_stage(c)
     if control and tex: monster_stage(c, SR[0])
     if hud and hasattr(c, 'pdmg'): player_stage(c)
+    if control and tex: world_stage(c)
     c.pool(None)
     return c.finish()
 
@@ -920,6 +922,100 @@ def monster_stage(c, mfloor):
                   dy=c.on(isdec, c.sel(hitp, oY - PY)), src=isdec)
 
 
+DOORSPEED, DOORWAIT, BLAZE, LIFTSPEED, LIFTWAIT, FLOORSPEED = 2.0, 150.0, 8.0, 4.0, 105.0, 1.0   # Doom's (p_spec.h)
+USERANGE = 64.0
+# per sector: Doom's sector thinkers as a mode (0 none; door: 1 opening, 2 waiting open, 3 closing, 4 opening to stay,
+# 5 open for good; lift: 6 lowering, 7 waiting low, 8 rising; 9 a floor lowering for good), its timer and speed
+WMODES = 10
+
+
+def world_stage(c):
+    """Doors and lifts: Doom's sector thinkers (T_VerticalDoor, T_PlatRaise, T_MoveFloor) on one decision token per
+    sector (after everything else). The triggers come from the line copies: the use button (P_UseLines: the line a
+    64-unit ray from the player crosses, from its front side, with a usable special: a manual door opens its back
+    sector, a switch the sectors with its tag) and walking over a line (the player's last step crossed it: lifts,
+    doors that open for good). Each decision token reads its own sector's state by id and the two events, and outputs
+    the next heights, mode, timer and speed; the host copies them back into the sector token (af.FEED), and every
+    wall, line copy and the player's collision read the sector tokens, so the world follows. MVP: no keys (the
+    blue-key doors stay locked), no exit, monsters do not open doors, a closing door reopens when the player stands
+    in its sector's box (Doom: when a thing is crushed)."""
+    I = lambda n: ct.inp(c, n)
+    EPS = ct.EPS
+    gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
+    ge = lambda a, eps=EPS: c.step(c.clamp1((a + eps) * 100.0), S=1e3)   # a >= 0
+    AND = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+    OR = lambda *f: c.cstep(sum(f[1:], f[0]) - 0.5, S=100)
+    XOR = lambda a_, b_: OR(AND(a_, 1.0 - b_), AND(b_, 1.0 - a_))
+    pmul = lambda u, b: c.mul(c.relu(u), b) - c.mul(c.relu(-u), b)
+    is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)    # a == k (whole numbers)
+    lcopy, issd = I('lcopy'), I('issd')
+    I('issec')                                                 # (the sector tokens' flag: the host writes their state)
+    lax, lay, lbx, lby, ldx, ldy, lw = (I(k) for k in ('lax', 'lay', 'lbx', 'lby', 'ldx', 'ldy', 'lw'))
+    PX, PY, OX, OY = I('px') * SC, I('py') * SC, I('opx') * SC, I('opy') * SC
+    ca, sa = I('ca'), I('sa')
+    # ---- on the line copies: the use ray P -> P + 64 (ca, sa), entering from the line's front (Doom never uses a
+    # back side), and the last step O -> P crossing it (either way)
+    side = lambda x_, y_: pmul(y_ - lay, ldx) - pmul(x_ - lax, ldy)          # >= 0: the back side
+    sP = side(PX, PY)
+    sQ = sP + c.mul(ldx, USERANGE * sa) - c.mul(ldy, USERANGE * ca)
+    ends = lambda x_, y_, dx_, dy_: XOR(ge(pmul(lay - y_, dx_) - pmul(lax - x_, dy_)), ge(pmul(lby - y_, dx_) - pmul(lbx - x_, dy_)))
+    used = AND(1.0 - ge(sP), ge(sQ), ends(PX, PY, ca, sa), lw, I('luse'), I('buse'))
+    adist = c.relu(sP) + c.relu(-sP)                                         # (the nearest used line wins)
+    keyU = c.on(lcopy, used) * 2.0 - c.on(lcopy, c.sel(used, adist / 128.0)) + issd
+    sO = side(OX, OY)
+    walked = AND(XOR(ge(sO), ge(sP)), ends(OX, OY, PX - OX, PY - OY), lw, I('lwalk'))
+    keyW = c.on(lcopy, walked) * 2.0 + issd
+    # ---- on every decision token: the events (nothing happened: its own key wins, its values are 0)
+    ev = c.attend([lit(1.0)], [keyU], [c.on(lcopy, I(k)) for k in ('lcopy', 'ldr', 'lfast', 'lsw', 'lfl', 'lbid', 'ltag')],
+                  issd * 50.0 - 25.0, beta=1e3)
+    wv = c.attend([lit(1.0)], [keyW], [c.on(lcopy, I(k)) for k in ('lcopy', 'lwl', 'lwd', 'ltag')], issd * 50.0 - 25.0, beta=1e3)
+    # its own sector's state, by id
+    own = c.attend([I('dzh%d' % i) for i in range(16)] + [I('dzl%d' % i) for i in range(16)],
+                   [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)],
+                   [I(k) for k in ('sf', 'sc', 'smode', 'stimer', 'sspd')], issd * 50.0 - 25.0, beta=1e3)
+    sf, sc, mode, timer, spd = own
+    sdid, stag = I('sdid'), I('stag')
+    hastag = c.cstep(stag - 0.5, S=100)
+    eu, ew = c.cstep(ev[0] - 0.5, S=100), c.cstep(wv[0] - 0.5, S=100)
+    mine_id = is_(ev[5], sdid); mine_tagU = AND(hastag, is_(ev[6], stag)); mine_tagW = AND(hastag, is_(wv[3], stag))
+    m = [is_(mode, float(k)) for k in range(WMODES)]
+    tdoor = AND(eu, ev[1], mine_id)
+    start_open = AND(tdoor, OR(m[0], m[3]))                    # a manual door: open (a closing one reverses)
+    close_now = AND(tdoor, m[2])                               # ... and used while open: it closes
+    wdoor = AND(ew, wv[2], mine_tagW, OR(m[0], m[3]))          # walked: open for good
+    lift = AND(OR(AND(eu, ev[3], mine_tagU), AND(ew, wv[1], mine_tagW)), m[0])
+    flo = AND(eu, ev[4], mine_tagU, m[0])
+    trig = start_open + close_now + wdoor + lift + flo
+    # ---- one tic of motion in the mode it had (not on the tic it is triggered)
+    top, low, home = I('sdtop'), I('slow'), I('shome')
+    upm = AND(OR(m[1], m[4]), 1.0 - trig)
+    up_hit = ge(sc + spd - top)
+    nsc_up = sc + spd - c.relu(sc + spd - top)
+    pin = AND(gt(PX - I('sbx0')), gt(I('sbx1') - PX), gt(PY - I('sby0')), gt(I('sby1') - PY))   # the player under it
+    downm = AND(m[3], 1.0 - trig)
+    reopen = AND(downm, pin)
+    down_hit = ge(sf - (sc - spd))
+    nsc_dn = sc - spd + c.relu(sf - (sc - spd))
+    tdone = c.cstep(1.5 - timer, S=100)                        # the countdown ends this tic
+    w2 = AND(m[2], 1.0 - trig); w7 = m[7]
+    ldn = m[6]; l_hit = ge(low - (sf - LIFTSPEED)); nsf_ldn = sf - LIFTSPEED + c.relu(low - (sf - LIFTSPEED))
+    lup = m[8]; u_hit = ge(sf + LIFTSPEED - home); nsf_lup = sf + LIFTSPEED - c.relu(sf + LIFTSPEED - home)
+    fdn = m[9]; f_hit = ge(low - (sf - FLOORSPEED)); nsf_fdn = sf - FLOORSPEED + c.relu(low - (sf - FLOORSPEED))
+    nsc = sc + c.sel(upm, nsc_up - sc) + c.sel(AND(downm, 1.0 - reopen), nsc_dn - sc)
+    nsf = sf + c.sel(ldn, nsf_ldn - sf) + c.sel(lup, nsf_lup - sf) + c.sel(fdn, nsf_fdn - sf)
+    nmode = mode + c.sel(start_open, 1.0 - mode) + c.sel(close_now, 3.0 - mode) + c.sel(wdoor, 4.0 - mode) + \
+        c.sel(lift, 6.0 - mode) + c.sel(flo, 9.0 - mode) + \
+        c.sel(AND(upm, up_hit), lit(1.0)) + c.sel(AND(w2, tdone), lit(1.0)) + \
+        c.sel(AND(downm, 1.0 - reopen, down_hit), lit(-3.0)) + c.sel(reopen, lit(-2.0)) + \
+        c.sel(AND(ldn, l_hit), lit(1.0)) + c.sel(AND(w7, tdone), lit(1.0)) + c.sel(AND(lup, u_hit), lit(-8.0)) + \
+        c.sel(AND(fdn, f_hit), lit(-9.0))
+    ntimer = c.sel(OR(w2, w7), timer - 1.0) + c.sel(AND(upm, m[1], up_hit), lit(DOORWAIT)) + c.sel(AND(ldn, l_hit), lit(LIFTWAIT))
+    nspd = spd + c.sel(start_open, ev[2] * (BLAZE - DOORSPEED) + DOORSPEED - spd) + c.sel(wdoor, DOORSPEED - spd)
+    for k, v in (('nsf', nsf), ('nsc', nsc), ('nsmode', nmode), ('nstimer', ntimer), ('nsspd', nspd)):
+        c.output(k, c.on(issd, v))
+    c.output('nopx', I('px')); c.output('nopy', I('py'))      # the step's start, next tic (walk-over lines)
+
+
 def shot_stage(c):
     """The player's weapon (MVP: the pistol), on one shot token after the pixels. Its thinker runs Doom's pistol rows:
     A_WeaponReady and A_ReFire start the attack rows while fire is held (and there is ammo, and the player lives);
@@ -991,14 +1087,17 @@ def player_stage(c):
 # copies, and rounds the whole-number state (the network's outputs are whole to ~1e-4). (from token, to tokens,
 # {input: output}); '-' negates (a sprite's cwx, cwy are minus its position).
 FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz',
-                                 pvz='npvz', pfz='npfz', psf='npsf', psc='npsc', pth='npth')),
+                                 pvz='npvz', pfz='npfz', psf='npsf', psc='npsc', pth='npth', psid='npsid', opx='nopx',
+                                 opy='nopy')),
         ('shot', 'player', dict(wst='nwst', wtics='nwtics', am='nam', prnd='nprnd', fst='nfst', ftics='nftics',
                                 wtid='nwtid', xlight='nxlight')),
         ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0')),
         ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', mcf='nmcf', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
-                                ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa'))]
+                                ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa')),
+        ('sdec', 'sectors', dict(sf='nsf', sc='nsc', smode='nsmode', stimer='nstimer', sspd='nsspd'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
-         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir'}
+         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
+         'sspd'}
 
 
 class Feedback:
@@ -1009,8 +1108,9 @@ class Feedback:
         import torch
         lay = layout(c); s.c = c
         mov = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten() if 'ismon' in c.inputs else torch.zeros(0, dtype=torch.long)
-        s.groups = {'player': torch.tensor([lay['player']]), 'movers': mov}
-        frm = lambda k: torch.arange(lay['mdec'], lay['mdec'] + len(mov)) if k == 'mdec' else torch.tensor([lay[k]])
+        s.groups = {'player': torch.tensor([lay['player']]), 'movers': mov,
+                    'sectors': torch.arange(lay['sec'], lay['sec'] + len(mp['S']))}
+        frm = lambda k: torch.arange(lay['mdec'], lay['mdec'] + len(mov)) if k == 'mdec' else             torch.arange(lay['sdec'], lay['sdec'] + len(mp['S'])) if k == 'sdec' else torch.tensor([lay[k]])
         s.items, s.outs, s.rows = [], [], []
         for src, dst, mp_ in FEED:
             if src not in lay: continue
@@ -1041,15 +1141,46 @@ def writable(c):
     embedded frame has it (a 0 there is 0 forever). The copy-back (FEED), the buttons, the test scripts' state
     edits (all FEED inputs) and sector edits (edit_demo: world state as tokens)."""
     I = c.inputs; out = []
-    to = {'player': 'isply', 'movers': 'ismon'}
+    to = {'player': 'isply', 'movers': 'ismon', 'sectors': 'issec'}
     for _, dst, mp_ in FEED:
         if to[dst] in I: out.append(([I[to[dst]]], sorted({I[i] for i in mp_ if i in I})))
-    btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire'] if k in I]
+    btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire', 'buse'] if k in I]
     if btn: out.append(([I['isply']], btn))
     zh = [I['zh%d' % i] for i in range(16) if 'zh%d' % i in I]
     sec = [I[k] for k in ('sf', 'sc', 'slev', 'sft', 'sct') if k in I]
     if zh and sec: out.append((zh, sec))
     return [(f, ch) for f, ch in out if ch]
+
+
+_world = {}
+def world_data():
+    """Static inputs for world_stage, from the map: per line its special (usable: a manual door (1; 117 fast; 26 is the
+    blue-key door: locked, no keys yet), a lift switch (62), a floor-lower switch (23); walk-over: a lift (88), a door
+    that opens for good (2)), its tag and its back sector; per sector its tag, a door's open height (the lowest
+    surrounding ceiling - 4), the lowest surrounding floor (lifts, floors), its own floor (a lift comes back to it) and
+    its box widened by the player's radius (a closing door reopens while the player is in it)."""
+    if 'v' in _world: return _world['v']
+    LD, S_, D_ = ml.LD, mp['S'], mp['D']; NS_ = len(S_)
+    sp = np.array([L[3] for L in LD]); tag = np.array([float(L[4]) for L in LD])
+    back = np.array([float(D_[L[6]]['sec']) if L[6] != -1 else -1.0 for L in LD])
+    line = dict(luse=np.isin(sp, [1, 117, 62, 23]) * 1.0, ldr=np.isin(sp, [1, 117]) * 1.0, lfast=(sp == 117) * 1.0,
+                lsw=(sp == 62) * 1.0, lfl=(sp == 23) * 1.0, lwalk=np.isin(sp, [2, 88]) * 1.0, lwl=(sp == 88) * 1.0,
+                lwd=(sp == 2) * 1.0, ltag=tag, lbid=np.maximum(back, 0.0))
+    nb = [set() for _ in range(NS_)]; box = np.array([[1e9, 1e9, -1e9, -1e9]] * NS_)
+    for j, L in enumerate(LD):
+        ss_ = [D_[L[k]]['sec'] for k in (5, 6) if L[k] != -1]
+        for a_ in ss_:
+            for b_ in ss_:
+                if a_ != b_: nb[a_].add(b_)
+            for P_ in (ml.A[j], ml.B[j]):
+                box[a_, :2] = np.minimum(box[a_, :2], P_); box[a_, 2:] = np.maximum(box[a_, 2:], P_)
+    f = np.array([float(x['f']) for x in S_]); cc = np.array([float(x['c']) for x in S_])
+    top = np.array([min([cc[b_] for b_ in nb[i]] or [cc[i]]) - 4.0 for i in range(NS_)])
+    low = np.array([min([f[b_] for b_ in nb[i]] + [f[i]]) for i in range(NS_)])
+    R_ = ct.R
+    sec = dict(stag=np.array([float(x['tag']) for x in S_]), sdtop=top, slow=low, shome=f,
+               sbx0=box[:, 0] - R_, sby0=box[:, 1] - R_, sbx1=box[:, 2] + R_, sby1=box[:, 3] + R_)
+    _world['v'] = dict(line=line, sec=sec); return _world['v']
 
 
 _cols = {}
@@ -1180,6 +1311,8 @@ def layout(c):
             o['mdec'] = o['n']; o['n'] += nmovers()
         if 'ispend' in c.inputs:                              # the player's last token (damage, health, face)
             o['pend'] = o['n']; o['n'] += 1
+        if 'issd' in c.inputs:                                # the sectors' decision tokens (doors, lifts)
+            o['sdec'] = o['n']; o['n'] += len(mp['S'])
     # the prefix (periods, texture tokens) is cached by the engine (prefix_inputs, engine()): positions count from the
     # first frame token, the prefix's are negative, and embed() returns the frame tokens only
     P = o['sec']; o['N'] = o['n']; o = {k: (v - P if k != 'N' else v) for k, v in o.items()}; o['P'] = P
@@ -1222,6 +1355,7 @@ def prefix_inputs(c):
     txs, _, _, _, see = tex_data()[:5]
     R, C, V = [], [], []
     def put(rows, name, vals_):
+        if name not in c.inputs: return                       # a table field this circuit never reads (no game: rnd_v2)
         vals_ = np.broadcast_to(np.asarray(vals_, np.float64), rows.shape); m_ = vals_ != 0
         R.append(rows[m_]); C.append(np.full(int(m_.sum()), c.inputs[name])); V.append(vals_[m_])
     pad = lambda n2: np.sqrt(n2.max() * 1.0001 - n2)         # attention normalises each key's length: keep them equal
@@ -1485,23 +1619,24 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         inb = yy.ravel() >= HV; pix = lambda nm, m_, a_: vals[nm].__setitem__(ps, np.where(m_, a_, 0.0))
         tile = np.clip(X // 64, 0, 4).astype(int)
-        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - HALF); pix('bv', inb, Yb * 2 * (TS / 64) - HALF)   # (64-pixel tiles, stored at TS)
+        pix('isbar', inb, 1.0); pix('btid', inb, np.array(ui['bar'])[tile]); pix('bu', inb, (X - 64 * tile) * (TS / 64) - 0.5); pix('bv', inb, Yb * 2 * (TS / 64) - 0.5)   # (64-pixel tiles, stored at TS)
         dsum = {k: np.zeros(len(X)) for k in ('du', 'dv')}
         for n_, right in enumerate(td.UI_NUM):
             for p_ in range(3):
                 x0 = right - (p_ + 1) * td.UI_DW
                 m_ = inb & (X >= x0) & (X < x0 + td.UI_DW) & (Yb >= td.UI_NUMY) & (Yb < td.UI_NUMY + td.UI_DH)
                 vals['bn%d' % n_][ps] += m_; vals['bp%d' % p_][ps] += m_
-                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW - HALF); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH - HALF)
+                dsum['du'] += m_ * ((X - x0) * TS / td.UI_DW - 0.5); dsum['dv'] += m_ * ((Yb - td.UI_NUMY) * TS / td.UI_DH - 0.5)
         vals['du'][ps], vals['dv'][ps] = dsum['du'], dsum['dv']
-        # (texel coordinates on whole numbers tie two texels: sampled HALF before: the left / upper one wins, so the
-        # bar's left borders stay on screen at 160 wide, where a pixel's centre falls between two bar pixels)
+        # (texel coordinates on whole numbers tie two texels: sampled at the centre of the texel
+        # before: the left / upper one, with a clear margin, so the bar's left borders stay on screen at 160 wide,
+        # where a pixel's centre falls between two bar pixels)
         fx0, fy0, fcw, fch = ui['fcanvas']                     # the face: where in its canvas (one texel a bar pixel)
         m_ = inb & (X >= fx0) & (X < fx0 + fcw) & (Yb >= fy0) & (Yb < fy0 + fch)
-        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - HALF); pix('fv', m_, (Yb - fy0) * TS / 128.0 - HALF)
+        pix('isface', m_, 1.0); pix('fu', m_, (X - fx0) * TS / 128.0 - 0.5); pix('fv', m_, (Yb - fy0) * TS / 128.0 - 0.5)
         x1, ytop, sw_, sh_ = ui['gcanvas']                     # the gun canvas (Doom's psprite placement, every frame)
         m_ = (~inb) & (X >= x1) & (X < x1 + sw_) & (Y >= ytop) & (Y < ytop + sh_)
-        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - HALF); pix('wv', m_, (Y - ytop) * TS / sh_ - HALF)
+        pix('isweap', m_, 1.0); pix('wu', m_, (X - x1) * TS / sw_ - 0.5); pix('wv', m_, (Y - ytop) * TS / sh_ - 0.5)
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
@@ -1517,6 +1652,16 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             if k in vals: vals[k][w0:w0 + NW] = val; vals[k][cp] = val            # (heights come from the sectors)
         vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
         if tex: put_sec(cp, secs, secs2)
+        if 'issd' in vals:                                    # world state: doors and lifts (world_stage)
+            W_ = world_data(); cpl = slice(lay['copies'], lay['copies'] + NL)
+            for k, a_ in W_['line'].items(): vals[k][cpl] = a_
+            vals['issec'][ss] = 1.0
+            sd_ = slice(lay['sdec'], lay['sdec'] + len(S_)); sid_ = np.arange(len(S_))
+            vals['issd'][sd_] = 1.0; vals['sdid'][sd_] = sid_
+            for i in range(16): vals['dzh%d' % i][sd_] = sid_ // 16 == i; vals['dzl%d' % i][sd_] = sid_ % 16 == i
+            for k, a_ in W_['sec'].items(): vals[k][sd_] = a_
+            vals['psid'][pl] = next(i for i, s_ in enumerate(lv.m['S']) if s_ is lv.sector_at(*P))
+            vals['opx'][pl], vals['opy'][pl] = P[0] / SC, P[1] / SC
         for i in range(ct.NA): vals['qa%d' % i][lay['qa'] + i] = 1.0
         for i in range(ct.NB): vals['qb%d' % i][lay['qb'] + i] = 1.0
         vals['qcs'][lay['final']] = 1.0; vals['rdhit'][lay['final']] = 1.0

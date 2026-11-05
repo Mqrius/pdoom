@@ -36,7 +36,7 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), llen=(0.0, 4096.0), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0))   # every other input is a flag (ranges.py)
+              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 255.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0))   # every other input is a flag (ranges.py)
 
 
 def inp(c, name):
@@ -76,6 +76,12 @@ def control_stage(c):
     X, Y = I('px') * SC, I('py') * SC
     ca, sa = I('ca'), I('sa')
     st = {k: I(k) for k in STATE}; bt = {k: I(k) for k in BUTTONS}
+    # with sector tokens (world state that changes: doors, lifts) the player's sector is tracked by id and its floor
+    # and ceiling read live every tic; without them (the stage alone) the remembered heights stand in
+    SECT = 'zh0' in c.inputs
+    if SECT:
+        st['psid'] = I('psid')
+        sid_of = lambda pf: sum((float(16 * i) * I('%sh%d' % (pf, i)) for i in range(1, 16)), lit(0.0)) +                             sum((float(i) * I('%sl%d' % (pf, i)) for i in range(1, 16)), lit(0.0))
     L = {k: I(k) for k in LINE}
     qa = [I('qa%d' % i) for i in range(NA)]; qb = [I('qb%d' % i) for i in range(NB)]; qcs = I('qcs')
     pz = st['pz']
@@ -126,6 +132,7 @@ def control_stage(c):
         crossed = AND(OR(AND(bkP, 1.0 - bkQ), AND(bkQ, 1.0 - bkP)), OR(AND(sA, 1.0 - sB), AND(sB, 1.0 - sA)), L['lw'])
         kX = c.sel(crossed, 2.0 + L['ltb'] * 1e-3)
         vX = [L['lff'] + c.sel(bkQ, L['lbf'] - L['lff']), L['lfc'] + c.sel(bkQ, L['lbc'] - L['lfc']), crossed]
+        if SECT: vX.append(sid_of('qr') + c.sel(bkQ, sid_of('ql') - sid_of('qr')))   # the sector it crosses into
         return kF, vF, kX, vX
 
     # ---- round A: full move, y only, x only
@@ -208,16 +215,24 @@ def control_stage(c):
     ans, k = [], 0
     for o in oA + oB: ans.append(got[k:k + len(o)]); k += len(o)
     hit_ = ans[6]
+    if SECT:                                                            # the player's sector now: its live heights
+        hd = [lit(1.0)] + [c.cstep(st['psid'] - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+        hi_d = sum(hd[1:16], lit(0.0)); lo_v = st['psid'] - hi_d * 16.0
+        ld = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+        dq = [hd[k] - hd[k + 1] for k in range(16)] + [ld[k] - ld[k + 1] for k in range(16)]
+        zk = [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)]
+        st['psf'], st['psc'] = c.attend(dq, zk, [I('sf'), I('sc')], qcs * 50.0 - 25.0, beta=1e3)
 
     def outcome(F, X_):
         """Is the move allowed, its floor and the centre's sector (P_CheckPosition + P_TryMove's height rules)."""
-        bot_, blk_, tch_, _ = F; fl_, cl_, cr_ = X_
+        bot_, blk_, tch_, _ = F; fl_, cl_, cr_ = X_[:3]
         # flags read back through the averaging attention are 1 only to ~3e-5; sharpen them before they scale a height
         # (times 128 that was ~0.004 a tic, and the kept heights carried it from tic to tic)
         cr_, tch_ = c.cstep(cr_ - 0.5, S=100), c.cstep(tch_ - 0.5, S=100)
         sf = c.assume(st['psf'] + c.sel(cr_, fl_ - st['psf']), *HGT); sc = c.assume(st['psc'] + c.sel(cr_, cl_ - st['psc']), *HGT)
         flo = c.assume(sf + c.sel(tch_, c.relu(bot_ - sf)), *HGT)
         ok = AND(1.0 - blk_, ge(sc - flo - HT_, EH), ge(sc - pz - HT_, EH), ge(STEP - (flo - pz), EH))
+        if SECT: return ok, flo, sf, sc, st['psid'] + c.sel(cr_, X_[3] - st['psid'])
         return ok, flo, sf, sc
     cands = [outcome(ans[2 * i], ans[2 * i + 1]) for i in range(3)] + \
             [outcome(ans[7 + 2 * i], ans[7 + 2 * i + 1]) for i in range(4)]
@@ -243,14 +258,16 @@ def control_stage(c):
              'Q1': (d1x, d1y), 'S': (d1x + stx, d1y + sty), 'Sy': (d1x, d1y + sty), 'Sx': (d1x + stx, d1y),
              'Q1t': (d1x, d1y), 'TY': (lit(0.0), my), 'TX': (mx, lit(0.0)), 'TP': (lit(0.0), lit(0.0))}
     # floor and sector where it ends up: staying put keeps the old ones; Q1 counts as moved only if the approach ran
-    q1F = [c.sel(moved, a - b) + b for a, b in zip(cands[3][1:], (st['pfz'], st['psf'], st['psc']))]
-    where = {'F': cands[0][1:], 'Y': cands[1][1:], 'X': cands[2][1:], 'P': (st['pfz'], st['psf'], st['psc']),
+    stay = (st['pfz'], st['psf'], st['psc']) + ((st['psid'],) if SECT else ())
+    q1F = [c.sel(moved, a - b) + b for a, b in zip(cands[3][1:], stay)]
+    where = {'F': cands[0][1:], 'Y': cands[1][1:], 'X': cands[2][1:], 'P': stay,
              'Q1': q1F, 'Q1t': q1F, 'S': cands[4][1:], 'Sy': cands[5][1:], 'Sx': cands[6][1:], 'TY': cands[1][1:],
-             'TX': cands[2][1:], 'TP': (st['pfz'], st['psf'], st['psc'])}
+             'TX': cands[2][1:], 'TP': stay}
     # the outcome weights are one-hot: each sum below is one of its terms (ranges.py cannot see that)
     nx_ = X + c.assume(sum((c.sel(w[k], delta[k][0]) for k in w), lit(0.0)), -64.0, 64.0)
     ny_ = Y + c.assume(sum((c.sel(w[k], delta[k][1]) for k in w), lit(0.0)), -64.0, 64.0)
     nfz, nsf, nsc = [c.assume(sum((c.sel(w[k], where[k][i]) for k in w), lit(0.0)), *HGT) for i in range(3)]
+    if SECT: nsid = sum((c.sel(w[k], where[k][3]) for k in w), lit(0.0))
     # momentum: the slide keeps only the part along the wall (unless nothing was left to slide)
     t_on = AND(slide, rpos)
     nmx = mx + c.sel(t_on, stx - mx); nmy = my + c.sel(t_on, sty - my)
@@ -268,6 +285,7 @@ def control_stage(c):
     nvz = c.sel(1.0 - land, st['pvz'] - 1.0 - c.sel(gt(st['pvz'] + 0.5), lit(1.0)))
     outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + VIEW) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,
                 npfz=nfz, npsf=nsf, npsc=nsc, npth=th1)
+    if SECT: outs['npsid'] = nsid
     for k, v in outs.items(): c.output(k, v)
     dbg = dict(hf=hf, hhit=hhit, hdx=hdx, hdy=hdy, okF=okF, okY=okY, okX=okX, okQ1=okQ1, okS=okS, okSy=okSy, okSx=okSx,
                moved=moved, rpos=rpos, stx=stx, sty=sty)
