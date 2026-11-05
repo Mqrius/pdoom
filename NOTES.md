@@ -1218,6 +1218,15 @@ repeats from row 0 at 128 (Doom: garbage, "tutti-frutti").
   (`texdata.ui_k`, `box`: each stored texel holds the box one screen pixel covers) and each screen pixel samples one
   texel at its centre: a clean half-size bar, unchanged at 320x200, no texel ties (the main fetch picks hard).
 
+### Wall-list slots (2026-11-05, a finding from another session)
+The peel has no occlusion test, so every line a column's ray crosses takes a slot, visible or not. Lines that draw
+nothing (`af.invisible_lines()`: both sides the same floor, ceiling, flats and light, no middle texture, no moving
+sector; 16 lines) are left out of the peel keys (`nopeel`): at the start 12 -> 8 columns ran out of 16 slots, 11 black
+pixels filled. Over the whole map (292 thing positions x 8 angles, 160 wide): columns that run out at K=16 1.54%,
+K=20 0.46%, K=24 0.09%, the worst needs 31. Since spans, K costs only the peels' layers: full-res layers 39 / 40 / 43 ms
+at K 16 / 20 / 24. play_live's default is now K=20. Another 34 lines change only the flat or light (same heights): a
+short "flat boundary" list (like the grates) could take them out of the wall list too (0 overflows at the start).
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).

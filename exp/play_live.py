@@ -1,5 +1,5 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K] [imp]   (default 160 100 16; imp: an imp stands in front of the start, awake)
+play_live.py [W H K] [imp]   (default 160 100 20; imp: an imp stands in front of the start, awake)
 Space or E: use (doors, lift switches). Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
 exp/replay.py rebuilds any frame). Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
@@ -11,7 +11,7 @@ At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second:
 import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 IMP = 'imp' in sys.argv[1:]; nums = [a for a in sys.argv[1:] if a != 'imp']
-W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '16'])
+W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '20'])
 sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
 from engine import Engine
