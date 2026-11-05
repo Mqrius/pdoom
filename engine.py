@@ -479,6 +479,8 @@ class FusedHead:
         else: s.bk = (0, 0, s.tok, s.Q, s.tok, 0, s.tok, s.tok)     # (unused pointers)
         invf, cnt, VP = eng._invis(key, last, vi, open_); s.cnt = f32(cnt)
         if inv_:                                                       # zero-score keys whose values matter: theirs
+            vz = (getattr(eng, '_vnz', None) or {}).get(key)          # (only tokens whose value can be non-zero:
+            if vz is not None: invf = invf * vz[:len(invf)].to(invf.dtype)   # the rest add exact zeros)
             s.itok = i32(invf.nonzero(as_tuple=True)[0])               # (frame tokens), running sum, and the prefix's
             s.Vi = torch.zeros(len(s.itok), nvd, device=dev)
             s.inv = (len(s.itok), s.itok, s.Vi, f32(VP) if VP is not None else torch.zeros(nvd, device=dev))
@@ -504,7 +506,8 @@ class FusedHead:
         """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""
         H, BD = x.shape[1], s.BD
         if s.nq: _kern['att_q'](s.nq, BD, x, H, sc, s.tok, s.D, s.eps, *s.q, *s.g, s.Q, s.Gt)
-        if len(s.kf): _kern['att_kv'](len(s.kf), BD, x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.K, s.Vf, s.nP, s.K.shape[1])
+        if len(s.kf) and getattr(s, 'kv_from', None) is None:          # (else an earlier head's, the same: see _share_kv)
+            _kern['att_kv'](len(s.kf), BD, x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.K, s.Vf, s.nP, s.K.shape[1])
         if s.itok is not None and len(s.itok):
             _kern['att_iv'](len(s.itok), BD, x, H, sc, s.itok, *s.v, s.Vi)
             _kern['att_scan'](s.v[0], 256, s.Vi, len(s.itok), s.v[0])
@@ -1027,12 +1030,14 @@ class Engine:
                     qi, ki = Hd['qk']; qrow, krow = q.rows[qi], k.rows[ki]
                     qd = qdim[open_p][:, qrow].any(0)
                     vis_p = cand_p & kd[:, krow[qd]].any(1)
-                    vdim = anyof(v.r, v.c, D, Z0).any(0)               # any token's value can be read
+                    vmay = anyof(v.r, v.c, D, Z0)                      # (P, D): which value dims can be non-zero
+                    vdim = vmay.any(0)                                 # any token's value can be read
                     b = s.bank.get((li, h))
                     if b is not None: vdim[v.rows] |= (b['v'] != 0).any(0) | (b['vsum'] != 0)
                     och = torch.unique(o.r[vdim[o.c]])
                     if len(och) and bool(open_p.any()): Z[open_p.nonzero(as_tuple=True)[0][:, None], och[None, :]] = True
-                    S[(li, h)] = dict(open_t=open_p[inv], cand=cand_p[inv].nonzero(as_tuple=True)[0], vis_t=vis_p[inv], qd=qd)
+                    S[(li, h)] = dict(open_t=open_p[inv], cand=cand_p[inv].nonzero(as_tuple=True)[0], vis_t=vis_p[inv], qd=qd,
+                                      vnz_t=vmay.any(1)[inv])
             dn = L['dn']
             if len(dn.r):
                 gp, up = L['gp'], L['up']
@@ -1177,6 +1182,7 @@ class Engine:
                                  open_extra=s._struct_open_extra(rec))
             log(f'plan: structure widened {len(ext)} of {len(add)} heads, {sum(a for a, _ in ext)} keys added; top {ext[:5]}')
             if s.struct_info['open_extra']: log(f'plan: gates the analysis cannot prove shut (probe-closed): {s.struct_info["open_extra"][:8]}')
+            s._vnz = {k_: sk['vnz_t'] for k_, sk in s._struct.items()}   # (for the fused heads' zero-score sums)
             s._struct = None
         gP = int(inv[N])                                               # the prefix's group: it must need no unit
         if plans[gP]: raise ValueError('prefix: its tokens would need units (not pure data)')
@@ -1224,11 +1230,43 @@ class Engine:
             s._act = torch.empty(max([f.w1 for f in s._fmlp.values()] + [1]), dtype=s.dt, device=dev)
             s._fhead = {key: FusedHead(s, s.layers[key[0]]['heads'][key[1]], key, dev) for key in s.roles
                         if FUSE != 'mlp' and FusedHead.fits(s, s.layers[key[0]]['heads'][key[1]], key)}
+            s._share_kv()
             s._rst = Restore(s, dev); log('plan: done')
         else: s._fhead = {}; s._rst = None
+        s._vnz = None
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
         return summary
+
+    def _share_kv(s):
+        """Fused heads whose frame keys and values are an earlier head's exactly (the wall list's 24 peels all score the
+        same walls): the same key tokens and projections (weights, norms), and no layer from that head's on to this
+        one's can write a channel they read. Such a head uses the earlier one's key and value buffers and computes
+        none of its own: the same numbers, bit for bit."""
+        dev = next(iter(s._fhead.values())).K.device
+        wr = []
+        for L in s.layers:                                             # per layer: channels it may write (any token)
+            m = torch.zeros(s.H, dtype=torch.bool, device=dev)
+            if len(L['dn'].r): m[L['dn'].rows] = True
+            for Hd in L.get('heads', []): m[Hd['o'].rows] = True
+            wr.append(m)
+        same = lambda a, b: a.shape == b.shape and bool(torch.equal(a, b))
+        src, n = {}, 0
+        for key in sorted(s._fhead):
+            f = s._fhead[key]; Hd = s.layers[key[0]]['heads'][key[1]]
+            if f.nP or not len(f.kf) or f.itok is not None: continue
+            ks, vs = Hd['k'], Hd['v']
+            for sk in src.get((len(f.kf), len(ks.r), len(vs.r)), []):
+                g, Hs = s._fhead[sk], s.layers[sk[0]]['heads'][sk[1]]
+                if not (same(f.kf, g.kf) and Hd['D'] == Hs['D'] and all(same(getattr(a, t), getattr(b, t))
+                        for a, b in ((ks, Hs['k']), (vs, Hs['v'])) for t in ('r', 'c', 'v'))
+                        and same(Hd['kn'][ks.rows], Hs['kn'][Hs['k'].rows])): continue
+                reads = torch.unique(torch.cat([ks.c, vs.c]))
+                if any(bool(wr[li][reads].any()) for li in range(sk[0], key[0])): continue
+                f.kv_from = sk; f.K, f.V, f.Vf = g.K, g.V, g.Vf; f.att = (f.att[0], g.V) + f.att[2:]; n += 1
+                break
+            else: src.setdefault((len(f.kf), len(ks.r), len(vs.r)), []).append(key)
+        log(f'plan: {n} fused heads reuse the keys and values of an earlier head')
 
     def save(s, path):
         """The engine (weights, prefix bank, plan, fused-kernel tables) to a file; not the GPU graphs or work buffers."""
