@@ -142,7 +142,15 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
   front/far/occg/gvis tests and is closer to Doom than today's per-pixel solid-stop side test.
 - *Order:* rank every slot of a column by depth (sprites and grates merged: 12 x 12 depth tests per column), as
   Doom's R_DrawMasked sorts sprites and masked segs.
-nd does the
+- *One lookup per pixel, exact:* bucketed by column (as the span lookup). A pixel's row is static, so its query
+  carries its row as a one-hot (200 static input dims). A post token's key carries the rows it covers as a 0/1
+  indicator over the same 200 dims, built by two reads of a 200-row prefix table (the table trick on its first and
+  last row; the second read's field negated: thermometer(first) - thermometer(last)). The score is then exactly 1
+  inside the run and exactly 0 outside, so a small priority lam x (12 - rank) on top orders overlapping runs with no
+  edge error at all; a "nothing here" key per column scores 0.5. The query has 2 non-zeros, so the fused kernel's
+  score loop stays cheap. (First draft scored "inside" as 1 - ((v - m) / h)^2: that varies from 0 to 1 inside the
+  run, so no bonus can both beat the variation inside and not leak past the run's edge outside. Rejected.)
+  The winner's fields come back: texture id digits, u, mapping, light; the pixel computes vt and does the
   see-through fetch as today, minus its one-hots.
 - *Posts per column (measured):* most in one column 10 (ELECA0, a lamp; texdata already closes the smallest gaps
   beyond 10), monsters up to 7 (SARG, TROO frames), 1.7 on average over drawn columns. Posts belong to one texture
