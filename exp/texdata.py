@@ -39,8 +39,8 @@ SPRITES = {
 # Berserk heals to 100 (no berserk fist yet). Not here (stay scenery): backpack, weapons other than the chainsaw,
 # powerups other than berserk and soulsphere.
 AMAX = dict(am=200.0, sh=50.0, rk=50.0, ce=300.0)
-PICKUPS = {2014: (None, 0, dict(h200=1)), 2015: (None, 0, dict(a200=1, abon=1)), 2013: (None, 0, dict(h200=100)),
-           2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100)),
+PICKUPS = {2014: (None, 0, dict(h200=1, cnt=1)), 2015: (None, 0, dict(a200=1, abon=1, cnt=1)), 2013: (None, 0, dict(h200=100, cnt=1)),
+           2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100, cnt=1)),
            2018: ('ap', 100, dict(a100=100, at=1)), 2019: ('ap', 200, dict(a200=200, at=2)),
            2007: ('am', 200, dict(am=10)), 2048: ('am', 200, dict(am=50)), 2008: ('sh', 50, dict(sh=4)),
            2049: ('sh', 50, dict(sh=20)), 2010: ('rk', 50, dict(rk=1)), 2046: ('rk', 50, dict(rk=5)),
@@ -48,12 +48,14 @@ PICKUPS = {2014: (None, 0, dict(h200=1)), 2015: (None, 0, dict(a200=1, abon=1)),
            5: (None, 0, dict(kb=1)), 40: (None, 0, dict(kb=1)), 6: (None, 0, dict(ky=1)), 39: (None, 0, dict(ky=1)),
            13: (None, 0, dict(kr=1)), 38: (None, 0, dict(kr=1)), 2005: ('wcs', 1, dict(wcs=1))}
 PNEED = ['hp', 'ap', 'am', 'sh', 'rk', 'ce', 'wcs']                  # the states a pickup may check (one-hot inputs)
-PGAIN = ['h100', 'h200', 'a100', 'a200', 'am', 'sh', 'rk', 'ce', 'kb', 'ky', 'kr', 'wcs', 'at', 'abon']
+PGAIN = ['h100', 'h200', 'a100', 'a200', 'am', 'sh', 'rk', 'ce', 'kb', 'ky', 'kr', 'wcs', 'at', 'abon', 'cnt']   # cnt: MF_COUNTITEM
+PAR = 30                                                             # E1M1's par time (seconds)
 # the status bar's numbers: (player state, right edge x, top y in the bar, glyph prefix): ammo, health, armour (big),
 # then Doom's small ammo table (bullets, shells, rockets, cells: ST_AMMO0..3; the maxima beside them are static)
 UI_NUMS = [('am', 44, 3, 'STTNUM'), ('hp', 90, 3, 'STTNUM'), ('ap', 221, 3, 'STTNUM'),
            ('am', 288, 5, 'STYSNUM'), ('sh', 288, 11, 'STYSNUM'), ('rk', 288, 17, 'STYSNUM'), ('ce', 288, 23, 'STYSNUM')]
 UI_KEYS = [('kb', 'STKEYS0', 239, 3), ('ky', 'STKEYS1', 239, 13), ('kr', 'STKEYS2', 239, 23)]   # (Doom's ST_KEY0X/Y..)
+SWITCH_SPECIALS, SWITCH_REPEAT = {11, 23, 62}, {62}       # E1M1's switch lines (exit, floor, lift); SR: back after 35 tics
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for
@@ -297,6 +299,40 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
         ui['k']['face'] = (ui_k(TS / 128, fx_), ui_k(TS / 128, fy_))
         add('FACES%d' % a_, at, ui['k']['face'])
     ui['fcanvas'] = (fx0, fy0, fcw, fch)
+    # ---- the intermission (Doom's WI_drawStats, single player): the map picture with the static words pasted on
+    # (the level's name, "finished", kills, items, secret, time, par), cut into 64x50 tiles; the numbers' glyphs
+    # (WINUM0-9 on one 15-wide cell, %, :) are see-through textures drawn over it by the pixels (the gun's fetch:
+    # there is no gun on that screen). ui['inter'] = dict(tiles, glyph ids, fields: per number (right edge, top,
+    # digits, leading zeros, its sign glyph and where)).
+    wi = -np.ones((200, 320), int); paste(wi, 'WIMAP0', 0, 0)
+    lw_, lh_ = w.patch_offsets('WILV00')[:2]; paste(wi, 'WILV00', (320 - lw_) // 2, 2)
+    paste(wi, 'WIF', (320 - w.patch_offsets('WIF')[0]) // 2, 2 + (5 * lh_) // 4)
+    nh_ = w.patch_offsets('WINUM0')[1]; LH = (3 * nh_) // 2
+    for i_, nm in enumerate(('WIOSTK', 'WIOSTI', 'WISCRT2')): paste(wi, nm, 50, 50 + i_ * LH)
+    paste(wi, 'WITIME', 16, 168); paste(wi, 'WIPAR', 176, 168)
+    TW, TH = 64, 50
+    ui['k']['inter'] = (ui_k(TS / TW, fx_), ui_k(TS / TH, fy_))
+    tiles = [[add('WI%d_%d' % (r_, q_), wi[r_ * TH:(r_ + 1) * TH, q_ * TW:(q_ + 1) * TW], ui['k']['inter']) for q_ in range(5)] for r_ in range(4)]
+    def addsee(name, raw, k):                               # a see-through picture (its own texture tokens)
+        im, ww, hh = resample(raw); im = box(im, *k)
+        index[(name, 'sprite')] = len(names); names.append(name); imgs.append(np.asarray(im, float)); sizes.append((ww, hh))
+        vsc.append(TS / hh); seen.add(index[(name, 'sprite')]); return index[(name, 'sprite')]
+    fw_ = w.patch_offsets('WINUM0')[0]; ui['k']['wnum'] = (ui_k(TS / fw_, fx_), ui_k(TS / nh_, fy_))
+    gl0 = None
+    for d_ in range(10):
+        cv = -np.ones((nh_, fw_), int); g = w.patch('WINUM%d' % d_); cv[:g.shape[0], :g.shape[1]] = np.where(g >= 0, g, -1)[:nh_, :fw_]
+        i_ = addsee('WINUM%d' % d_, cv, ui['k']['wnum']); gl0 = i_ if d_ == 0 else gl0
+    sym = {}
+    for nm in ('WIPCNT', 'WICOLON'):
+        sw_, sh_ = w.patch_offsets(nm)[:2]; kk = (ui_k(TS / sw_, fx_), ui_k(TS / sh_, fy_))
+        sym[nm] = (addsee(nm, w.patch(nm), kk), sw_, sh_, kk)
+    # the numbers: kills, items, secret (percent: digits as needed, % right of them); time and par: seconds (two
+    # digits, : left of them) and minutes (two digits, only from 60 s): WI_drawPercent, WI_drawTime
+    cw_ = sym['WICOLON'][1]
+    F = [(270, 50 + i_ * LH, 3, False, 'WIPCNT', 270) for i_ in range(3)]
+    for right in (144, 304):
+        F += [(right, 168, 2, True, 'WICOLON', right - 2 * fw_ - cw_), (right - 2 * fw_ - cw_, 168, 2, True, None, None)]
+    ui['inter'] = dict(tiles=tiles, tw=TW, th=TH, num0=gl0, fw=fw_, fh=nh_, sym=sym, fields=F)
     # ---- monsters: per type, a table [frame][rotation 1-8] = (texture id, width, height, left offset, top offset,
     # mirrored, present). Doom stores rotation pairs as one lump, e.g. TROOA2A8: rotation 2 as is, rotation 8
     # mirrored; rotation 0 (TROOI0: the death frames) is one image for every angle. Imp: A-D walk, E-G attack, H pain,
@@ -347,4 +383,17 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
             while len(st) > MAXP:                            # close the smallest gap (at TS 128 one lamp has 16 runs)
                 g = int(np.argmin(st[1:] - en[:-1])); en = np.delete(en, g); st = np.delete(st, g + 1)
             posts[t][col, :len(st), 0] = (st - HALF) * hs; posts[t][col, :len(st), 1] = (en - HALF) * hs
+    # ---- switches (P_ChangeSwitchTexture): a used switch line's front side shows its SW1 texture's SW2 partner (the
+    # first of upper, middle, lower that has one); ui['switch'][line] = (the side fields it changes, texture id delta)
+    # (the delta lands on tex, built above: the SW2 textures were added with tid(); posts are for see-through only)
+    ui['switch'] = {}
+    for j, L in enumerate(ml.LD):
+        if L[3] not in SWITCH_SPECIALS: continue
+        sd = D[L[5]]
+        for part in ('up', 'mid', 'lo'):
+            nm = sd[part]; other = {'SW1': 'SW2', 'SW2': 'SW1'}.get(nm[:3], '') + nm[3:]
+            if nm[:3] in ('SW1', 'SW2') and other in tx and (ml.os[j] or part != 'mid'):
+                flds = (0, 4) if ml.os[j] else ((4,) if part == 'up' else (0,))
+                ui['switch'][j] = (flds, float(tid(other, 'wall') - tid(nm, 'wall'))); break
+    tex = imgs; posts += [None] * (len(tex) - len(posts))   # (the SW2 textures: opaque, no posts)
     return tex, side, names, spr, sorted(seen), secflat, sky, ui, posts, mon, vsc

@@ -1291,6 +1291,44 @@ Order agreed with the owner: pickups and keys, then dying and the exit, then the
 - Not done: weapons switching on pickup (chainsaw, berserk fist), backpack, other powerups, dropped items (monsters'
   drops), pickup messages and sounds, the face's evil grin.
 
+### Dying, the exit switch and the tally, switch textures, nukage, secrets (2026-11-05, gameplay step 2)
+- **Dying** (P_KillMobj, P_DeathThink, A_Lower, PST_REBORN): with health 0 the buttons do nothing (control_stage
+  gates them; momentum keeps sliding with friction), the view height `pvh` sinks 1 a tic to 6, the player turns 5
+  degrees a tic towards the killer (`kilx, kily`: where the last hits came from) and within 5 degrees faces it exactly
+  (`dbg_kface`); only then does the red count fade (Doom keeps the red while turning); the gun drops 6 a tic to 96
+  (`wdy`, the canvas sampled that much higher); no more damage is taken; imps lose their target (A_Look skips a dead
+  player, A_Chase goes back to standing), fireballs pass the corpse, imps walk over it. Use restarts the level: the
+  player's last token says `nreborn`, and `Feedback.apply` puts back the frame it first saw (Doom reloads the map).
+- **The exit switch** (line special 11, `lexit`) starts the tally: Doom's WI_updateStats as a state machine on the
+  player's last token (`wis` 1..10, `wip` pause, counts `wck wci wcx wct wcp`, -1 not drawn): a second's pause, kills
+  +2% a tic to the target, pause, items, pause, secrets, pause, time and par +3 s a tic, pause, done; use or fire newly
+  pressed (`pbu`, `pbf`) jumps to the end; at the end it restarts the level (Doom: the next map; we have one).
+  Counters: kills (imps dying this tic, `c.kill`, summed), items (MF_COUNTITEM pickups: the `cnt` gain), secrets
+  (special 9 sectors, found standing on their floor: `sfound` on the sector, by the sector decision tokens; counted by
+  the last token reading the player's sector by id), level time (`ltic`, `lsec`; stops at the tally). Par 30 s.
+- **The tally screen** is drawn by the pixels: WIMAP0 with the static words pasted on (level name, "finished",
+  kills, items, secret, time, par), 64x50 tiles (each pixel's place static: `itid iu iv`); the numbers' glyphs
+  (WINUM on a 15-wide cell, %, :) drawn over it through the gun's fetch (no gun on that screen: no extra fetch),
+  per pixel its field (`in#`), digit (`ip#`), leading zeros (`ibz`) or sign (`isy`); the values `wn0..6` (percents,
+  seconds and minutes of time and par, -1 hidden) from the last token.
+- **Switch textures** (P_ChangeSwitchTexture, P_StartButton): a used switch line (11, 23, 62) shows its SW1 texture's
+  SW2 partner (`texdata ui['switch']`: the side fields and the texture id delta); the line's copy holds `swon` (and
+  an SR switch's timer: back after 35 tics), copied to the wall token. E1M1: the floor switch (23) and the exit.
+- **Damaging floors** (P_PlayerInSpecialSector): nukage (7: 5), 5 (10), 4 and 16 (20) every 32 tics (`lmod`) while
+  standing on the floor; through armour, red flash.
+- **Bug fixed:** two names clashed (`ky` the yellow key vs the killer's place: now `kilx, kily`; `wcs` the chainsaw vs
+  the secret count: `wcx`).
+- Tests (all as play_live runs: graphs, dirty rows): `death_test.py` (every tic after death vs Doom: view, turn,
+  red, gun, no damage, the imp standing; use restarts), `exit_test.py W H K [accelerate tic]` (every tic of the tally
+  vs WI_updateStats, accelerate, restart; `exp/exit_test.png`), `switch_test.py` (the floor switch: SW2 shown and
+  kept, S1), `hazard_test.py` (nukage: hurt at tics 0, 32, 64 through armour; a secret counted once). All match;
+  every earlier test rerun and matching; a 120-tic headless play_live recording replays exactly.
+- Cost: full res 44 -> 48 ms of layers (74 -> 76 layers; the tally's targets use the counts the tic started with, so
+  they do not wait for this tic's kills: that alone was 5 layers, 2 ms). The tally's per-pixel digits cost the rest;
+  they could be skipped outside the tally only with a second plan (not worth it yet).
+- Not done: the screen melt between level and tally, the tally's sounds, "you are here" on the next map, monsters
+  opening doors, crushing; the player's death scream and corpse (not visible in first person anyway).
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).
@@ -1394,7 +1432,7 @@ it assumes (all plan-time decisions are made on one probe frame and fixed until 
   - `play_net.py`: closed-loop play beside ViZDoom;
   - `play_live.py`: the live window (WASD, mouse; `IMP=1` an imp in front; `FRAMES=n` + `SDL_VIDEODRIVER=dummy`
     headless); `frame_time.py W H K [frames] [prof] [graph] [nobar]`; `pickup_test.py`, `armour_test.py`, `hud_snap.py`
-    (pickups, armour, the status bar);
+    (pickups, armour, the status bar); `death_test.py`, `exit_test.py`, `switch_test.py`;
   - speed tools: `graph_prof.py` (each layer's graph timed, lookups found), `head_time.py` (each head eager),
     `pixel_units.py` (a pixel's MLP units by source line), `kernel_prof.py` (torch.profiler: useless on this build);
   - play recordings: `playrec.py` (play_live's recorder), `replay.py REC|last [t0 [t1 [step]]]`;

@@ -78,6 +78,13 @@ def control_stage(c):
     X, Y = I('px') * SC, I('py') * SC
     ca, sa = I('ca'), I('sa')
     st = {k: I(k) for k in STATE}; bt = {k: I(k) for k in BUTTONS}
+    # the game (status bar, health): a dead player's buttons do nothing (P_DeathThink instead of P_MovePlayer)
+    GAME_ = 'hp' in getattr(c, 'shared', {})
+    if GAME_:
+        alive = c.cstep(I('hp') - 0.5, S=100)
+        live = c.cstep(alive - c.cstep(I('wis') - 0.5, S=100) - 0.5, S=100)   # (the tally: the level stands still)
+        for k in ('bfw', 'bbk', 'bsr', 'bsl', 'btl', 'btr'): bt[k] = c.sel(live, bt[k])
+        bt['bmc'] = 1.0 + c.sel(live, bt['bmc'] - 1.0); bt['bms'] = c.sel(live, bt['bms'])
     # with sector tokens (world state that changes: doors, lifts) the player's sector is tracked by id and its floor
     # and ceiling read live every tic; without them (the stage alone) the remembered heights stand in
     SECT = 'zh0' in c.inputs
@@ -285,7 +292,31 @@ def control_stage(c):
     land = ge(nfz - z1, EH)
     nz = z1 + c.sel(land, nfz - z1)
     nvz = c.sel(1.0 - land, st['pvz'] - 1.0 - c.sel(gt(st['pvz'] + 0.5), lit(1.0)))
-    outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + VIEW) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,
+    vh = lit(VIEW)
+    if GAME_:
+        # P_DeathThink: the view sinks 1 a tic to 6 over the floor; the player turns 5 degrees a tic towards the killer
+        # (kilx, kily), and when within 5 degrees faces it exactly (then the red fades: kface, read by the last token)
+        dead = 1.0 - alive
+        vh = c.sel(alive, lit(VIEW)) + c.sel(dead, c.relu(I('pvh') - 7.0) + 6.0)
+        kdx, kdy = I('kilx') - X, I('kily') - Y
+        crs = c.mul(ca, kdy) - c.mul(sa, kdx); dot = c.mul(ca, kdx) + c.mul(sa, kdy)
+        ab_ = lambda a: c.relu(a) + c.relu(-a)
+        adx, ady = ab_(kdx), ab_(kdy)
+        inv = recip_(c, adx + ady - 0.5 * (adx - c.relu(adx - ady)) + 1.0, 1.0, 8192.0)   # 1 / P_AproxDistance, then
+        ux, uy = c.mul(inv, kdx), c.mul(inv, kdy)                                        # two Newton steps to length 1
+        for _ in range(2):
+            k_ = 1.5 - 0.5 * (c.mul(ux, ux) + c.mul(uy, uy)); ux, uy = c.mul(k_, ux), c.mul(k_, uy)
+        T5 = np.tan(np.radians(5.0))
+        near5 = AND(gt(dot), gt(T5 * dot - ab_(crs)))
+        left = ge(crs)
+        c5, s5 = np.cos(np.radians(5.0)), np.sin(np.radians(5.0))
+        sg = 2.0 * left - 1.0
+        rca = c5 * ca - s5 * c.mul(sg, sa); rsa = c5 * sa + s5 * c.mul(sg, ca)
+        dca = c.sel(near5, ux) + c.sel(1.0 - near5, rca); dsa = c.sel(near5, uy) + c.sel(1.0 - near5, rsa)
+        ca2 = c.sel(alive, ca2) + c.sel(dead, dca); sa2 = c.sel(alive, sa2) + c.sel(dead, dsa)
+        c.output('dbg_kface', c.on(qcs, near5))
+        c.output('npvh', vh)
+    outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + vh) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,
                 npfz=nfz, npsf=nsf, npsc=nsc, npth=th1)
     if SECT: outs['npsid'] = nsid
     for k, v in outs.items(): c.output(k, v)

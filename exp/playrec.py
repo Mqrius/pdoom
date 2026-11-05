@@ -20,10 +20,11 @@ def demo_imp():
 def chans(c):
     """Per row kind: the input names recorded (what the host may write there: af.writable, by name)."""
     names = {v: k for k, v in c.inputs.items()}
-    out = {'player': [], 'movers': [], 'sectors': [], 'pickups': []}
+    out = {'player': [], 'movers': [], 'sectors': [], 'pickups': []}   # pickups: also switches (walls, copies)
     for fl, ch in af.writable(c):
         kind = {c.inputs.get('isply'): 'player', c.inputs.get('ismon'): 'movers',
-                c.inputs.get('issec'): 'sectors', c.inputs.get('ispick'): 'pickups'}.get(fl[0]) if len(fl) == 1 else None
+                c.inputs.get('issec'): 'sectors', c.inputs.get('ispick'): 'pickups', c.inputs.get('isswitch'): 'pickups',
+                c.inputs.get('isswc'): 'pickups'}.get(fl[0]) if len(fl) == 1 else None
         if kind: out[kind] += [names[k] for k in ch if names[k] not in out[kind]]
     return out
 
@@ -36,7 +37,8 @@ class Recorder:
         s.mch = torch.tensor([c.inputs[k] for k in s.names['movers']], device=x.device)
         s.sch = torch.tensor([c.inputs[k] for k in s.names['sectors']], device=x.device, dtype=torch.long)
         s.kch = torch.tensor([c.inputs[k] for k in s.names['pickups']], device=x.device, dtype=torch.long)
-        s.krows = torch.nonzero(x[:, c.inputs['ispick']] > 0.5).flatten() if 'ispick' in c.inputs else torch.zeros(0, dtype=torch.long, device=x.device)
+        fl_ = [c.inputs[f] for f in ('ispick', 'isswitch', 'isswc') if f in c.inputs]   # items taken, switches pressed
+        s.krows = torch.nonzero((x[:, fl_] > 0.5).any(1)).flatten() if fl_ else torch.zeros(0, dtype=torch.long, device=x.device)
         lay = af.layout(c); s.srows = torch.arange(lay['sec'], lay['sec'] + len(af.mp['S']), device=x.device)
         s.P, s.M, s.S, s.K, s.marks = [], [], [], [], []
         stamp = time.strftime('%Y%m%d_%H%M%S'); os.makedirs(REC_DIR, exist_ok=True); os.makedirs('logs', exist_ok=True)
@@ -103,7 +105,7 @@ def restore(c, x, rec, t, pl, mrows):
         sch = torch.tensor([c.inputs[str(k)] for k in rec['snames']], device=x.device)
         lay = af.layout(c); sr = torch.arange(lay['sec'], lay['sec'] + rec['S'].shape[1], device=x.device)
         x[sr[:, None], sch[None, :]] = torch.as_tensor(rec['S'][t], device=x.device, dtype=x.dtype)
-    if 'knames' in rec and len(rec['knames']) and rec['K'].shape[1]:   # the pickups taken
+    if 'knames' in rec and len(rec['knames']) and rec['K'].shape[1]:   # the pickups taken, switches pressed
         kch = torch.tensor([c.inputs[str(k)] for k in rec['knames']], device=x.device)
         kr = torch.as_tensor(rec['krows'], device=x.device)
         x[kr[:, None], kch[None, :]] = torch.as_tensor(rec['K'][t], device=x.device, dtype=x.dtype)
