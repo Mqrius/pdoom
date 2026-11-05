@@ -36,6 +36,7 @@ WG = int(__import__("os").environ.get("WG", 1))                    # wall-list g
 KP = -(-K // WG)                                                    # entries per group: K slots in all, rounded up
 NSPAN = WG * (2 * KP + 1)                                           # span tokens per column: per group, each entry from below
                                                                     # and from above, and the run nothing stops
+NPOST = (KS + KG) * MAXP + 1                                        # post tokens per column (see-through runs) and one 'nothing'
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
 NBLK = TS // RB
 LAM = 20.0
@@ -365,10 +366,10 @@ def _compile_vis(tex=False, control=False):
             Lt = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
             return [T[k] - T[k + 1] for k in range(NH)], [Lt[k] - Lt[k + 1] for k in range(16)]
 
-        def column_of(tid, u_t, vals, alpha, who, oh_blk=None):
+        def column_of(tid, u_t, vals, alpha, who, oh_blk=None, oh=None):
             """The texture token nearest u_t of texture tid (and block oh_blk, a one-hot; None: any block, all of a
             column's blocks carry the same per-column values): its values vals (alpha: see-through textures only)."""
-            oh_hi, oh_lo = onehots(tid)
+            oh_hi, oh_lo = onehots(tid) if oh is None else oh
             oh_blk = oh_blk or [lit(0.0)] * NBLK
             # fetch: texture match (both digits) and block, plus nearest column centre
             th_, tl_, tk1, tk2, tkp = tkeys[alpha]                # tkpad: equal key lengths
@@ -376,7 +377,7 @@ def _compile_vis(tex=False, control=False):
                             [z * 100.0 for z in th_ + tl_ + tblk[alpha]] + [tk1, tk2, lit(0.0), tkp],
                             vals, who * 50.0 - 25.0, beta=1e5)
 
-        def fetch(tid, u_t, v_t, alpha=False, who=None):
+        def fetch(tid, u_t, v_t, alpha=False, who=None, oh=None):
             # the block of RB rows holding row v_t is part of the lookup (a token per block), so only the row within
             # the block is picked here: RB - 1 steps instead of 63
             # (a block starts just after its boundary: v exactly on it, as whole-number status-bar coordinates are, keeps
@@ -385,7 +386,7 @@ def _compile_vis(tex=False, control=False):
             # two blocks' one-hots and fetched garbage (white texels on dark walls)
             Bs = [lit(1.0)] + [c.cstep(v_t - RB * k - 0.005, S=3e4) for k in range(1, NBLK)] + [lit(0.0)]
             oh_blk = [Bs[k] - Bs[k + 1] for k in range(NBLK)]
-            colv = column_of(tid, u_t, txl + (tal if alpha else []) + [tbn], alpha, ispix if who is None else who, oh_blk)
+            colv = column_of(tid, u_t, txl + (tal if alpha else []) + [tbn], alpha, ispix if who is None else who, oh_blk, oh)
             rows = [colv[3 * r:3 * r + 3] + ([colv[3 * RB + r]] if alpha else []) for r in range(RB)]
             # the row within the block the lookup picked (each token returns its block number): decided once. On an
             # exact tie (v on a block edge: 1 texel per pixel puts pixel centres there) the lookup takes one block and
@@ -565,12 +566,99 @@ def _compile_vis(tex=False, control=False):
         # light, 16 floor stop, 17 ceiling stop (thresholds on v), 18 has a wall (not the middle run), 19-20 ia ib,
         # 21-22 1 / (floor, ceiling height above the eye)
 
+    if tex:
+        # ================= see-through runs (NOTES "Design: see-through runs"). On the column, per sprite and grate
+        # slot, the window of rows it may show in, as Doom clips them (R_DrawSprite): a sprite by the cumulative clip
+        # (Bs, Ts: Doom's sprbottomclip / sprtopclip) of the farthest wall-list entry that hides it (not in front of it
+        # by its line's side, and not more than 32 units behind it); a grate by that of the farthest entry nearer than
+        # it, within its line's opening. And each slot's rank in depth, sprites and grates together (a sprite level with
+        # a grate goes first), as Doom's R_DrawMasked orders them.
+        assert WG == 1, 'see-through runs: one wall-list group'
+        c.pool('cols')                                        # (column tokens' values: never the spans' channels, or the
+                                                              # planner gives span tokens every column computation)
+        NSL = len(sslots) + len(gslots); LAMP = 0.02         # slots; the nearer bonus per rank (16 ranks: < 0.5)
+        hidx = 7 + 2 * MAXP + 1 + (1 if hud else 0)          # a sprite slot's "behind grate g" flags
+        def window(hide):                                     # the cumulative clip at the farthest entry that hides
+            S_ = [c.cstep(sum(hide[j:], lit(0.0)) - 0.5, S=100) for j in range(KP)] + [lit(0.0)]
+            oh_ = [S_[j] - S_[j + 1] for j in range(KP)]
+            return (sum((c.sel(oh_[j], Bs[j] + 1.0) for j in range(KP)), lit(0.0)) - 1.0,
+                    sum((c.sel(oh_[j], Ts[j] - 1.0) for j in range(KP)), lit(0.0)) + 1.0)
+        runv = []                                             # per slot: the values its post tokens read
+        for k, ss in enumerate(sslots):
+            hide = []
+            for j in range(KP):
+                ia_j, ib_j, t_j = slots[j][IAW], slots[j][IAW + 1], slots[j][7]
+                front = c.cstep(c.clamp1((ss[-1] - ia_j - c.mul(ss[-2], ib_j) + 1e-3) * 1e3), S=1e3)
+                far = nearer_than(t_j, ss[0] + 32.0 / SC)
+                hide.append(c.cstep(real[j] - front - far - 0.5, S=100))
+            B_, T_ = window(hide)
+            rank = float(k) + sum((ss[hidx + g] for g in range(len(gslots))), lit(0.0))
+            runv.append([ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6]] + ss[7:7 + 2 * MAXP] +
+                        [ss[7 + 2 * MAXP], ss[8 + 2 * MAXP] if hud else lit(0.0), B_, T_, (16.0 - rank) * LAMP])
+        for g, gs in enumerate(gslots):
+            hide = [c.cstep(real[j] + strictly(gs[2], slots[j][7]) - 1.5, S=100) for j in range(KP)]
+            B_, T_ = window(hide)
+            B_ = B_ + c.relu(gs[0] - B_); T_ = T_ - c.relu(T_ - gs[1])        # and within its line's opening
+            rank = float(g) + sum((1.0 - ss[hidx + g] for ss in sslots), lit(0.0))
+            runv.append([gs[2], gs[8], gs[4], gs[5], gs[6], gs[7], gs[3]] + gs[11:11 + 2 * MAXP] +
+                        [lit(0.0), lit(0.0), B_, T_, (16.0 - rank) * LAMP])
+        # ---- post tokens: per column, per slot, per post one run of rows, and one "nothing here". Each reads its
+        # slot from its column (one head per slot, into shared channels, as spans read their entry), cuts its post
+        # (rows with v in [end, start)) to the slot's window, and turns it into the rows it covers: rows with v >= x are
+        # the first N(x) = floor((v0 - x) / dv) + 1 (row_v), so the run is rows [N(top), N(bottom)),
+        # thermometer(N(bottom)) - thermometer(N(top)): two reads of the row table (thinker's table trick)
+        # (one-hot input families: the structure analysis treats a family as one input, see onehot_families)
+        c.pool('posts')
+        ispost, pnone = I('ispost'), I('pnone')
+        psl = [I('psl%d' % k) for k in range(NSL)]; ppj = [I('ppj%d' % j) for j in range(MAXP)]
+        pv = None
+        for k in range(NSL):
+            o_ = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]], runv[k], psl[k] * 50.0 - 25.0,
+                          beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)), into=pv)
+            pv = pv or o_
+        rt, rl, rtid, rtop, rsy, rpres, ru = pv[:7]; rpo = pv[7:7 + 2 * MAXP]
+        rid, rshoot, rB, rT, rprio = pv[7 + 2 * MAXP:]
+        lo_v = sum((c.on(ppj[j], rpo[2 * j + 1]) for j in range(MAXP)), lit(0.0))   # my post: v from its end ...
+        hi_v = sum((c.on(ppj[j], rpo[2 * j]) for j in range(MAXP)), lit(0.0))       # ... up to its start
+        lo_v = lo_v + c.relu(rB - lo_v); hi_v = hi_v - c.relu(hi_v - rT)           # cut to the slot's window
+        cl = lambda z: z - c.relu(z - (HT + 1.0)) + c.relu(-1.0 - z)               # (the table's rows: 0 .. HT)
+        rv_ = row_v(hud); v0_, dv_ = float(rv_[0]), float(rv_[0] - rv_[1])     # v of row y: v0 - y dv (row_v)
+        iB, iT = cl((v0_ - lo_v) / dv_ + 0.5), cl((v0_ - hi_v) / dv_ + 0.5)   # N(x) = floor((v0 - x) / dv) + 1
+        iT = iT - c.relu(iT - iB)                                                  # an empty run: no rows
+        iT = iB + c.sel(rpres, iT - iB)                                            # absent: no rows
+        nrt = HT + 1; kr = np.arange(nrt, dtype=float)
+        rI = lambda nm: E({c.inputs['rowt' + nm]: 1.0}) if 'rowt' + nm in c.inputs else c.input('rowt' + nm, (-1.0, 1.0))
+        rk = [c.inputs.get('rowtk1') and E({c.inputs['rowtk1']: 1.0}) or c.input('rowtk1', (0.0, 2.0 * nrt)),
+              c.inputs.get('rowtk2') and E({c.inputs['rowtk2']: 1.0}) or c.input('rowtk2', (0.5 - nrt ** 2, 0.5)),
+              c.inputs.get('rowtkpad') and E({c.inputs['rowtkpad']: 1.0}) or c.input('rowtkpad', (0.0, 2.0 * nrt ** 2))]
+        bt = 1e3 * float(np.sqrt((nrt - 1) ** 2 + 1.0 + QC_ ** 2))
+        ind = c.attend([iB, lit(1.0), lit(QC_), lit(0.0)], [rk[0], rk[1], lit(0.0), rk[2]], [rI('_p%d' % y) for y in range(HT)],
+                       ispost * 50.0 - 25.0, beta=bt)
+        ind = c.attend([iT, lit(1.0), lit(QC_), lit(0.0)], [rk[0], rk[1], lit(0.0), rk[2]], [rI('_p%d' % y) * -1.0 for y in range(HT)],
+                       ispost * 50.0 - 25.0, beta=bt, into=ind)          # (the same fields, negated by the value projection)
+        # the key: per row +1 covered, -1 not (exactly; every key the same length, and two values per dimension, so the
+        # engine takes only the column's digits as the lookup's id and buckets by column), the column's digits, the
+        # nearer bonus (and its length pad). A pixel scores 4 for its column, +-1 for its row, plus the bonus; "nothing
+        # here" (no rows, bonus 0.5) beats every run that misses the row (bonus <= 0.32)
+        prio = rprio + 0.5 * pnone
+        pad = ispost - 0.5 * c.mul(prio, prio)                # sqrt(1 - p^2) to within p^4 / 8 (p <= 0.5)
+        pdig = [I('pch%d' % i) for i in range((W + 15) // 16)] + [I('pcl%d' % i) for i in range(16)]
+        rkey = [2.0 * z - ispost for z in ind] + [d_ * 2 ** 0.5 for d_ in pdig] + [prio, pad]
+        ohp = onehots(c.sel(rpres, rtid) + (1.0 - rpres) * SEE0)   # the texture's id digits, once per run
+        rvals = [rt, rl, rtop, rsy, ru, rpres, rid] + ohp[0] + ohp[1]
+        YC = int(84 * HT / 200)                               # the crosshair's row: the shot's key (shootable only)
+        sc_ = c.sel(rshoot, ind[YC])
+        skey = [2.0 * sc_ - ispost] + [d_ * 2 ** 0.5 for d_ in pdig] + [prio, pad]
+        c.dbg_post = dict(lo=lo_v, hi=hi_v, rB=rB, rT=rT, iB=iB, iT=iT, pres=rpres, prio=prio, nrows=sum(ind, lit(0.0)),
+                          ppost=rpo[0], ppost1=rpo[1], ppost2=rpo[2], ppost3=rpo[3])   # (debugging: exp/post_dbg.py)
+        c.pool(None)
+
     # ================= pixels: read the column's list, find the first slot that stops the ray
     c.pool(None)
     QC_ = thk.QC                                                 # (neighbouring columns: 1000 logits apart, as thinker.read)
     got = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]],
-                   [z for sl in (gslots + sslots if tex else slots) for z in sl], ispix * 50.0 - 25.0,
-                   beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)))
+                   [z for sl in slots for z in sl], ispix * 50.0 - 25.0,
+                   beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2))) if not tex else []
     NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0; NG_ = len(gslots[0]) if gslots else 0
     sl = [got[NS * k:NS * k + NS] for k in range(K)] if not tex else None
     o_ = NS * K if not tex else 0; gl = [got[o_ + NG_ * g:o_ + NG_ * g + NG_] for g in range(len(gslots))]
@@ -690,59 +778,26 @@ def _compile_vis(tex=False, control=False):
     # A wall-list entry is opaque here when it blocks the ray, or carries a see-through texture with v in one of that
     # texture column's posts. The first opaque entry is what the ray really meets (a wall or a grate); a sprite shows
     # when it is in a post and nearer than that. Any number of see-through things stack; only the winner fetches.
-    t_sol = tw                                                 # depth of the solid stop (its span)
-    # grates (the grate list, nearest first): in a post, inside their line's opening (not its own upper or lower wall),
-    # present, and no wall-list entry nearer than it blocks the ray here (the column's flags: no wait for t_sol); the
-    # first such is what the ray meets
-    gvis = []
-    for g in range(len(gl)):
-        po = gl[g][11:11 + 2 * MAXP]
-        inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        sh_ = lambda a: c.cstep(c.clamp1(a), S=1e6)
-        inopen = 2.0 - sh_(gl[g][0] - v) - sh_(v - gl[g][1])
-        gvis.append(c.cstep(inpost + gl[g][7] + inopen - 2.0 * strictly(gl[g][2], t_sol) - 3.5, S=100))
-    gfirst = [c.cstep(gvis[g] - 2.0 * sum(gvis[:g], lit(0.0)) - 0.5, S=100) for g in range(len(gl))]
-    gp = lambda idx: sum((c.sel(gfirst[g], gl[g][idx]) for g in range(len(gl))), lit(0.0))
-    anyg = sum(gfirst, lit(0.0))
-
-    # sprites: in a post, and in front of what the ray meets in the wall list (Doom clips sprites by wall silhouettes,
-    # never by floors). In front as Doom decides it (R_DrawSprite): by which side of that wall's line the sprite's
-    # centre is on, not by depth at this column, so a picture wider than its thing neither sinks into a wall it stands
-    # against nor pokes through one it stands behind; and a wall more than 32 units behind the sprite here never hides
-    # it (Doom skips segs wholly behind the sprite: a line's far extension must not clip)
-    if tex:                                                     # (the solid stop's line; grates in front: by depth, below)
-        ia_s, ib_s = sp[19], sp[20]
-    cs, csx = [], []
-    for k in range(len(ssl)):
-        po = ssl[k][7:7 + 2 * MAXP]
-        inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
-        if tex:
-            uT, iaT = ssl[k][-2], ssl[k][-1]
-            front = c.cstep(c.clamp1((iaT - ia_s - c.mul(uT, ib_s) + 1e-3) * 1e3), S=1e3)
-            far = nearer_than(t_sol, ssl[k][0] + 32.0 / SC)
-            # no visible grate nearer than the sprite (the column's flags)
-            occg = sum((c.sel(ssl[k][-2 - len(gl) + g], gvis[g]) for g in range(len(gl))), lit(0.0))
-            # in a post, present, and (front or far), not behind a grate: weights 2, 2, 1, 1, -2 over 4.5 (one step)
-            csx.append(2.0 * inpost + 2.0 * ssl[k][5] + front + far - 2.0 * occg)
-        else: csx.append(2.0 * inpost + 2.0 * ssl[k][5] + nearer_than(t_sol, ssl[k][0]))
-        cs.append(c.cstep(csx[-1] - 4.5, S=100))
-    sfirst = [c.cstep(cs[k] - 2.0 * sum(cs[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
-    spk = lambda idx: sum((c.sel(sfirst[k], ssl[k][idx]) for k in range(len(cs))), lit(0.0))
-    sw_ = sum(sfirst, lit(0.0))                                # a sprite wins
-    if hud:                                                    # the crosshair pixel aims the gun: the first sprite
-        # here that is shootable (Doom's hitscan passes through everything else: fireballs, corpses, decorations),
-        # still in front of the wall the ray meets; its id (0: none)
-        csh = [c.cstep(csx[k] + 2.0 * ssl[k][8 + 2 * MAXP] - 6.5, S=100) for k in range(len(cs))]
-        shf = [c.cstep(csh[k] - 2.0 * sum(csh[:k], lit(0.0)) - 0.5, S=100) for k in range(len(cs))]
-        c.output('shid', sum((c.sel(shf[k], ssl[k][7 + 2 * MAXP]) for k in range(len(cs))), lit(0.0)))
-        c.output('shd', sum((c.sel(shf[k], ssl[k][0]) for k in range(len(cs))), lit(0.0)))   # its depth (melee range)
-        c.output('dbg_vsid', spk(7 + 2 * MAXP))                # (the sprite it shows: exp/shoot_through.py)
-    gw_ = c.cstep(anyg - sw_ - 0.5, S=100)                     # else a grate
-    twoway = lambda gi, si: c.sel(gw_, gp(gi)) + c.sel(sw_, spk(si))
-    t_s, ut_s, tid_s, top_s, sy_s, shade_s = (twoway(gi, si) for gi, si in ((2, 0), (3, 6), (4, 2), (5, 3), (6, 4), (8, 1)))
+    # one lookup: this pixel's row (a one-hot, static) against the column's post tokens (rows covered, exactly 0 or
+    # 1), the nearest such run first; "nothing here" (0.5) when no run covers the row
+    rowq = [I('ry%d' % y) for y in range(HT)]
+    qdig = [d_ * 2 ** 0.5 for d_ in cxd]
+    win_ = c.attend(rowq + qdig + [lit(1.0), lit(0.0)], rkey, rvals, ispix * 50.0 - 25.0, beta=2e6,
+                    keyon=[ispost])
+    t_s, shade_s, top_s, sy_s, ut_s, pres_s, id_s = win_[:7]; oh_s = (win_[7:7 + NH], win_[7 + NH:])
+    c.dbg_pix = dict(pres=pres_s, id=id_s, t=t_s, top=top_s, ohsum=sum(oh_s[0], lit(0.0)), row0=rowq[0] + 0.0)
+    if hud:                                                    # the crosshair row aims the gun: the nearest shootable
+        # sprite there (Doom's hitscan passes through everything else: fireballs, corpses, decorations, grates), within
+        # its clip window; its id (0: none) and depth (melee range)
+        iscrow = I('iscrow')
+        shw = c.attend([lit(1.0)] + qdig + [lit(1.0), lit(0.0)], skey, [rid, rt], iscrow * 50.0 - 25.0, beta=2e6,
+                       keyon=[ispost])
+        c.output('shid', shw[0]); c.output('shd', shw[1])
+        c.output('dbg_vsid', id_s)                             # (the sprite it shows: exp/shoot_through.py)
     vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + HALF
-    tex_s = fetch(tid_s + (1.0 - gw_ - sw_) * SEE0, ut_s, vt_s, alpha=True)   # (nothing see-through: a real id)
-    opaque = c.cstep(gw_ + sw_ + tex_s[3] - 1.5, S=100)              # and the texel agrees (edges)
+    tex_s = fetch(None, ut_s, vt_s, alpha=True, oh=oh_s)
+    opaque = c.cstep(pres_s + tex_s[3] - 1.5, S=100)               # a run is here and the texel agrees (edges)
+    c.dbg_pix.update(ut=ut_s, vt=vt_s, sy=sy_s, alpha=tex_s[3], ohhi=sum((oh_s[0][i] * float(i) for i in range(NH)), lit(0.0)), ohlo=sum((oh_s[1][i] * float(i) for i in range(16)), lit(0.0)))
     colour = [c.mul(shade, texel[i]) for i in range(3)]
     colour = [c.sel(opaque, c.mul(shade_s, tex_s[i])) + c.sel(1.0 - opaque, colour[i]) for i in range(3)]
     if hud:
@@ -1803,6 +1858,7 @@ def pal_rows():
     T = np.array(T)
     return dict(f=np.array(F), r=T[:, 0], g=T[:, 1], b=T[:, 2])
 thk.TABLES['pal'] = pal_rows
+thk.TABLES['rowt'] = lambda: {'p%d' % y: (np.arange(HT + 1) > y) * 1.0 for y in range(HT)}   # row n: rows y < n (see-through runs)
 
 
 _tex = {}
@@ -1817,6 +1873,27 @@ def nhi():
     """Texture ids are two digits, tid // 16 and tid % 16; the high one takes as many values as there are textures
     (at least 16: 256 ids, as before)."""
     return max(16, -(-len(tex_data()[0]) // 16))
+
+
+def onehot_families(c):
+    """Inputs that are one-hot families (at most one member non-zero on a token, and no unit or head reads one member
+    differently from another in a way the analysis could exploit): the engine's structure analysis treats a family as
+    one input (any member non-zero: all may be), so tokens that differ only in which member is set share an input
+    pattern. Without this every pixel (row one-hot x column) and post token was its own pattern: 124k patterns, the
+    analysis' tables over 10 GB."""
+    fams = [[k for k in c.inputs if k.startswith(pf) and k[len(pf):].isdigit()] for pf in ('ry', 'psl', 'ppj', 'pch', 'pcl')]
+    return [[c.inputs[k] for k in f] for f in fams if len(f) > 1]
+
+
+def row_v(bar):
+    """Each screen row's v (the pixels' input; post tokens turn v ranges into rows with it). With the status bar: Doom's
+    168-row view, same scale. Sampled a tenth of a row off the pixel centre: with whole-number heights and distances an
+    edge can project exactly onto a centre, where both surfaces' cover steps read 0.5 and neither takes the pixel (a
+    black line). The shift is the tie rule, like Doom's pixel-centre convention; the picture moves by a tenth of a pixel."""
+    if bar: v = (84.0 - (np.arange(HT) + 0.5) * 200.0 / HT) / 160.0
+    else: v = camera_inputs(0.0, 0.0, 0.0, 0.0, W, HT)['v'].reshape(HT, W)[:, 0].astype(float)
+    dv = abs(v[1] - v[0]) if HT > 1 else 0.0
+    return v + 0.1 * dv
 
 
 def nwalls(tex):
@@ -1834,7 +1911,8 @@ def layout(c):
     nbm = bmap()['nx'] * bmap()['ny'] * bmap()['C'] if 'bmk1x' in c.inputs else 0   # the blockmap's rows (bmap)
     o = dict(per=0, tex=nper, tab=nper + ntex, bm=nper + ntex + ntab, sec=nper + ntex + ntab + nbm)
     o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW
-    o['spans'] = o['cols'] + W; o['pix'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
+    o['spans'] = o['cols'] + W; o['posts'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
+    o['pix'] = o['posts'] + (NPOST * W if tex else 0)       # (post tokens: per column, its see-through runs)
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['mcop'] = o['copies'] + NW
@@ -1938,6 +2016,7 @@ def prefix_inputs(c):
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
 DBGCOL = os.environ.get('DBGCOL', '0') != '0'
+ADOPT = os.environ.get('ADOPT', '1') != '0'                # planned engines run frames in place in their x (Engine.adopt)
 ENVS = ('DBGCOL', 'MSLOT', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
@@ -2006,6 +2085,7 @@ def planned(c, x, rows, OC=None):
     def make():
         eng = engine(c); eng.plan(x, rows, OC); return eng
     eng = _cached('engine', key, make, lambda e, p: e.save(p), lambda p: Engine.load(p))
+    adopt = lambda e: (e.adopt(x), e)[1] if ADOPT else e      # frames in place in x: one copy of the frame on the GPU
     if not getattr(eng, '_loaded', False):
         # just planned: the probe's leftovers hold GBs of GPU memory, and a card that full spills into system memory
         # (frames ran 2-5x slower, erratically). Start clean: load the saved plan instead.
@@ -2013,7 +2093,7 @@ def planned(c, x, rows, OC=None):
         from progress import log
         del eng; gc.collect(); torch.cuda.empty_cache()
         eng = Engine.load(os.path.join(CACHE, f'engine_{key}')); log('engine: reloaded clean from the cache')
-    return eng
+    return adopt(eng)
 
 
 def engine(c, dtype=None):
@@ -2028,7 +2108,7 @@ def engine(c, dtype=None):
         if a.get('keyon'):
             assert max(a['keyon']) < c.H, 'keyon: channel ids after compiler.finish'
             eng.keyon[(a['layer'] - 1, h)] = torch.tensor(a['keyon'], device='cuda')
-    eng.writable = writable(c)
+    eng.writable = writable(c); eng.families = onehot_families(c)
     if 'pk1' in c.inputs: eng.set_prefix(*prefix_inputs(c))
     return eng
 
@@ -2038,15 +2118,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     """st: the movement state (control.STATE, map units), btn: (forward, strafe right, turn left), each -1, 0 or 1;
     hud: ammo, health, armour (with the status bar)."""
     cam = camera_inputs(P[0], P[1], eye, ang, W, HT)
-    u = cam['u'].reshape(HT, W)[0]; v = cam['v'].reshape(HT, W)[:, 0]
+    u = cam['u'].reshape(HT, W)[0]
     bar = 'isbar' in c.inputs
-    if bar:                                                   # Doom with the status bar: a 168-row view, same scale
-        Ys = (np.arange(HT) + 0.5) * 200.0 / HT; v = (84.0 - Ys) / 160.0
-    # sample a tenth of a row off the pixel centre: with whole-number heights and distances an edge can project exactly
-    # onto a centre, where both surfaces' cover steps read 0.5 and neither takes the pixel (a black line). The shift is
-    # the tie rule, like Doom's pixel-centre convention; the picture moves by a tenth of a pixel.
-    dv = abs(v[1] - v[0]) if HT > 1 else 0.0
-    v = v + 0.1 * dv
+    v = row_v(bar); dv = abs(v[1] - v[0]) if HT > 1 else 0.0
     lay = layout(c); n = lay['n']; tex = 'pk1' in c.inputs   # the frame tokens (prefix_inputs: the rest)
     vals = {k: np.zeros(n, np.float32) for k in c.inputs}
     pl = lay['player']; vals['isply'][pl] = 1.0; vals['rdply'][pl:lay['pix']] = 1.0; vals['rdply'][lay['pix']:] = 1.0
@@ -2166,6 +2240,16 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         for rows_, xv in ((sps, xs_), (ps, xx.ravel())):          # the column's id digits: span keys, pixel queries
             for i in range((W + 15) // 16): vals['cxh%d' % i][rows_] = xv // 16 == i
             for i in range(16): vals['cxl%d' % i][rows_] = xv % 16 == i
+    if 'ispost' in vals:                                      # post tokens: per column x, per slot, per post; then 'nothing'
+        po0 = lay['posts']; xp_ = np.repeat(np.arange(W), NPOST); jp = np.tile(np.arange(NPOST), W)
+        pss = slice(po0, po0 + NPOST * W); vals['rdply'][pss] = 0.0
+        vals['ispost'][pss] = 1.0; vals['pxi'][pss] = xp_; vals['pnone'][pss] = jp == NPOST - 1
+        for k in range(KS + KG): vals['psl%d' % k][pss] = (jp < NPOST - 1) & (jp // MAXP == k)
+        for j in range(MAXP): vals['ppj%d' % j][pss] = (jp < NPOST - 1) & (jp % MAXP == j)
+        for i in range((W + 15) // 16): vals['pch%d' % i][pss] = xp_ // 16 == i
+        for i in range(16): vals['pcl%d' % i][pss] = xp_ % 16 == i
+        for y in range(HT): vals['ry%d' % y][ps] = yy.ravel() == y
+        if 'iscrow' in vals: vals['iscrow'][ps] = yy.ravel() == int(84 * HT / 200)
     vals['v'][ps] = v[yy.ravel()]
     if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0 there
         vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=np.abs(vy) > 0.25 * dv)

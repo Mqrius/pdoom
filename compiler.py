@@ -312,6 +312,8 @@ class Circuit:
         for r in s.reads: r.update(query=[m(e) for e in r['query']], gate=m(r['gate']), chans=[phys[k] for k in r['chans']])
         s.inputs = {nm: phys[k] for nm, k in s.inputs.items()}
         s.outputs = {nm: m(e) for nm, e in s.outputs.items()}
+        for tap in ('dbg_post', 'dbg_col', 'dbg_pix'):                # (debugging taps: in physical ids, with their own level)
+            if hasattr(s, tap): setattr(s, tap, {nm: (m(e), max([s.level.get(k, 0) for k in e if k] or [0])) for nm, e in getattr(s, tap).items()})
         s.level = {phys[k]: v for k, v in s.level.items()}; s.op = {phys[k]: v for k, v in s.op.items()}
         s.rd = {phys[k]: v for k, v in s.rd.items()}
         s.reuse_info = (s.n, max(phys.values()) + 1, len(clears))

@@ -142,6 +142,7 @@ def _bucketed(qq, kq, vv, bk, scale, hard=False):
 
 FUSE = __import__('os').environ.get('FUSE', '1')    # planned fp32 frames as HIP kernels: '0' off, 'mlp' the MLP only
 FUSE = False if FUSE == '0' else FUSE
+INPLACE = __import__('os').environ.get('INPLACE', '1') != '0'   # plan's probe in the caller's input (Engine.adopt)
 _MLP_SRC = r'''
 #define M 9
 typedef long long i64;
@@ -178,12 +179,13 @@ extern "C" __global__ void mlp_out(float* x, int H, const int* meta, int G, int 
 _RESTORE_SRC = r'''
 // dst[t, c] = src[t, c] for every (token, channel) a planned frame writes: meta per group [work start, token start,
 // tokens, channel start, channels]
+// (src null: dst[t, c] = 0, for frames run in place in the caller's input, Engine.adopt)
 extern "C" __global__ void restore(float* dst, const float* src, int H, const int* meta, int G, int total,
                                    const int* tok, const int* ch) {
     long long w = blockIdx.x * (long long)blockDim.x + threadIdx.x; if (w >= total) return;
     int g = 0; while (g + 1 < G && w >= meta[(g + 1) * 5]) g++;
     const int* m = meta + g * 5; long long l = w - m[0]; int ti = (int)(l / m[4]), j = (int)(l - (long long)ti * m[4]);
-    long long i = (long long)tok[m[1] + ti] * H + ch[m[3] + j]; dst[i] = src[i];
+    long long i = (long long)tok[m[1] + ti] * H + ch[m[3] + j]; dst[i] = src ? src[i] : 0.0f;
 }
 '''
 _kern = {}
@@ -677,7 +679,20 @@ class Engine:
     def start(s, x, dirty=None):
         """The residual stream and each token's sum of squares (float64, over the non-zero inputs only). dirty: the
         only rows of x changed since the last call (planned, fused frames): the last frame's writes are undone and
-        those rows copied, instead of copying all of x."""
+        those rows copied, instead of copying all of x. In place (adopt): x is the work buffer; the last frame's writes
+        are zeroed (adopt checked they start at 0) and nothing is copied."""
+        if getattr(s, '_inplace', False):
+            if getattr(s, '_buf', None) is not None and x.data_ptr() == s._buf.data_ptr() and x.shape == s._buf.shape:
+                if getattr(s, '_rst', None) is not None and s.roles is not None and s.groups is not None: s._rst(x, None)
+                else: s._zero_written(x)
+                if getattr(s, '_ss', None) is None or s._ss.shape[0] != x.shape[0]:
+                    s._ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device)
+                if s._sc is None or len(s._sc) != x.shape[0]:            # (probe frames track the norm)
+                    r_, c_ = _nz(x); v_ = x[r_, c_].double()
+                    s._ss = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device).index_add_(0, r_, v_ * v_)
+                    s._ss0 = s._ss.clone()
+                return x, s._ss
+            s._inplace = False; s._buf = None                            # another input: back to a work buffer
         if dirty is not None and getattr(s, '_rst', None) is not None and s._buf is not None and s._buf.shape == x.shape:
             s._rst(s._buf, x)
             if len(dirty): s._buf[dirty] = x[dirty]
@@ -695,6 +710,37 @@ class Engine:
         else: s._ss.copy_(ss)
         s._ss0 = ss.clone()                                            # (plan compares start and finish)
         return x, s._ss
+
+    def _written(s, dev):
+        """Every channel some layer may write (MLP outputs, head outputs), as a mask."""
+        w = torch.zeros(s.H, dtype=torch.bool, device=dev)
+        for L in s.layers:
+            if len(L['dn'].r): w[L['dn'].rows] = True
+            for Hd in L.get('heads', []): w[Hd['o'].rows] = True
+        return w
+
+    def _zero_written(s, x, B_=4096):
+        w = s._written(x.device).nonzero(as_tuple=True)[0]
+        for i in range(0, x.shape[0], B_): x[i:i + B_, w] = 0.0
+
+    def _inplace_ok(s, x, B_=4096):
+        """Can frames run in place in x: every channel a layer may write is 0 in x (so undoing a frame is zeroing it),
+        and none is one the host may write (s.writable)? (reason or None)"""
+        w = s._written(x.device); wi = w.nonzero(as_tuple=True)[0]
+        for i in range(0, x.shape[0], B_):
+            if bool((x[i:i + B_, wi] != 0).any()): return 'a channel some layer writes is non-zero in the input'
+        for _, ch in (getattr(s, 'writable', None) or []):
+            if bool(w[torch.as_tensor(ch, device=x.device, dtype=torch.long)].any()): return 'the host may write a channel some layer writes'
+        return None
+
+    def adopt(s, x):
+        """Run frames in place in x: x becomes the work buffer, so the frame is in GPU memory once, not twice (at full
+        res with the see-through runs, two copies were 16.7 GB of the card's 20). Frames then start by zeroing what the
+        last one wrote instead of copying x. Returns x; raises if that is not exact (see _inplace_ok)."""
+        why = s._inplace_ok(x)
+        if why: raise ValueError(f'adopt: {why}')
+        s._buf, s._inplace = x, True
+        return x
 
     @torch.no_grad()
     def layer(s, x, ss, li):
@@ -966,6 +1012,11 @@ class Engine:
         m = torch.cat([x[i:i + B_][:, cin] != 0 for i in range(0, N, B_)])
         for rows, ch in wr:
             if len(rows): m[rows[:, None], pos[ch][None, :]] = True
+        for fam in getattr(s, 'families', None) or []:                 # one-hot families: any member set, all may be
+            fp = pos[torch.as_tensor(fam, device=dev, dtype=torch.long)]; fp = fp[fp >= 0]   # (a superset: still sound)
+            if len(fp):
+                rows_ = m[:, fp].any(1).nonzero(as_tuple=True)[0]
+                if len(rows_): m[rows_[:, None], fp[None, :]] = True
         U, inv = torch.unique(m, dim=0, return_inverse=True); del m
         Pn = len(U); Z = torch.zeros(Pn, H, dtype=torch.bool, device=dev); Z[:, cin] = U; del U
         # constant channels (the ballast): the same non-zero value on every token, never written; a gate that reads
@@ -1115,7 +1166,10 @@ class Engine:
             s.prefix_info = f'{prefix} prefix tokens cached ({nb} key rows)'
         s._struct = s._structure(x) if getattr(s, 'writable', None) is not None and STRUCT else None
         log(f'plan: probe frame ({x.shape[0]} tokens)')
-        s.groups = None; s.roles = None; s._sc = None; s._rec = {}; s(x, [0]); rec = s._rec; s._rec = None
+        s.groups = None; s.roles = None; s._sc = None; s._rec = {}
+        inpl = INPLACE and s._inplace_ok(x) is None                    # probe in place in x (no second copy), zeroed after
+        if inpl: s._buf, s._inplace = x, True
+        s(x, [0]); rec = s._rec; s._rec = None
         # The compiler's power-of-two ballast makes every token's sum of squares the same constant (other values
         # vanish in it). If the probe frame shows that, start to finish, planned frames use the constant scale and
         # skip the bookkeeping (the nonzero scan of the input, the float64 update in every write).
@@ -1236,6 +1290,7 @@ class Engine:
         s._vnz = None
         full = sum(len(L['dn'].c.unique()) for L in s.layers)
         summary = [(len(members[gi]), sum(len(p[0].rows) for p in plans[gi].values()), full) for gi in range(G)]
+        if inpl: s._zero_written(x); s._buf, s._inplace = None, False   # x as it came
         return summary
 
     def _share_kv(s):
