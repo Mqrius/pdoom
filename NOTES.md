@@ -1224,7 +1224,7 @@ nothing (`af.invisible_lines()`: both sides the same floor, ceiling, flats and l
 sector; 16 lines) are left out of the peel keys (`nopeel`): at the start 12 -> 8 columns ran out of 16 slots, 11 black
 pixels filled. Over the whole map (292 thing positions x 8 angles, 160 wide): columns that run out at K=16 1.54%,
 K=20 0.46%, K=24 0.09%, the worst needs 31. Since spans, K costs only the peels' layers: full-res layers 39 / 40 / 43 ms
-at K 16 / 20 / 24. play_live's default is now K=20. Another 34 lines change only the flat or light (same heights): a
+at K 16 / 20 / 24. play_live's default is now K=24 (owner's choice, 2026-11-05). Another 34 lines change only the flat or light (same heights): a
 short "flat boundary" list (like the grates) could take them out of the wall list too (0 overflows at the start).
 
 ### Wall-list groups: peeling in parallel (2026-11-05, the owner's idea; built, measured, off by default)
@@ -1243,6 +1243,17 @@ here. So `WG=1` (sequential) is the default. Found on the way (kept, both modes)
 - the spans' sentinels are +-1, not +-2: a run's key term -(v - a)(v - b) must stay <= 1, below one column digit's
   score 2 (an empty group's run [-2, 2] scored 3.8 and beat the right column's run).
 - clamp1 on values ~1e6 (depth differences x 1e6) breaks in fp32: keep the step inputs as nearer_than scales them.
+
+### Where the slot discussion landed (2026-11-05)
+- Parallel wall-list groups (above) pay for steps, but the cost is the per-entry column work; dropped for now. Ideas
+  discussed and not built: column-group tokens (one token per group per column, so one head serves all groups: more
+  queries in one kernel, not more kernels), and an all-pairs "final round" over the 36 winners (each entry computes the
+  max / min bound of the entries in front of it directly, then spans and one pixel lookup as today).
+- The need for slots is local (lines a ray crosses before a solid wall), not level size. What grows with level size is
+  each peel step's cost: every step scores every line in the level. **Recommended next for bigger levels:** a
+  precomputed visibility table (per sector: the lines that can possibly be seen from it, Doom's REJECT / PVS idea) so
+  each peel considers a few hundred lines. **For raw speed:** big-picture items 2 (per-group residual storage) and 3
+  (fusing runs of MLP-only layers).
 
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
