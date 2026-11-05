@@ -65,35 +65,48 @@ monsters do not open doors; sight is a simplified P_CheckSight; sprites take the
    tokens** `sdec` (door and lift thinkers, secrets).
 
 ## Numbers (RX 7900 XT, fp32, Windows ROCm; `exp/graph_prof.py W H K`)
-- Full res 320x200, K=24: **66 ms of layers** (79 layers), whole frame ~85 ms with the full input copy (play_live
-  copies only the dirty rows). Was 48 before the 19 new monsters (+13: monsters x lines tests) and weapons (+5).
+- Full res 320x200, K=24: **55 ms of layers** (79 layers), whole frame ~74 ms with the full input copy (play_live
+  copies only the dirty rows). 66 before two exact engine fixes (2026-11-05, below).
+- Where the 55 ms go (2026-11-05): layers 0-12 ~17 ms (movement and monster line tests: copies 7,040 and mcop 4,224
+  tokens, MLP-heavy, plus a pixel fetch at 7); wall-list peel 13-36 ~15 ms (~0.4 ms per peel, plus the pixel head at
+  32/33, 4 ms); spans 37-52 ~2 ms; pixels 53-66 ~17 ms; gameplay tail 67-78 ~2.5 ms. A quiet MLP-only layer costs
+  ~0.1 ms: removing layers by itself saves little.
+- Critical path (`exp/depth.py`): walls 1-13, peel 14-36, hit 37-46, spans 46-61, then **the shot reads the
+  crosshair column (61)**, monsters 67-76, player 76-79. All gameplay waits for the renderer; pixels end at 73.
 - 160x100: not measured since the gameplay steps (was ~20 ms before them).
 - Channels ~12.2k of the 16,384 cliff (the residual doubles past it); x is 87k frame tokens x 16,384.
 - Wall-list overflow over E1M1: K=16 1.54% of columns, K=24 0.09% (default 24; the owner's command line had 16).
 
-## Plan (agreed 2026-11-05, before a compact)
+## Engine fixes 2026-11-05 (both bit-identical: `exp/exact_ab.py`, 12 played tics at full res)
+- Heads whose zero-score keys' values matter (`inv`: sum_read) computed those values for all 87k frame tokens; the
+  structure analysis now records per head which tokens' values can be non-zero (`vnz_t`), only those are summed.
+- Fused heads with the same key tokens, projections and norms, whose inputs no layer in between can write, reuse the
+  earlier head's key / value buffers (`Engine._share_kv`: the 24 peels, sprite and grate peels; 40 heads).
+- Tried and dropped: looping over each key's non-zeros (peel keys hold the column coverage: ~167 non-zeros, not 4);
+  pointing empty sprite/grate entries at a fixed texture column (the 3 texture heads at 25-27 still miss the
+  bucketed lookup: 2-5 of 320 columns without a unique match; they scan 150k keys, ~0.9 ms each; cause not found).
+
+## Plan (agreed 2026-11-05; reordered by the measurements above)
 In order; each with the usual per-tic tests and a full-res graph_prof before and after.
-1. **Compiler: flatten boolean trees.** Doom's ifs became AND(OR(AND(...))) with one layer per nesting level; most are
-   threshold functions of a sum (one step with weights). A pass that flattens AND-of-AND / OR-of-OR / NOT into single
-   steps cuts depth everywhere without touching game logic.
-2. **Engine: fuse the tiny layers.** About a third of the 79 layers hold a handful of tokens (shot, pend, decision
-   tokens) and cost 0.1-0.9 ms each in launches: run each such chain as one fused kernel, or schedule small-token work
-   into busy layers. (Also from before: per-group residual storage; fused MLP-only runs per group.)
-3. **Closed forms instead of counters.** Many timers are a function of "time since an event", not state that steps
-   each tic: the tally (stage, pause, counts from tics since exit and the targets: one MLP layer, no feedback state),
-   damage/bonus counts, doors and lifts between interruptions. Shallower, fewer copy-back channels, nothing to drift.
-   Also: compute independent branches of the player's last token side by side, select at the end (wide, not deep).
-4. **Blockmap as digit-keyed lookups.** Monsters (and the player) fetch only the lines of their 128x128 cell (a
-   static table: cell -> lines within reach, ~20-40) in one layer of parallel reads, and test them on their own
-   tokens: ~100x less work than every copy testing every monster, and it scales to bigger levels. Sight: Doom's REJECT
-   table (sector -> sector, one read) rules most pairs out; the rest keep line tests. Enables infighting.
-5. **Autoaim from the column tokens.** The column already has its sprites with depths and the clip window at each
-   depth (spans' running max/min): "nearest shootable sprite whose height overlaps the window open at its depth";
-   the shot reads it by column (and the two side columns of P_BulletSlope; pellets likewise). ~1-2 layers.
-6. **Infighting** (after 4): target id per monster (read the target's position like `ipos`), pairwise hit tests on the
+1. **Blockmap as digit-keyed lookups** (was 4; the biggest measured cost after the renderer: layers 0-12). Monsters
+   (and the player) fetch only the lines of their 128x128 cell (a static table: cell -> lines within reach, ~20-40)
+   in one layer of parallel reads, and test them on their own tokens: ~100x less work than every copy testing every
+   monster, and it scales to bigger levels. Sight: Doom's REJECT table (sector -> sector, one read) rules most pairs
+   out; the rest keep line tests. Enables infighting.
+2. **Shot off the renderer + autoaim** (was 5). The shot token traces its own ray (nearest blocking line and nearest
+   shootable sprite in front of it: argmin attentions over line and sprite tokens, early layers) instead of reading
+   the crosshair column at 61; then gameplay runs beside the renderer and its small layers hide in busy ones.
+   Autoaim (P_AimLineAttack's slope window narrowed by the openings in front) fits the same place.
+3. **Infighting** (after 1): target id per monster (read the target's position like `ipos`), pairwise hit tests on the
    decision tokens (39 tokens: cheap work, ~300 channels), damage through `sum_read`, Doom's retarget rules.
-7. **Column texture slices** (the big renderer rewrite): a column token reads each surface's texture column once and
-   lays out its pixels in its residual (16k wide), instead of one texel lookup per pixel token. Doom's column drawer.
+4. **Column texture slices** (the big renderer rewrite; pixels are ~17 ms): a column token reads each surface's
+   texture column once and lays out its pixels in its residual (16k wide), instead of one texel lookup per pixel.
+5. **Closed forms instead of counters** (tally, damage/bonus counts, doors and lifts between interruptions): mainly
+   simpler state and fewer copy-back channels, little speed (the tail is ~2.5 ms).
+6. **Compiler: flatten boolean trees** (was 1): AND-of-AND / OR-of-OR / NOT into single steps; AND(a, OR(b, c)) is
+   cstep(2a + b + c - 2.5). Upper bound measured small (~1-2 ms: quiet layers are ~0.1 ms); do it with step 2.
+7. Engine, still open: the 3 texture heads at 25-27 (bucketed-lookup miss, ~2.7 ms); a peel step's scoring (~0.25 ms
+   per peel for 320 x 1,409 x 1,496 dims).
 8. Later: per-sector visibility for the renderer's peels (scales to big levels); step ladders -> table reads on
    pixels; Doom's low-detail mode; 16-bit where safe; the LLM aspect.
 
@@ -149,7 +162,9 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
 - Gameplay tests (per tic vs Doom): `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
-- Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `frame_time.py`, `head_time.py`.
+- Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each
+  head's and the MLP's graph within a layer), `depth.py W H K [n]` (critical path, CPU only), `exact_ab.py W H K
+  save|cmp name` (bit-for-bit A/B of an engine change over played tics), `frame_time.py`. (`head_time.py` is stale.)
 - Precision: `precision.py` (fp32 vs fp64 per op), `ranges.py` (compile-time ranges), `render_prec.py`.
 
 ## File map
