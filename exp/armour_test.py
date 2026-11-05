@@ -19,7 +19,7 @@ c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
 ch = lambda k: c.inputs[k]
-mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); row = int(mrows[0])
+mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); row = int(mrows[sum('mon' in o for o in spr[:i])])   # (the imp's mover row: movers are in sprite order)
 fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs['dbg_pdmg']))]
 eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + fb.rows + mrows.tolist(), OC)

@@ -22,7 +22,7 @@ c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, np.pi); x = x.cuda()   # facing away
 ch = lambda k: c.inputs[k]
-mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); row = int(mrows[0])
+mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); row = int(mrows[sum('mon' in o for o in spr[:i])])   # (the imp's mover row: movers are in sprite order)
 fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs['dbg_pdmg']))]
 eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs() + [([lay['pend']], [0, OC[-1]])])
@@ -56,6 +56,8 @@ for t in range(400):
     if near: ang = np.arctan2(kdy, kdx)
     else: ang = np.arctan2(B['sa'], B['ca']) + np.radians(5.0) * (1 if crs >= 0 else -1)
     want = dict(pvh=max(B['pvh'] - 1, 6.0), dcnt=max(B['dcnt'] - (1 if near else 0), 0.0), wdy=min(B['wdy'] + 6, 96.0), hp=0.0)
+    tie5 = abs(abs(np.degrees(np.arctan2(crs, dot))) - 5.0) < 0.01   # exactly 5 degrees off: Doom's strict delta < ANG5
+    if tie5: want['dcnt'] = G('dcnt') if G('dcnt') in (B['dcnt'], max(B['dcnt'] - 1, 0.0)) else want['dcnt']   # (either way)
     ok = all(abs(G(k) - v) < 1e-3 for k, v in want.items()) and d == 0.0
     aerr = abs(np.degrees(np.angle(np.exp(1j * (np.arctan2(G('sa'), G('ca')) - ang)))))
     if not near and dot < 0 and abs(crs) < 1e-3 * abs(dot):    # exactly behind: Doom's ANG180 tie, either way is fine

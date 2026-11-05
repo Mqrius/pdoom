@@ -12,7 +12,7 @@ from PIL import Image
 
 n = int(sys.argv[4]) if len(sys.argv) > 4 else 120
 spr = af.tex_data()[3]; S = af.lv.m['S']
-i = next(j for j, o in enumerate(spr) if 'mon' in o)
+i = next(j for j, o in enumerate(spr) if o.get('mon') == 3001)   # (the first imp)
 x0, y0 = -300.0, 256.0
 sec = af.lv.sector_at(x0, y0); spr[i]['x'], spr[i]['y'] = x0, y0
 spr[i]['sec'] = next(j for j, S_ in enumerate(S) if S_ is sec)
@@ -22,7 +22,8 @@ P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41
 ch = lambda k: c.inputs[k]
 pl, sh = lay['player'], lay['shot']
 mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); drows = torch.arange(lay['mdec'], lay['mdec'] + NM, device='cuda')
-row, dec = int(mrows[0]), int(drows[0]); pe = lay['pend']
+MI = sum('mon' in o for o in spr[:i])                          # its mover index
+row, dec = int(mrows[MI]), int(drows[MI]); pe = lay['pend']
 x[row, ch('mst')], x[row, ch('mtics')] = th.SID['TROO_RUN1'], 0.0          # this imp is awake
 x[pl, ch('bfire')] = 1.0                                                  # fire held throughout
 fb = af.Feedback(c, x, 4)                                                 # the copy-back (af.FEED)
@@ -57,7 +58,7 @@ for t in range(n):
     want_hp = hp - dmg
     jump = None
     if dmg and want_hp <= 0: jump = th.SID[info['death']]
-    elif dmg and RND[(g['prnd'] + 1) % 256] < info['painchance']: jump = th.SID[info['pain']]
+    elif dmg and RND[(g['prnd'] + 1 + MI) % 256] < info['painchance']: jump = th.SID[info['pain']]
     got_m = (int(round(O(dec, 'nmst'))), int(round(O(dec, 'nmtics'))), round(O(dec, 'nmhp'), 3))
     ok = got_w == want_w and abs(got_m[2] - want_hp) < 1e-3 and (jump is None or got_m[:2] == (jump, 0))
     bad += not ok

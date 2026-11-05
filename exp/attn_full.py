@@ -114,23 +114,35 @@ def _compile_vis(tex=False, control=False):
             mi = sum((mone[m] * float(m) for m in range(1, len(mone))), lit(0.0))
             ri = ct.inp(c, 'prnd') + 20.0 + mi; ri = ri - 256.0 * c.cstep(ri - 255.5, S=100)
             rr = thk.read(c, 'rnd', ri, ismon, ['v', 'v15'])
-            dd = c.relu(dist - 64.0); dd = dd - c.relu(dd - 200.0)
+            # per mover its type's constants (mobjinfo), as sums of its one-hot: exact, no work
+            MT = mover_types()
+            per = lambda f: sum((mone[m] * float(f(thk.MOBJ[MT[m]])) for m in range(len(MT)) if MT[m] != thk.BALL), lit(0.0))
+            sid = lambda k: (lambda i: thk.SID[i[k]] if i[k] else 0.0)
+            # P_CheckMissileRange: distance - 64, and 128 more for a type without a melee attack (it fires from further)
+            dd = c.relu(dist - per(lambda i: 64.0 if i['melee'] else 192.0)); dd = dd - c.relu(dd - 200.0)
             mcnt = ct.inp(c, 'mcnt'); out_ = c.cstep(0.5 - mcnt, S=100)       # movecount ran out
-            info = thk.MOBJ[3001]; A_ = {}
+            A_ = {}
             # last tic's sight of the player (monster_stage's line copies; copied back as msee)
             msee = ct.inp(c, 'msee')
             front = c.cstep(c.mul(mca, dxp) + c.mul(msa, dyp), S=100)   # in its front half (A_Look's 180 degrees)
             heard = c.cstep(near + ct.inp(c, 'xlight') - 1.5, S=100)    # a shot nearby (P_NoiseAlert, roughly)
+            heard = c.cstep(heard - ct.inp(c, 'mdeaf') + msee - 0.5, S=100)   # (an ambush monster: only with sight)
             wakes = c.cstep(c.cstep(msee + c.cstep(front + melee - 0.5, S=100) - 1.5, S=100) + heard - 0.5, S=100)
             # a dead player is no target: A_Look (P_LookForPlayers) skips it, A_Chase goes back to the spawn state
             palive = c.cstep(c.shared['hp'] - 0.5, S=100) if 'hp' in c.shared else lit(1.0)
             def jumps(T):
                 ch_ = thk.action(c, T['act'], 'chase')
                 A_['chase'] = c.cstep(ch_ + palive - 1.5, S=100)
-                A_['att'] = c.cstep(A_['chase'] + c.on(isimp, out_) + msee + c.cstep(melee + c.cstep(rr['v'] - dd + 1e-3, S=100) - 0.5, S=100) - 3.5, S=100)
-                return [(c.cstep(thk.action(c, T['act'], 'look') + wakes + isimp + palive - 3.5, S=100), float(thk.SID[info['see']])),
-                        (A_['att'], float(thk.SID[info['missile']])),
-                        (c.cstep(ch_ + isimp - palive - 1.5, S=100), float(thk.SID[info['spawn']]))]
+                # A_Chase: a melee attack whenever in range and in sight; else a missile (or hitscan) attack when the
+                # movecount is out, in sight, and P_Random() >= the distance term
+                mel = c.cstep(A_['chase'] + per(lambda i: i['melee'] is not None) + melee + msee - 3.5, S=100)
+                mis = c.cstep(A_['chase'] + per(lambda i: i['missile'] is not None) + out_ + msee +
+                              c.cstep(rr['v'] - dd + 1e-3, S=100) - 4.5, S=100)
+                A_['att'] = c.cstep(mel + mis - 0.5, S=100)
+                arow = c.sel(mel, per(sid('melee'))) + c.sel(c.cstep(mis - mel - 0.5, S=100), per(sid('missile')))
+                return [(c.cstep(thk.action(c, T['act'], 'look') + wakes + isimp + palive - 3.5, S=100), per(sid('see'))),
+                        (A_['att'], arow),
+                        (c.cstep(ch_ + isimp - palive - 1.5, S=100), per(sid('spawn')))]
             T = thk.step(c, ismon, mst, mtics, jumps)
             if not control: c.output('nmst', T['st']); c.output('nmtics', T['tics'])   # (else: damage first, monster_stage)
             chase = c.cstep(A_['chase'] - A_['att'] - 0.5, S=100)    # a step (not an attack)
@@ -141,8 +153,10 @@ def _compile_vis(tex=False, control=False):
             for _ in range(2):
                 k_ = 1.5 - 0.5 * (c.mul(ux, ux) + c.mul(uy, uy)); ux, uy = c.mul(k_, ux), c.mul(k_, uy)
             fly = sum((c.cstep(mst - thk.SID[n_] + 0.5, S=100) - c.cstep(mst - thk.SID[n_] - 0.5, S=100) for n_ in ('BAL1', 'BAL2')), lit(0.0))
-            c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], troop=thk.action(c, T['act'], 'troopattack'),
-                         face=c.cstep(thk.action(c, T['act'], 'facetarget') + thk.action(c, T['act'], 'troopattack') - 0.5, S=100),
+            ac_ = {n_: thk.action(c, T['act'], n_) for n_ in ('troopattack', 'posattack', 'sposattack', 'sargattack')}
+            c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], troop=ac_['troopattack'], pos=ac_['posattack'],
+                         spos=ac_['sposattack'], sarg=ac_['sargattack'], atk=sum(ac_.values(), lit(0.0)),
+                         face=c.cstep(thk.action(c, T['act'], 'facetarget') + sum(ac_.values(), lit(0.0)) - 0.5, S=100),
                          melee=melee, ux=ux, uy=uy, fly=fly, isball=isball, mone=mone)
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
             wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
@@ -766,6 +780,7 @@ def _compile_vis(tex=False, control=False):
     return c.finish()
 
 
+MSLOT = int(os.environ.get('MSLOT', 10))                  # monsters per group of line copies (monster_stage)
 MSPEED, MR, MHT, MSTOP = 8.0, 20.0, 56.0, 40.0             # imp: speed, radius, height; stop this close (each axis)
 MELEE = 60.0
 DG = 47000 / 65536
@@ -786,6 +801,7 @@ def monster_stage(c, mfloor):
     mfloor: the mover's sector floor (map units), read by id like every sprite's."""
     I = lambda n: ct.inp(c, n)
     NM, NI = nmovers(), nmovers('imp')
+    MT = mover_types()                                         # per mover its type (MOBJ key; BALL)
     if NM == 0: return
     EPS, EH = ct.EPS, ct.EH
     gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
@@ -796,6 +812,8 @@ def monster_stage(c, mfloor):
     M = c.mon; isball, mone = M['isball'], M['mone']
     ismon, lcopy = I('ismon'), I('lcopy')
     mdq = [I('mdq%d' % m) for m in range(NM)]
+    dq = lambda f: sum((mdq[m] * float(f(thk.MOBJ[MT[m]])) for m in range(NI)), lit(0.0))   # my type's constants
+    RAD, SPD = dq(lambda i: i['radius']), dq(lambda i: i['speed'])
     BI = thk.MOBJ[thk.BALL]; BR, BH, BS = BI['radius'], BI['height'], BI['speed']
     on_i = lambda v: c.on(1.0 - isball, v); on_b = lambda v: c.on(isball, v)
     # ---- on each mover's token: its position (and a fireball's velocity) for the line copies, which test the moves
@@ -803,83 +821,121 @@ def monster_stage(c, mfloor):
     mca, msa = I('mca'), I('msa')
     bvx, bvy = c.sel(M['fly'], BS * mca), c.sel(M['fly'], BS * msa)   # a fireball: along its aim, while flying
     mz = I('mz')                                               # the mover's bottom: an imp's floorz, a fireball's own z
-    priv = []
-    for m in range(NM):
-        priv += [c.on(mone[m], MX), c.on(mone[m], MY), c.on(mone[m], mz), c.on(mone[m], bvx), c.on(mone[m], bvy)]
-    # ---- on the line copies: every mover's position (one equal-weight read); per imp its box one step (speed 8) in
-    # each of Doom's 8 directions (P_NewChaseDir picks among them), per fireball its next position, tested here
-    got = c.attend([lcopy], [ismon], priv, lcopy * 50.0 - 25.0, beta=1e3, share=float(NM))
-    got = [g * float(NM) for g in got]; NP = 5                 # per mover: position, floor, velocity
+    NP = 5                                                     # (a fireball: position, floor, velocity)
+    # ---- the tests run on line copies. Fireballs (one test each: their next position) on the ordinary copies; the
+    # monsters on their own copies of the lines, in groups of MSLOT (mcp tokens, group one-hot mcg#): each group's
+    # copies read their monsters' positions into MSLOT slots and test those, so the work per copy (and the channels)
+    # is MSLOT monsters, not all of them; a monster's decision token reads its own group's copies
+    NB_ = NM - NI; GM = -(-NI // MSLOT)
+    gof, jof = (lambda m: m // MSLOT), (lambda m: m % MSLOT)
+    mcp = I('mcp'); mcg = [I('mcg%d' % g) for g in range(GM)]
+    nG = [sum(gof(m) == g for m in range(NI)) for g in range(GM)]          # monsters per group
+    mmg = [sum((mone[m] for m in range(NI) if gof(m) == g), lit(0.0)) for g in range(GM)]   # a monster's group
+    privm = []
+    for j in range(MSLOT):                                     # per slot: its monster's position and floor (x group size:
+        ms_ = [m for m in range(NI) if jof(m) == j]            # the read averages over the group)
+        privm += [sum((c.on(mone[m], v_ * float(nG[gof(m)])) for m in ms_), lit(0.0)) for v_ in (MX, MY, mz)]
+    gotm = c.attend(mcg, mmg, privm, mcp * 50.0 - 25.0, beta=1e3, share=float(MSLOT))
+    privb = []
+    for m in range(NI, NM):
+        privb += [c.on(mone[m], MX), c.on(mone[m], MY), c.on(mone[m], mz), c.on(mone[m], bvx), c.on(mone[m], bvy)]
+    gotb = c.attend([lcopy], [isball], privb, lcopy * 50.0 - 25.0, beta=1e3, share=float(max(NB_, 1))) if NB_ else []
+    gotb = [g * float(NB_) for g in gotb]
     L = {k: I(k) for k in ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop',
                            'lbot', 'lff', 'lbf', 'lw', 'ltr', 'lthing', 'llen')}
     dz = L['lff'] - L['lbf']; gap = L['ltop'] - L['lbot']
-    # an imp: one-sided, flagged blocking (players or monsters), too low an opening, or a dropoff / step over 24
+    # a monster: one-sided, flagged blocking (players or monsters), too low an opening, or a dropoff / step over 24
     wall = OR(1.0 - L['l2s'], L['lblk'], L['lbm'], gt(MHT - gap, EH), gt(c.relu(dz) + c.relu(-dz) - 24.0, EH))
-    blk = []
-    for m in range(NM):
-        ball = m >= NI; r_ = BR if ball else MR
-        lrm = L['lr'] * (r_ / ct.R)                           # half the box's extent across the line
-        mx, my, zm = got[NP * m], got[NP * m + 1], got[NP * m + 2]
-        steps = [(got[NP * m + 3], got[NP * m + 4])] if ball else [(MSPEED * a_, MSPEED * b_) for a_, b_ in DIRS]
+    # per slot its monster's radius and speed: constants of the group (a sum over the group one-hot: free)
+    mof = lambda g, j: g * MSLOT + j
+    cst = lambda j, f: sum((mcg[g] * float(f(thk.MOBJ[MT[mof(g, j)]])) for g in range(GM) if mof(g, j) < NI), lit(0.0))
+    lrs = lambda j: sum((c.on(mcg[g], L['lr'] * (thk.MOBJ[MT[mof(g, j)]]['radius'] / ct.R)) for g in range(GM)
+                         if mof(g, j) < NI), lit(0.0))          # half the box's extent across the line
+    blks, zts = [], []
+    for j in range(MSLOT):
+        r_, spd_, lrm = cst(j, lambda i: i['radius']), cst(j, lambda i: i['speed']), lrs(j)
+        mx, my, zm = gotm[3 * j], gotm[3 * j + 1], gotm[3 * j + 2]
+        # the 8 steps share their parts: the side of the line is the centre's plus a per-step offset (speed x the line's
+        # direction, per group a constant); the box edges take 5 offsets per axis (0, +-1, +-0.717 x speed); the
+        # opening and step rule do not depend on the step
+        sP0 = pmul(my - L['lay'], L['ldx']) - pmul(mx - L['lax'], L['ldy'])
+        sdx = sum((c.on(mcg[g], L['ldx'] * float(thk.MOBJ[MT[mof(g, j)]]['speed'])) for g in range(GM) if mof(g, j) < NI), lit(0.0))
+        sdy = sum((c.on(mcg[g], L['ldy'] * float(thk.MOBJ[MT[mof(g, j)]]['speed'])) for g in range(GM) if mof(g, j) < NI), lit(0.0))
+        hit = OR(wall, gt(L['lbot'] - zm - 24.0, EH))
+        tr_ = L['ltr'] + (r_ - ct.R)                               # a solid thing (PIT_CheckThing): its box and mine overlap
+        ex_, ey_ = {}, {}
+        for f_ in sorted({a_ for a_, _ in DIRS}):
+            qx = mx + spd_ * f_
+            ex_[f_] = (gt(qx + r_ - L['lx0']), gt(L['lx1'] - qx + r_), gt(tr_ - (qx - L['lax'])), gt(tr_ + (qx - L['lax'])))
+        for f_ in sorted({b_ for _, b_ in DIRS}):
+            qy = my + spd_ * f_
+            ey_[f_] = (gt(qy + r_ - L['ly0']), gt(L['ly1'] - qy + r_), gt(tr_ - (qy - L['lay'])), gt(tr_ + (qy - L['lay'])))
         row = []
-        for sx_, sy_ in steps:
-            qx, qy = mx + sx_, my + sy_
-            sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
-            bb = [gt(qx + r_ - L['lx0']), gt(L['lx1'] - qx + r_), gt(qy + r_ - L['ly0']), gt(L['ly1'] - qy + r_)]
-            tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
-            if ball:
-                hit = OR(1.0 - L['l2s'], gt(BH - gap, EH), gt(zm + BH - L['ltop'], EH), gt(L['lbot'] - zm - 24.0, EH))
-            else:
-                hit = OR(wall, gt(L['lbot'] - zm - 24.0, EH))
-            # a solid thing (PIT_CheckThing; Doom's things block at any height): the boxes overlap, strictly
-            tr_ = L['ltr'] + (r_ - ct.R)
-            thg = AND(L['lthing'], gt(tr_ - (qx - L['lax'])), gt(tr_ + (qx - L['lax'])), gt(tr_ - (qy - L['lay'])), gt(tr_ + (qy - L['lay'])))
+        for a_, b_ in DIRS:
+            sQ = sP0 + b_ * sdx - a_ * sdy
+            tch = AND(ex_[a_][0], ex_[a_][1], ey_[b_][0], ey_[b_][1], ge(sQ + lrm), gt(lrm - sQ), L['lw'])
+            thg = AND(L['lthing'], ex_[a_][2], ex_[a_][3], ey_[b_][2], ey_[b_][3])
             row.append(OR(AND(tch, hit), thg))
-        blk.append(row * 8 if ball else row)
-    # Doom's floorz for each imp where it stands (P_CheckPosition): the highest opening bottom of the two-sided lines
-    # its box touches; touching none, its centre's sector floor, which only changes when the centre crosses a line (and
-    # then the box touches that line). That floor is the centre-side floor of the nearest touched line (the way from
-    # the centre to it crosses no other line). Per imp, on the copies: does its box touch me, how far is its centre
-    # (keys for two max-reads below), and my floor on its centre's side.
-    zt2, zn, zside = [], [], []
-    for m in range(NI):
-        mx, my = got[NP * m], got[NP * m + 1]; lrm = L['lr'] * (MR / ct.R)
-        s0 = pmul(my - L['lay'], L['ldx']) - pmul(mx - L['lax'], L['ldy'])     # signed distance (>= 0: Doom's back)
-        bb = [gt(mx + MR - L['lx0']), gt(L['lx1'] - mx + MR), gt(my + MR - L['ly0']), gt(L['ly1'] - my + MR)]
-        t0 = AND(*bb, ge(s0 + lrm), gt(lrm - s0), L['lw'])
+        blks.append(row)
+        # Doom's floorz where it stands (P_CheckPosition): the highest opening bottom of the two-sided lines its box
+        # touches; touching none, its centre's sector floor, which only changes when the centre crosses a line (and then
+        # the box touches that line): the centre-side floor of the nearest touched line
+        s0 = sP0                                               # signed distance (>= 0: Doom's back); the box where it
+        t0 = AND(ex_[0.0][0], ex_[0.0][1], ey_[0.0][0], ey_[0.0][1], ge(s0 + lrm), gt(lrm - s0), L['lw'])   # stands
         tp = pmul(mx - L['lax'], L['ldx']) + pmul(my - L['lay'], L['ldy'])   # along the line from A
         ad = c.relu(s0) + c.relu(-s0) + c.relu(-tp) + c.relu(tp - L['llen'])   # ~ distance to the segment (not the line)
-        zt2.append(c.on(lcopy, AND(t0, L['l2s'])) * 2.0 + c.on(lcopy, c.sel(AND(t0, L['l2s']), L['lbot'] / 256.0)))
-        zn.append(c.on(lcopy, t0) * 2.0 - c.on(lcopy, c.sel(t0, ad / 64.0)))
-        zside.append(c.on(lcopy, c.sel(ge(s0), L['lbf'] - L['lff'])))
-    # sight (Doom's P_CheckSight, simplified): the segment from imp m's eye (z + 42) to the player's (z + 41) crosses
-    # this line, and the line is one-sided or closed, or its opening lies wholly above or below both eyes. Masked
-    # middles (grates) do not block sight. In units of 64 map units (the cross products stay small on every token).
+        zts.append((AND(t0, L['l2s']), t0, ad, ge(s0)))
+    blk = []
+    for m in range(NI):
+        g, j = gof(m), jof(m); blk.append([c.on(mcg[g], b_) for b_ in blks[j]])
+    for m in range(NI, NM):                                    # a fireball: Doom's missile line rule, its next position
+        o_ = NP * (m - NI); mx, my, zm = gotb[o_], gotb[o_ + 1], gotb[o_ + 2]
+        qx, qy = mx + gotb[o_ + 3], my + gotb[o_ + 4]; lrm = L['lr'] * (BR / ct.R)
+        sQ = pmul(qy - L['lay'], L['ldx']) - pmul(qx - L['lax'], L['ldy'])
+        bb = [gt(qx + BR - L['lx0']), gt(L['lx1'] - qx + BR), gt(qy + BR - L['ly0']), gt(L['ly1'] - qy + BR)]
+        tch = AND(*bb, ge(sQ + lrm), gt(lrm - sQ), L['lw'])
+        hit = OR(1.0 - L['l2s'], gt(BH - gap, EH), gt(zm + BH - L['ltop'], EH), gt(L['lbot'] - zm - 24.0, EH))
+        tr_ = L['ltr'] + (BR - ct.R)
+        thg = AND(L['lthing'], gt(tr_ - (qx - L['lax'])), gt(tr_ + (qx - L['lax'])), gt(tr_ - (qy - L['lay'])), gt(tr_ + (qy - L['lay'])))
+        blk.append([c.on(lcopy, OR(AND(tch, hit), thg))] * 8)
+    zt2, zn, zside = [], [], []
+    for m in range(NI):
+        g, j = gof(m), jof(m); t2_, t0, ad, sg_ = zts[j]
+        zt2.append(c.on(mcg[g], t2_) * 2.0 + c.on(mcg[g], c.sel(t2_, L['lbot'] / 256.0)))
+        zn.append(c.on(mcg[g], t0) * 2.0 - c.on(mcg[g], c.sel(t0, ad / 64.0)))
+        zside.append(c.on(mcg[g], c.sel(sg_, L['lbf'] - L['lff'])))
+    # sight (Doom's P_CheckSight, simplified): the segment from monster m's eye (z + 42) to the player's (z + 41)
+    # crosses this line, and the line is one-sided or closed, or its opening lies wholly above or below both eyes.
+    # Masked middles (grates) do not block sight. In units of 64 map units (the cross products stay small on every token).
     PX64, PY64, PZ = I('px') * (SC / 64.0), I('py') * (SC / 64.0), I('pz')
     ax64, ay64, bx64, by64 = L['lax'] / 64.0, L['lay'] / 64.0, I('lbx') / 64.0, I('lby') / 64.0
     side = lambda ox, oy, dx_, dy_, qx_, qy_: c.mul(dx_, qy_ - oy) - c.mul(dy_, qx_ - ox)   # > 0: q left of o + t d
     XOR = lambda a_, b_: OR(AND(a_, 1.0 - b_), AND(b_, 1.0 - a_))
-    sblk = []
-    for m in range(NI):
-        mx, my, zm = got[NP * m] / 64.0, got[NP * m + 1] / 64.0, got[NP * m + 2]
-        sM = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my)); sP = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64))
+    sbs = []
+    sP = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64))   # the player's side of the line (every slot's)
+    for j in range(MSLOT):
+        mx, my, zm = gotm[3 * j] / 64.0, gotm[3 * j + 1] / 64.0, gotm[3 * j + 2]
+        sM = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my))
         sA = gt(side(mx, my, PX64 - mx, PY64 - my, ax64, ay64)); sB = gt(side(mx, my, PX64 - mx, PY64 - my, bx64, by64))
         eM, eP = zm + 42.0, PZ + 41.0
         lo_e = eM - c.relu(eM - eP); hi_e = eM + c.relu(eP - eM)
         shut = OR(1.0 - L['l2s'], gt(-gap, EH), gt(lo_e - L['ltop'], EH), gt(L['lbot'] - hi_e, EH))
-        sblk.append(AND(XOR(sM, sP), XOR(sA, sB), shut, L['lw']))
+        sbs.append(AND(XOR(sM, sP), XOR(sA, sB), shut, L['lw']))
+    sblk = [c.on(mcg[gof(m)], sbs[jof(m)]) for m in range(NI)]
     # ---- one decision token per mover: its own state by id; which of its 8 moves some line copy blocks: one read
     # over the copies that block any of them (they score 2, the token's own key 1) averages their 8 bits, so a bit is
     # non-zero exactly when some copy blocks that move; and whether some copy blocks its sight
     isdec = sum(mdq[1:], mdq[0]); isbd = I('isbdec')
     own = c.attend(mdq, mone, [MX, MY, mca, msa, bvx, bvy, M['chase'], I('mdir'), M['st'], M['tics'], I('mhp'), I('mcnt'),
-                               M['troop'], M['face'], M['melee'], M['ux'], M['uy'], M['fly'], mz], isdec * 50.0 - 25.0, beta=1e3)
-    (oX, oY, omca, omsa, obvx, obvy, ochase, odir, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy, ofly, oz) = own
+                               M['troop'], M['face'], M['melee'], M['ux'], M['uy'], M['fly'], mz, M['pos'], M['spos'],
+                               M['sarg'], M['atk']], isdec * 50.0 - 25.0, beta=1e3)
+    (oX, oY, omca, omsa, obvx, obvy, ochase, odir, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy, ofly, oz,
+     opos, ospos, osarg, oatk) = own
     # floorz (see above): the highest touched opening bottom (keys 2 + bot / 256: the max wins; my own key 1: nothing
     # touched), and the nearest touched line's centre-side floor (keys 2 - distance / 32)
     imq = mdq[:NI]; isid = sum(imq[1:], imq[0])
-    zb = c.attend(imq, [zt2[m] + imq[m] for m in range(NI)], [c.on(lcopy, L['lbot']), lcopy], isid * 50.0 - 25.0, beta=1e5)
-    zc = c.attend(imq, [zn[m] + imq[m] for m in range(NI)], [c.on(lcopy, L['lff']), lcopy] + zside, isid * 50.0 - 25.0, beta=1e5)
+    zb = c.attend(imq, [zt2[m] + imq[m] for m in range(NI)], [c.on(mcp, L['lbot']), mcp], isid * 50.0 - 25.0, beta=1e5)
+    zc = c.attend(imq, [zn[m] + imq[m] for m in range(NI)], [c.on(mcp, L['lff']), mcp] + zside, isid * 50.0 - 25.0, beta=1e5)
     t2, tany = c.cstep(zb[1] - 0.5, S=100), c.cstep(zc[1] - 0.5, S=100)
     ocf = c.attend(mdq, mone, [I('mcf')], isdec * 50.0 - 25.0, beta=1e3)[0]
     ncf = ocf + c.sel(tany, zc[0] + sum((c.on(imq[m], zc[2 + m]) for m in range(NI)), lit(0.0)) - ocf)
@@ -893,20 +949,22 @@ def monster_stage(c, mfloor):
     iblk = [lit(0.0)] * 8
     for j in range(NI):
         dxj, dyj = ipos[3 * j] - oX, ipos[3 * j + 1] - oY
-        near = AND(c.cstep(56.0 - c.relu(dxj) - c.relu(-dxj), S=100), c.cstep(56.0 - c.relu(dyj) - c.relu(-dyj), S=100),
+        reach = RAD + SPD + float(thk.MOBJ[MT[j]]['radius'] + thk.MOBJ[MT[j]]['speed'])   # (two imps: 56)
+        near = AND(c.cstep(reach - c.relu(dxj) - c.relu(-dxj), S=100), c.cstep(reach - c.relu(dyj) - c.relu(-dyj), S=100),
                    c.cstep(ipos[3 * j + 2] - 0.5, S=100), 1.0 - mdq[j])
         for k, (a_, b_) in enumerate(DIRS):
             iblk[k] = iblk[k] + AND(near, c.cstep(a_ * dxj + b_ * dyj - 0.5, S=100))
-    anyb = [OR(*blk[m]) if m < NI else blk[m][0] for m in range(NM)]
-    key = [c.on(lcopy, anyb[m]) * 2.0 + mdq[m] for m in range(NM)]
-    bits = c.attend(mdq, key, [c.on(lcopy, blk[m][k]) for m in range(NM) for k in range(8)], isdec * 50.0 - 25.0,
-                    beta=1e3, keyon=[lcopy] + mdq)
+    anyb = [c.on(mcg[gof(m)], OR(*blks[jof(m)])) if m < NI else blk[m][0] for m in range(NM)]   # (exact 0 elsewhere)
+    key = [anyb[m] * 2.0 + mdq[m] for m in range(NM)]
+    bits = c.attend(mdq, key, [blk[m][k] for m in range(NM) for k in range(8)], isdec * 50.0 - 25.0,
+                    beta=1e3, keyon=[lcopy, mcp] + mdq)
     free = [1.0 - c.cstep(sum((c.on(mdq[m], bits[8 * m + k]) for m in range(NM)), lit(0.0)) - 0.01, S=1e3) for k in range(8)]
-    key = [c.on(lcopy, sblk[m]) * 2.0 + mdq[m] if m < NI else mdq[m] for m in range(NM)]
-    see = 1.0 - c.cstep(c.attend(mdq, key, [lcopy], isdec * 50.0 - 25.0, beta=1e3, keyon=[lcopy] + mdq)[0] - 0.5, S=100)
+    key = [sblk[m] * 2.0 + mdq[m] if m < NI else mdq[m] for m in range(NM)]
+    see = 1.0 - c.cstep(c.attend(mdq, key, [mcp], isdec * 50.0 - 25.0, beta=1e3, keyon=[mcp] + mdq)[0] - 0.5, S=100)
     prnd = I('prnd'); mi = sum((mdq[m] * float(m) for m in range(1, NM)), lit(0.0))   # which mover
     wrap = lambda r: r - 256.0 * c.cstep(r - 255.5, S=100)
-    roll = lambda off, f: thk.read(c, 'rnd', wrap(prnd + off + mi), isdec, [f])[f]
+    RL_ = thk.read(c, 'rnds', wrap(prnd + mi), isdec)       # every draw this token makes, in one read (thinker.ROLLS)
+    roll = lambda off, f: RL_[f'{f}_{int(off)}']
     PX, PY = I('px') * SC, I('py') * SC
     PALIVE = c.cstep(I('hp') - 0.5, S=100)                     # the player is solid and a target while alive
     # ======== an imp: Doom's A_Chase walk. It keeps its direction (movedir) while its movecount lasts and the step is
@@ -918,8 +976,8 @@ def monster_stage(c, mfloor):
     dxp, dyp = PX - oX, PY - oY
     lfree0 = free[0]                                           # (a fireball: only lines stop it; the player it hits)
     for k, (a_, b_) in enumerate(DIRS):                        # not into the player
-        qx, qy = oX + MSPEED * a_ - PX, oY + MSPEED * b_ - PY
-        bump = AND(c.cstep(MR + ct.R - c.relu(qx) - c.relu(-qx), S=100), c.cstep(MR + ct.R - c.relu(qy) - c.relu(-qy), S=100), PALIVE)
+        qx, qy = oX + SPD * a_ - PX, oY + SPD * b_ - PY
+        bump = AND(c.cstep(RAD + ct.R - c.relu(qx) - c.relu(-qx), S=100), c.cstep(RAD + ct.R - c.relu(qy) - c.relu(-qy), S=100), PALIVE)
         free[k] = AND(free[k], 1.0 - bump, 1.0 - c.cstep(iblk[k] - 0.5, S=100))
     oh = lambda d: [is_(d, float(k)) for k in range(8)]       # a direction (0..7; 8: none) as 8 flags
     free_at = lambda f_: sum((c.sel(f_[k], free[k]) for k in range(8)), lit(0.0))
@@ -947,13 +1005,13 @@ def monster_stage(c, mfloor):
     new = AND(ochase, 1.0 - keep)
     dh = [c.sel(keep, odh[k]) + c.sel(new, ndh[k]) for k in range(8)]    # the direction it steps in (flags)
     moved = c.cstep(sum(dh, lit(0.0)) - 0.5, S=100)
-    nx = oX + sum((c.sel(dh[k], MSPEED * a_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
-    ny = oY + sum((c.sel(dh[k], MSPEED * b_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    nx = oX + sum((c.sel(dh[k], SPD * a_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
+    ny = oY + sum((c.sel(dh[k], SPD * b_) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
     ndir = odir + c.sel(new, sum((ndh[k] * float(k) for k in range(8)), lit(0.0)) + 8.0 * (1.0 - found) - odir)
     nmcnt = omcnt + c.sel(keep, lit(-1.0)) + c.sel(new, c.sel(found, roll(120.0, 'v15')) - omcnt)
     # after an attack (MF_JUSTATTACKED) Doom's next A_Chase picks a new direction, which draws a new movecount: so it
     # walks a while before it may attack again (else, movecount 0, it would attack at every chase)
-    nmcnt = nmcnt + c.sel(otroop, roll(140.0, 'v15') - nmcnt); ndir = ndir + c.sel(otroop, 8.0 - ndir)
+    nmcnt = nmcnt + c.sel(oatk, roll(140.0, 'v15') - nmcnt); ndir = ndir + c.sel(oatk, 8.0 - ndir)
     # face the way it steps (Doom turns 45 degrees a step towards movedir); while attacking (A_FaceTarget,
     # A_TroopAttack) face the player exactly
     fx = sum((c.sel(dh[k], a_ / np.hypot(a_, b_)) for k, (a_, b_) in enumerate(DIRS)), lit(0.0))
@@ -969,13 +1027,26 @@ def monster_stage(c, mfloor):
     hurt = AND(alive, c.cstep(dsum - 0.5, S=100))
     nhp = ohp - c.sel(alive, dsum)
     dies = AND(alive, c.cstep(0.5 - nhp, S=100))
-    info = thk.MOBJ[3001]
-    pain = AND(hurt, 1.0 - dies, c.cstep(info['painchance'] - 0.5 - roll(1.0, 'v'), S=100))
-    ist = ost + c.sel(dies, thk.SID[info['death']] - ost) + c.sel(pain, thk.SID[info['pain']] - ost)
+    pain = AND(hurt, 1.0 - dies, c.cstep(dq(lambda i: i['painchance']) - 0.5 - roll(1.0, 'v'), S=100))
+    ist = ost + c.sel(dies, dq(lambda i: thk.SID[i['death']]) - ost) + c.sel(pain, dq(lambda i: thk.SID[i['pain']]) - ost)
     itics = otics + c.sel(dies + pain, -otics)
     # A_TroopAttack: in melee range a scratch, (P_Random() % 8 + 1) * 3, else the fireball (thrown below)
     scratch = AND(otroop, omelee, alive); throw = AND(otroop, 1.0 - omelee, alive)
     dmg = (roll(40.0, 'v8') + 1.0) * 3.0
+    # A_SargAttack: in melee range a bite, (P_Random() % 10 + 1) * 4
+    bite = AND(osarg, omelee, alive); dbite = (roll(30.0, 'v10') + 1.0) * 4.0
+    # A_PosAttack (one bullet), A_SPosAttack (three pellets): each along the aim turned by (P_Random() - P_Random()) << 20
+    # (BAM: 360 / 4096 degrees a unit), damage (P_Random() % 5 + 1) * 3. It hits the player when the monster sees it
+    # (P_AimLineAttack found it) and the bullet passes within its radius (16): |spread| * distance * 2 pi / 4096 < 16
+    # (small angles: within 2.5% at the widest spread, 22 degrees, where only point blank hits)
+    hdx, hdy = PX - oX, PY - oY; hax, hay = c.relu(hdx) + c.relu(-hdx), c.relu(hdy) + c.relu(-hdy)
+    hdist = hax + hay - 0.5 * (hax - c.relu(hax - hay))
+    hits, dhit = [], lit(0.0)
+    for j, (o1, o2, o3) in enumerate(((50.0, 70.0, 90.0), (160.0, 180.0, 200.0), (210.0, 230.0, 250.0))):
+        sp_ = roll(o1, 'v') - roll(o2, 'v'); asp = c.relu(sp_) + c.relu(-sp_)
+        on_ = c.cstep(opos + ospos - 0.5, S=100) if j == 0 else ospos
+        h_ = AND(on_, alive, see, PALIVE, c.cstep(16.0 * 4096.0 / (2.0 * np.pi) / 1000.0 - c.mul(asp, hdist) / 1000.0, S=100))
+        hits.append(h_); dhit = dhit + c.sel(h_, (roll(o3, 'v5') + 1.0) * 3.0)
     # ======== a fireball: its owner's throw (P_SpawnMissile: at the imp, 32 up, half a step out), else its flight
     mob = [I('mob%d' % m) for m in range(NI)]
     sp = c.attend(mob, mdq[:NI], [throw, oX + 5.0 * oux, oY + 5.0 * ouy, oz + 32.0, oux, ouy], isbd * 50.0 - 25.0, beta=1e3)
@@ -1006,8 +1077,10 @@ def monster_stage(c, mfloor):
     c.output('dbg_dsum', dsum)
     # what hurts the player this tic (summed on the player's last token): a scratch or a fireball's hit, from where
     c.kill = dict(take=c.on(isdec, c.on(1.0 - isbd, dies)), src=isdec)   # (an imp's death this tic: the kill count)
-    hitp = pick(phit, scratch)
-    c.pdmg = dict(hit=c.on(isdec, hitp), dmg=c.on(isdec, c.sel(hitp, dmg)), dx=c.on(isdec, c.sel(hitp, oX - PX)),
+    mhit = c.cstep(scratch + bite + sum(hits, lit(0.0)) - 0.5, S=100)
+    hitp = pick(phit, mhit)
+    dall = pick(dmg, c.sel(scratch, dmg) + c.sel(bite, dbite) + dhit)
+    c.pdmg = dict(hit=c.on(isdec, hitp), dmg=c.on(isdec, c.sel(hitp, dall)), dx=c.on(isdec, c.sel(hitp, oX - PX)),
                   dy=c.on(isdec, c.sel(hitp, oY - PY)), src=isdec)
 
 
@@ -1547,6 +1620,11 @@ def spr_base():
     return out
 
 
+def mover_types():
+    """Per mover (monster_stage's order: the sprite order) its type: a MOBJ key, thinker.BALL for a fireball slot."""
+    return [o['mon'] for o in tex_data()[3] if 'mon' in o]
+
+
 def nmovers(kind=None):
     """Movers: the monsters (kind 'imp') and their fireball slots (kind 'ball'), in sprite order."""
     spr = tex_data()[3]
@@ -1617,7 +1695,8 @@ def layout(c):
     o['spans'] = o['cols'] + W; o['pix'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
-        o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
+        o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['mcop'] = o['copies'] + NW
+        o['qb'] = o['mcop'] + (NW * -(-nmovers('imp') // MSLOT) if 'mcp' in c.inputs else 0); o['final'] = o['qb'] + ct.NB
         o['n'] = o['final'] + 1
         if 'isshot' in c.inputs:                              # the shot (after the pixels: it reads the crosshair's)
             o['shot'] = o['n']; o['n'] += 1
@@ -1707,7 +1786,7 @@ def prefix_inputs(c):
 # file this run loaded, the resolution, the settings and the sprites' positions; any change rebuilds. In .cache/.
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
 DBGCOL = os.environ.get('DBGCOL', '0') != '0'
-ENVS = ('DBGCOL', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
+ENVS = ('DBGCOL', 'MSLOT', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -1864,9 +1943,11 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             base = spr_base(); vals['msb'][mr] = [base[o['mon']] for o in spr if 'mon' in o]   # its sprite table rows
             # Doom's spawn: the spawn state, its tics drawn 1..10 (P_SpawnMapThing); here a fixed stagger. A fireball
             # slot starts empty (no picture, forever)
-            vals['mst'][mr[imp]] = thk.SID[thk.MOBJ[3001]['spawn']]; vals['mtics'][mr[imp]] = 1 + (np.arange(NI_) * 3) % 10
+            MT_ = [o['mon'] for o in spr if 'mon' in o and o['mon'] != thk.BALL]
+            vals['mst'][mr[imp]] = [thk.SID[thk.MOBJ[t_]['spawn']] for t_ in MT_]; vals['mtics'][mr[imp]] = 1 + (np.arange(NI_) * 3) % 10
+            if 'mdeaf' in vals: vals['mdeaf'][mr[imp]] = [o.get('deaf', 0.0) for o in spr if 'mon' in o and o['mon'] != thk.BALL]
             vals['mst'][mr[ball]] = thk.SID[thk.MOBJ[thk.BALL]['spawn']]; vals['mtics'][mr[ball]] = -1.0
-            if 'mhp' in vals: vals['mhp'][mr[imp]] = thk.MOBJ[3001]['health']
+            if 'mhp' in vals: vals['mhp'][mr[imp]] = [thk.MOBJ[t_]['health'] for t_ in MT_]
             if 'mcf' in vals:                                    # an imp stands on its spawn sector's floor
                 fz = np.array([mp['S'][o['sec']]['f'] for o in spr if 'mon' in o], float)   # (by its sector: tests move imps)
                 vals['mcf'][mr[imp]] = fz[imp]; vals['mz'][mr[imp]] = fz[imp]
@@ -2005,6 +2086,12 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             if k in vals: vals[k][w0:w0 + NW] = val; vals[k][cp] = val            # (heights come from the sectors)
         vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
         if tex: put_sec(cp, secs, secs2)
+        if 'mcp' in vals:                                     # the monsters' copies of the lines (monster_stage)
+            for g in range((lay['qb'] - lay['mcop']) // NW):
+                mc = slice(lay['mcop'] + g * NW, lay['mcop'] + (g + 1) * NW)
+                for k, val in _lines["v"].items():
+                    if k in vals: vals[k][mc] = val
+                vals['mcp'][mc] = 1.0; vals['mcg%d' % g][mc] = 1.0; put_sec(mc, secs, secs2)
         if 'issd' in vals:                                    # world state: doors and lifts (world_stage)
             W_ = world_data(); cpl = slice(lay['copies'], lay['copies'] + NL)
             for k, a_ in W_['line'].items(): vals[k][cpl] = a_

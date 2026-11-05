@@ -62,6 +62,7 @@ MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SA
 # now: every frame and rotation of one type is ~45 textures.
 BALL = -1                                       # the imp's fireball: a pseudo type (one slot per imp), as thinker.BALL
 MONTYPES = {3001: ('TROO', 'ABCDEFGHIJKLM'),    # frames with images (the imp's gib frames N-U: later)
+            3004: ('POSS', 'ABCDEFGHIJKL'), 9: ('SPOS', 'ABCDEFGHIJKL'), 3002: ('SARG', 'ABCDEFGHIJKLMN'),   # (no gibs yet)
             BALL: ('BAL1', 'ABCDE')}
 GUN = ('PISG', 'ABC', 'PISFA0')                   # the weapon: sprite, its frames, the muzzle flash
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
@@ -361,7 +362,7 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
         f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 0.0, tid(sec['ft'], 'flat'), tid(sec['ct'], 'flat'),
               sm(sec['light'] >> 4), 0.0, 0.0, sec['f'] / 4096.0, sec['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         spr.append(dict(x=x, y=y, t=t, aoff=0.0, boff=0.0, f=sec['f'], c=sec['c'], fields=f_, dep=dep, sec=sid,
-                        mon=t, ang=float(a_)))
+                        mon=t, ang=float(a_), deaf=float(bool(fl & 8))))   # (MTF_AMBUSH: wakes by sight only)
     # each imp's fireball slot, after all the monsters (in the same order): fullbright, its height its own (mz)
     for o in [o for o in spr if o.get('mon') == 3001]:
         dep = {k: 0.0 for k in DEP}

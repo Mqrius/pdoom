@@ -20,7 +20,8 @@ lay = af.layout(c); npix = af.HT * af.W
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
 ch = lambda k: c.inputs[k]
 mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); NM = len(mrows)
-row, brow = int(mrows[0]), int(mrows[af.nmovers('imp')])
+row = int(mrows[sum('mon' in o for o in spr[:i])])   # (the imp's mover row)
+brow = int(mrows[af.nmovers('imp') + [o.get('mon') for o in spr if 'mon' in o and o['mon'] != th.BALL][:sum('mon' in o for o in spr[:i]) + 1].count(3001) - 1])   # its fireball slot
 x[row, ch('mst')], x[row, ch('mtics')] = th.SID['TROO_RUN1'], 0.0          # this imp is awake
 fb = af.Feedback(c, x, 4)
 LOG = ['dbg_pdmg']

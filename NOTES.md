@@ -1345,6 +1345,42 @@ Order agreed with the owner: pickups and keys, then dying and the exit, then the
 - A full-res DBGCOL compile/plan crashed the owner's PC (PSU power spikes, 2026-11-05; a new PSU is coming): keep GPU
   runs small until then.
 
+### The other E1M1 monsters: zombiemen, shotgun guys, demons (2026-11-05, gameplay step 3)
+- All 29 of E1M1's monsters at skill 3 now spawn (10 imps, 10 shotgun guys, 4 zombiemen, 5 demons); their state
+  rows are Doom's (thinker.STATES: POSS, SPOS, SARG; MOBJ: health, painchance, radius 30 for the demon, speed 10).
+  Sprites: texdata.MONTYPES (452 textures now; the high id digit grows with them).
+- **Per-type constants for free:** a mover's type is known at compile time (`mover_types()`), so its speed, radius,
+  pain chance and state rows are sums of its one-hot (`mone#` on mover tokens, `mdq#` on decision tokens): linear,
+  no units. The thinker's jump targets take expressions.
+- **Doom's A_Chase attack choice** for every type: a melee attack whenever in range and in sight (no movecount
+  wait: the imp used to wait for it); else with the movecount out, in sight and P_Random() >= min(200, distance - 64,
+  128 more for a type without melee, P_CheckMissileRange). Ambush monsters (MTF_AMBUSH, `mdeaf`) wake on sound
+  only with sight.
+- **Attacks:** A_PosAttack (one bullet) and A_SPosAttack (three pellets): spread (P_Random() - P_Random()) << 20, a
+  hit when the monster sees the player and |spread| x distance x 2pi/4096 < 16 (the bullet passes within the
+  player's radius; small-angle, within 2.5% at the widest spread), damage (P_Random() % 5 + 1) * 3 each;
+  A_SargAttack: in melee range (P_Random() % 10 + 1) * 4. Bullets do not hit other monsters (no infighting yet).
+- **Channels: monsters' own line copies.** Testing every mover's 8 steps, sight and floorz on every line copy made
+  the channels grow ~265 per monster (12,543 -> 17,573: over the 16,384 cliff, 32,768 wide). Now the monsters run on
+  their own copies of the lines (`mcp`, after the ordinary copies) in groups of `MSLOT` (10): each group's copies
+  read their monsters into 10 slots (positions x group size: the read averages) and test those; each slot's radius
+  and speed are constants of the group one-hot (`mcg#`); a decision token reads its group's copies with the same
+  keys as before. Fireballs stay on the ordinary copies. 13,257 channels; the work per copy is 10 monsters, the
+  copies 3x more (4,182 tokens).
+- Tests: `monster_test.py` (a zombieman, a shotgun guy and a demon awake in the start room, the rest dead: every tic
+  each one's next row and the player's damage vs Doom's rules with the same draws: all 160 tics, 11 attacks);
+  imp_phase (29 monsters, 1,668 moves: no wall, line, opening, thing, monster or floor violations; per-type radius
+  now); the imp tests pick the imp (mover order changed) and use its mover index for the draws.
+- **Cost: full res 48 -> 61 ms** (it was 65: the decision tokens' 16 random draws now come from one read of
+  `rnds`, a table whose row i holds every draw at i + offset, thinker.ROLLS: one head instead of 16, and offsets past
+  255 wrap exactly; the 8 steps share their parts: the line side is the centre's plus a per-step constant offset, the
+  box edges take 5 offsets per axis, the opening rule and the floorz box are computed once; the player's side of each
+  line once for every slot's sight). What is left scales with monsters x lines (every monster's steps and sight
+  against every line, ~45M MLP token-units in layers 1-6). Ideas: test only lines near each monster (needs a spatial
+  index the plan can use), or let sleeping monsters skip the step tests.
+- Not done: drops (zombieman: a clip; shotgun guy: the shotgun: with the weapons), gibs (X death frames), monsters
+  hurting monsters (infighting), the reaction time (Doom: 8 tics before a first missile).
+
 ### Next jobs the owner suggested (2026-11-05)
 - **Native Doom texture sizes (done, above)** instead of everything resampled to 128x128: a visual improvement (no resampling blur
   or squash) and fewer texture tokens (most Doom textures are 64 wide; flats 64x64).

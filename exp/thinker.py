@@ -16,7 +16,7 @@ from compiler import lit, E
 # ---- Doom's state table (info.c), the rows for what we have. (name, frame letter index, tics, action, next)
 # tics -1: forever (the corpse). Frames: A = 0.
 ACTIONS = ['none', 'look', 'chase', 'facetarget', 'troopattack', 'pain', 'scream', 'fall', 'xscream',
-           'weaponready', 'firepistol', 'refire', 'light1']
+           'weaponready', 'firepistol', 'refire', 'light1', 'posattack', 'sposattack', 'sargattack']
 STATES = [
     ('PISTOL', 0, 1, 'weaponready', 'PISTOL'), ('PISTOL1', 0, 4, 'none', 'PISTOL2'),
     ('PISTOL2', 1, 6, 'firepistol', 'PISTOL3'), ('PISTOL3', 2, 4, 'none', 'PISTOL4'),
@@ -41,12 +41,54 @@ STATES = [
     ('BAL1', 0, 4, 'none', 'BAL2'), ('BAL2', 1, 4, 'none', 'BAL1'),
     ('BAL1X1', 2, 6, 'none', 'BAL1X2'), ('BAL1X2', 3, 6, 'none', 'BAL1X3'), ('BAL1X3', 4, 6, 'none', 'BALNULL'),
     ('BALNULL', 5, -1, 'none', 'BALNULL'),
+    # the zombieman (MT_POSSESSED): one bullet; the shotgun guy (MT_SHOTGUY): three pellets; the demon (MT_SERGEANT): a
+    # bite (info.c; their gib frames: later)
+    ('POSS_STND', 0, 10, 'look', 'POSS_STND2'), ('POSS_STND2', 1, 10, 'look', 'POSS_STND'),
+    ('POSS_RUN1', 0, 4, 'chase', 'POSS_RUN2'), ('POSS_RUN2', 0, 4, 'chase', 'POSS_RUN3'),
+    ('POSS_RUN3', 1, 4, 'chase', 'POSS_RUN4'), ('POSS_RUN4', 1, 4, 'chase', 'POSS_RUN5'),
+    ('POSS_RUN5', 2, 4, 'chase', 'POSS_RUN6'), ('POSS_RUN6', 2, 4, 'chase', 'POSS_RUN7'),
+    ('POSS_RUN7', 3, 4, 'chase', 'POSS_RUN8'), ('POSS_RUN8', 3, 4, 'chase', 'POSS_RUN1'),
+    ('POSS_ATK1', 4, 10, 'facetarget', 'POSS_ATK2'), ('POSS_ATK2', 5, 8, 'posattack', 'POSS_ATK3'),
+    ('POSS_ATK3', 4, 8, 'none', 'POSS_RUN1'),
+    ('POSS_PAIN', 6, 3, 'none', 'POSS_PAIN2'), ('POSS_PAIN2', 6, 3, 'pain', 'POSS_RUN1'),
+    ('POSS_DIE1', 7, 5, 'none', 'POSS_DIE2'), ('POSS_DIE2', 8, 5, 'scream', 'POSS_DIE3'),
+    ('POSS_DIE3', 9, 5, 'fall', 'POSS_DIE4'), ('POSS_DIE4', 10, 5, 'none', 'POSS_DIE5'),
+    ('POSS_DIE5', 11, -1, 'none', 'POSS_DIE5'),
+    ('SPOS_STND', 0, 10, 'look', 'SPOS_STND2'), ('SPOS_STND2', 1, 10, 'look', 'SPOS_STND'),
+    ('SPOS_RUN1', 0, 3, 'chase', 'SPOS_RUN2'), ('SPOS_RUN2', 0, 3, 'chase', 'SPOS_RUN3'),
+    ('SPOS_RUN3', 1, 3, 'chase', 'SPOS_RUN4'), ('SPOS_RUN4', 1, 3, 'chase', 'SPOS_RUN5'),
+    ('SPOS_RUN5', 2, 3, 'chase', 'SPOS_RUN6'), ('SPOS_RUN6', 2, 3, 'chase', 'SPOS_RUN7'),
+    ('SPOS_RUN7', 3, 3, 'chase', 'SPOS_RUN8'), ('SPOS_RUN8', 3, 3, 'chase', 'SPOS_RUN1'),
+    ('SPOS_ATK1', 4, 10, 'facetarget', 'SPOS_ATK2'), ('SPOS_ATK2', 5, 10, 'sposattack', 'SPOS_ATK3'),
+    ('SPOS_ATK3', 4, 10, 'none', 'SPOS_RUN1'),
+    ('SPOS_PAIN', 6, 3, 'none', 'SPOS_PAIN2'), ('SPOS_PAIN2', 6, 3, 'pain', 'SPOS_RUN1'),
+    ('SPOS_DIE1', 7, 5, 'none', 'SPOS_DIE2'), ('SPOS_DIE2', 8, 5, 'scream', 'SPOS_DIE3'),
+    ('SPOS_DIE3', 9, 5, 'fall', 'SPOS_DIE4'), ('SPOS_DIE4', 10, 5, 'none', 'SPOS_DIE5'),
+    ('SPOS_DIE5', 11, -1, 'none', 'SPOS_DIE5'),
+    ('SARG_STND', 0, 10, 'look', 'SARG_STND2'), ('SARG_STND2', 1, 10, 'look', 'SARG_STND'),
+    ('SARG_RUN1', 0, 2, 'chase', 'SARG_RUN2'), ('SARG_RUN2', 0, 2, 'chase', 'SARG_RUN3'),
+    ('SARG_RUN3', 1, 2, 'chase', 'SARG_RUN4'), ('SARG_RUN4', 1, 2, 'chase', 'SARG_RUN5'),
+    ('SARG_RUN5', 2, 2, 'chase', 'SARG_RUN6'), ('SARG_RUN6', 2, 2, 'chase', 'SARG_RUN7'),
+    ('SARG_RUN7', 3, 2, 'chase', 'SARG_RUN8'), ('SARG_RUN8', 3, 2, 'chase', 'SARG_RUN1'),
+    ('SARG_ATK1', 4, 8, 'facetarget', 'SARG_ATK2'), ('SARG_ATK2', 5, 8, 'facetarget', 'SARG_ATK3'),
+    ('SARG_ATK3', 6, 8, 'sargattack', 'SARG_RUN1'),
+    ('SARG_PAIN', 7, 2, 'none', 'SARG_PAIN2'), ('SARG_PAIN2', 7, 2, 'pain', 'SARG_RUN1'),
+    ('SARG_DIE1', 8, 8, 'none', 'SARG_DIE2'), ('SARG_DIE2', 9, 8, 'scream', 'SARG_DIE3'),
+    ('SARG_DIE3', 10, 4, 'none', 'SARG_DIE4'), ('SARG_DIE4', 11, 4, 'fall', 'SARG_DIE5'),
+    ('SARG_DIE5', 12, 4, 'none', 'SARG_DIE6'), ('SARG_DIE6', 13, -1, 'none', 'SARG_DIE6'),
 ]
 SID = {s[0]: i for i, s in enumerate(STATES)}
 # per thing type (mobjinfo). BALL: the imp's fireball (a pseudo type: one per imp, its own slot)
 BALL = -1
+# melee / missile: the attack rows A_Chase may enter (None: the type has no such attack). Every type here is 56 tall.
 MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='TROO_DIE1', xdeath='TROO_XDIE1',
-                   missile='TROO_ATK1', health=60, painchance=200, radius=20.0, height=56.0, speed=8.0),
+                   melee='TROO_ATK1', missile='TROO_ATK1', health=60, painchance=200, radius=20.0, height=56.0, speed=8.0),
+        3004: dict(spawn='POSS_STND', see='POSS_RUN1', pain='POSS_PAIN', death='POSS_DIE1', melee=None,
+                   missile='POSS_ATK1', health=20, painchance=200, radius=20.0, height=56.0, speed=8.0),
+        9: dict(spawn='SPOS_STND', see='SPOS_RUN1', pain='SPOS_PAIN', death='SPOS_DIE1', melee=None,
+                missile='SPOS_ATK1', health=30, painchance=170, radius=20.0, height=56.0, speed=8.0),
+        3002: dict(spawn='SARG_STND', see='SARG_RUN1', pain='SARG_PAIN', death='SARG_DIE1', melee='SARG_ATK1',
+                   missile=None, health=150, painchance=180, radius=30.0, height=56.0, speed=10.0),
         BALL: dict(spawn='BALNULL', fly='BAL1', death='BAL1X1', radius=6.0, height=8.0, speed=10.0)}
 RNDTABLE = [                                        # Doom's random numbers (m_random.c), drawn per thing and tic
     0, 8, 109, 220, 222, 241, 149, 107, 75, 248, 254, 140, 16, 66, 74, 21,
@@ -78,10 +120,22 @@ def _state_rows():
 
 def _rnd_rows():
     r = np.array(RNDTABLE, float)
-    return dict(v=r, v2=r % 2, v3=r % 3, v8=r % 8, v15=r % 16)  # (v3: the pistol's damage; v8: the imp's; v15: movecount)
+    return dict(v=r, v2=r % 2, v3=r % 3, v5=r % 5, v8=r % 8, v10=r % 10, v15=r % 16)   # (v3: the pistol's damage; v5:
+    # the zombies' bullets; v8: the imp's scratch; v10: the demon's bite; v15: movecount)
 
 
-TABLES = {'st': _state_rows, 'rnd': _rnd_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
+# the decision tokens' draws (attn_full.monster_stage): (offset, field) pairs, read in one go from 'rnds', whose row i
+# holds every draw at i + offset (one head instead of one per draw; offsets past 255 wrap exactly)
+ROLLS = [(1, 'v'), (30, 'v10'), (40, 'v8'), (50, 'v'), (60, 'v'), (70, 'v'), (80, 'v2'), (90, 'v5'), (120, 'v15'),
+         (140, 'v15'), (160, 'v'), (180, 'v'), (200, 'v5'), (210, 'v'), (230, 'v'), (250, 'v5')]
+
+
+def _rnds_rows():
+    base = _rnd_rows(); i = np.arange(256)
+    return {f'{f}_{off}': base[f][(i + off) % 256] for off, f in ROLLS}
+
+
+TABLES = {'st': _state_rows, 'rnd': _rnd_rows, 'rnds': _rnds_rows}       # name -> fields per row (row number = index); attn_full adds 'spr'
 QC = 100.0                                           # a constant query part keeps |q| steady (as the period tokens)
 
 

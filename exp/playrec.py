@@ -75,9 +75,9 @@ class Recorder:
                f'sh {P.get("sh", 0):2.0f} keys {"".join(k_ for k_, n_ in (("B", "kb"), ("Y", "ky"), ("R", "kr")) if P.get(n_, 0) > 0.5) or "-":3s} {btn:5s}']
         for i, row in enumerate(m):
             M = dict(zip(s.names['movers'], row)); st = th.STATES[int(round(M['mst']))][0]
-            if i < s.NI and st.startswith('TROO_STND'): continue          # asleep: nothing to say
+            if i < s.NI and '_STND' in st: continue                       # asleep: nothing to say
             if i >= s.NI and st == 'BALNULL': continue                    # an empty fireball slot
-            who = f'imp{i}' if i < s.NI else f'ball{i - s.NI}'
+            who = f'{st[:4].lower()}{i}' if i < s.NI else f'ball{i - s.NI}'
             out.append(f'{who} {st} ({M["ax"] * SC:.0f},{M["ay"] * SC:.0f}) z {M.get("mz", 0):.0f}'
                        + (f' hp {M["mhp"]:.0f}' if i < s.NI else ''))
         return ' | '.join(out)

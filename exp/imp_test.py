@@ -10,7 +10,7 @@ from compiler import B as BALL
 from PIL import Image
 
 spr = af.tex_data()[3]; S = af.lv.m['S']
-i = next(j for j, o in enumerate(spr) if 'mon' in o)
+i = next(j for j, o in enumerate(spr) if o.get('mon') == 3001)   # (the first imp)
 x0, y0 = -300.0, 256.0
 sec = af.lv.sector_at(x0, y0); spr[i]['x'], spr[i]['y'] = x0, y0
 spr[i]['sec'] = next(j for j, S_ in enumerate(S) if S_ is sec)
@@ -19,6 +19,7 @@ eng = af.engine(c); lay = af.layout(c); npix = af.HT * af.W
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b', 'nmst', 'nmtics')]
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
 row = lay['walls'] + af.NL + i
+MI = sum('mon' in o for o in spr[:i])                         # its mover index (the random draw's offset)
 ch = {k: c.inputs[k] for k in ('mca', 'msa', 'mst', 'mtics')}
 dec = lay['mdec'] + sum('mon' in o for o in spr[:i])           # its decision token (it outputs the next state)
 eng.plan(x, list(range(lay['pix'], lay['pix'] + npix)) + [row, dec], OC)
@@ -44,9 +45,9 @@ def ref(st, tics, near=True):
     elif tics >= 2: tics -= 1
     if act == LOOK and near: st, tics = SEE, 0
     # A_Chase with its movecount out (never copied back here: always 0) attacks when P_Random() >= min(200, distance
-    # - 64): the random index stays 0 here (no shot token copied back), the draw is RNDTABLE[0 + 20 + mover 0]
+    # - 64): the random index stays 0 here (no shot token copied back), the draw is RNDTABLE[0 + 20 + its mover index]
     dist = 116.0                                     # the imp at (-300, 256), the player at (-416, 256)
-    if act == CHASE and (dist < 60 or th.RNDTABLE[20] >= min(200.0, max(0.0, dist - 64))): st, tics = ATK, 0
+    if act == CHASE and (dist < 60 or th.RNDTABLE[(20 + MI) % 256] >= min(200.0, max(0.0, dist - 64))): st, tics = ATK, 0
     return st, tics
 st, tics = th.SID['TROO_STND'], 3; x[row, ch['mst']], x[row, ch['mtics']] = st, tics
 x[row, c.inputs['msee']] = 1.0                       # it sees the player (the same room; the sight test is attack_test's)

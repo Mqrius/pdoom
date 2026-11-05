@@ -45,6 +45,7 @@ def crosses(x0, y0, x1, y1):
     return (s0 * s1 < 0) & (t0 * t1 < 0) & ~m.twosided
 
 
+RAD = np.array([th.MOBJ[t_]['radius'] for t_ in af.mover_types()[:NI]])   # each monster's radius (its type)
 bad = collections.defaultdict(list); moves = 0; off_spawn = 0
 spawn_f = x[irows, ch('mz')].cpu().numpy().copy()
 pos = lambda: torch.stack([x[irows, ch('ax')], x[irows, ch('ay')]], 1).cpu().numpy() * af.SC
@@ -59,12 +60,13 @@ for t in range(T):
     after = pos(); mzs = x[irows, ch('mz')].cpu().numpy(); px, py = float(x[pl, ch('px')]) * af.SC, float(x[pl, ch('py')]) * af.SC
     for i in range(NI):
         (x0, y0), (x1, y1) = before[i], after[i]
-        tl0 = touching(x0, y0, af.MR) & m.twosided                 # Doom's floorz where it stood this tic
+        R_ = RAD[i]
+        tl0 = touching(x0, y0, R_) & m.twosided                 # Doom's floorz where it stood this tic
         fz = max([float(af.lv.sector_at(x0, y0)['f'])] + bot[tl0].tolist())
         off_spawn += abs(fz - spawn_f[i]) > 0.5
         if abs(mzs[i] - fz) > 0.5: bad['floor'].append((t, i, (round(x0, 1), round(y0, 1)), float(mzs[i]), fz))
         if abs(x1 - x0) + abs(y1 - y0) < 1e-6: continue
-        moves += 1; tl = touching(x1, y1, af.MR); z = zs[i]
+        moves += 1; tl = touching(x1, y1, R_); z = zs[i]
         why = []
         wl = tl & (~m.twosided | ((m.flags & 3) > 0))
         if wl.any(): why.append(('wall', np.nonzero(wl)[0][:3].tolist()))
@@ -72,10 +74,10 @@ for t in range(T):
         if cr.any(): why.append(('cross', np.nonzero(cr)[0][:3].tolist()))
         op = tl & m.twosided & ((top - bot < af.MHT) | (bot - z > 24.0))
         if op.any(): why.append(('open', np.nonzero(op)[0][:3].tolist()))
-        if len(solid) and ((np.abs(solid[:, 0] - x1) < solid[:, 2] + af.MR) & (np.abs(solid[:, 1] - y1) < solid[:, 2] + af.MR)).any():
+        if len(solid) and ((np.abs(solid[:, 0] - x1) < solid[:, 2] + R_) & (np.abs(solid[:, 1] - y1) < solid[:, 2] + R_)).any():
             why.append(('thing', None))
-        oth = np.delete(after, i, 0)
-        if ((np.abs(oth[:, 0] - x1) < 2 * af.MR) & (np.abs(oth[:, 1] - y1) < 2 * af.MR)).any(): why.append(('imp', None))
+        oth = np.delete(after, i, 0); ro = np.delete(RAD, i)
+        if ((np.abs(oth[:, 0] - x1) < R_ + ro) & (np.abs(oth[:, 1] - y1) < R_ + ro)).any(): why.append(('imp', None))
         for k, info in why: bad[k].append((t, i, (round(x0, 1), round(y0, 1)), (round(x1, 1), round(y1, 1)), info))
     if t % 50 == 0: print(f'tic {t}: {moves} moves so far; ' + ', '.join(f'{k} {len(v)}' for k, v in bad.items()), flush=True)
 print(f'{T} tics, {NI} imps, {moves} moves checked; {off_spawn} floor checks off the spawn floor (the floor check needs some)')
