@@ -96,13 +96,10 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
   Sight by sector-pair lists does not pay: REJECT rules out 71% of pairs but the rest list up to 561 possible
   blockers (median 58). Per-sector visibility for the renderer: the same table idea, plus an engine change (the
   fused peel scans a fixed key set: keys switched off per frame must be compacted to save anything).
-1. **Per-pixel work to columns and spans** (new, measured with `exp/group_ops.py W H K pix 0-78`): a pixel runs
-   ~1,580 MLP units (~100M token-units a frame, about half of all time with the pixel heads). Most is the same for
-   every pixel of a column or run: sprite post tests 320 units (8 sprites x posts x 2 steps: layer 32, 4.1 ms), grate
-   post tests 160, texture-id one-hots per fetch 264, fetch block/row selection 209, status-bar digits 100 (every
-   pixel computes floor(N / 10) with 40 steps). Resolve sprites and grates into spans on the columns (as walls
-   already are: one lookup per pixel), carry one-hot ids in the span read, read digits from a table. This is the
-   start of the column texture slices item (4).
+1. **See-through runs: one lookup per pixel for sprites and grates** (the texture-slice item, reframed; design
+   2026-11-05 below, for review). A pixel runs ~1,580 MLP units (~100M token-units a frame, about half of all time).
+   The see-through part is ~650 of them: sprite post tests 320 (8 slots x 10 posts x 2 steps, layer 32, 4.1 ms),
+   grate post tests 160, the "first visible" logic, and the see-through fetch's texture-id one-hots.
 2. **Shot off the renderer + autoaim**: the shot token traces its own ray (nearest blocking line and nearest
    shootable sprite in front of it: argmin attentions over line and sprite tokens, early layers) instead of reading
    the crosshair column at 61; then gameplay runs beside the renderer. Autoaim (P_AimLineAttack's slope window
@@ -117,6 +114,53 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
 7. Engine, still open: the 3 texture heads at 25-27 (bucketed-lookup miss, ~2.7 ms); the player broadcast read at
    layer 0 (91 values to 72k tokens, 0.9 ms: pixels need few of them); a peel step's scoring (~0.25 ms per peel).
 8. Later: per-sector visibility for the peels; Doom's low-detail mode; 16-bit where safe; the LLM aspect.
+
+## Design: see-through runs (2026-11-05, for review; not built)
+**Why not "column texture slices" as first written.** The idea was: a column reads each surface's texture column
+once and lays out its pixels in its residual. But a pixel reads by attention, and a read returns the whole value
+vector: picking "my row" out of 200 rows' worth of channels costs a unit per row on every pixel, more than the
+lookup it replaces. Rows can only be picked by keys, which means one token per row or per run: that is what pixels,
+spans and texture tokens already are. Also floors and ceilings are not columns of a texture at all (Doom draws them as
+horizontal spans), so they could never be sliced per column. What does carry over: work that is the same for a whole
+run of rows belongs on a run token, and the pixel should do one lookup.
+**Measured why the pixels are expensive** (`exp/group_ops.py`, `exp/zero_units.py`): ~1,580 units per pixel, only 13%
+exactly zero on a real frame, so engine-side skipping cannot help; the cost is the shape "per row x per sprite slot x
+per post": each pixel tests all 8 sprite slots against all 10 posts (and 4 grate slots), present or not.
+**Rejected on the way:** a smaller post limit for sprites (imp frames really have 5-10 posts per column); judging
+sprites by their outline and only the front two in full (wrong where three stack: crowds of imps would show holes);
+splitting spans per surface so texture ids are per run (triples the span tokens, which costs what the pixels save);
+the bar's digit math gated by a flag (bar pixels share an engine token group with the 3D view, so nothing is skipped).
+**The design.**
+- *Post tokens:* one token per (column, see-through slot, post): 320 columns x (8 sprite + 4 grate slots) x 10 posts =
+  38,400 tokens, after the spans. Each reads its slot's fields from its column (one head per slot, into shared
+  channels, as spans read their entry) and becomes one run of rows [a, b) with that slot's texture id (as one-hot
+  digits, computed once here), texture u, its vertical mapping and light. Empty slots and unused posts: an empty run.
+- *Clipping as Doom does it (R_DrawSprite):* on the column, per sprite slot, find the farthest wall-list entry that is
+  in front of the sprite (the current front/far rule per entry, 8 x 24 tests per column: cheap) and take the running
+  floor/ceiling clip there (`Bs`/`Ts`, already built for the spans: Doom's cumulative sprtopclip/sprbottomclip). Each
+  post is cut to that window. Grates: their line's opening, cut the same way. This replaces the per-pixel
+  front/far/occg/gvis tests and is closer to Doom than today's per-pixel solid-stop side test.
+- *Order:* rank every slot of a column by depth (sprites and grates merged: 12 x 12 depth tests per column), as
+  Doom's R_DrawMasked sorts sprites and masked segs.
+- *One lookup per pixel:* bucketed by column (as the span lookup), the key scores "inside the run" as
+  s = 1 - ((v - m) / h)^2 (> 0 inside, m and h the run's centre and half height: bilinear in v^2, v, 1, with v^2 a static
+  pixel input), plus a small priority lam x (12 - rank). A "nothing here" key per column scores just under 0. The
+  winner's fields come back: texture id digits, u, mapping, light; the pixel computes vt and does the see-through
+  fetch as today, minus its one-hots.
+- *The one approximation:* where two runs overlap, a run beats a nearer one only within lam / 2 of the nearer run's
+  edge (in units of its half height). fp32 noise in s near edges is ~3e-3 for the thinnest posts, so lam ~ 1e-2:
+  at most ~0.5% of a post's half height (half a row for a post 100 rows tall), and only on overlaps. Everywhere else
+  the result is exact. (Priority cannot multiply the score: attention normalises keys, and padding keys to equal
+  length for factors like 10^30 overflows fp32.)
+- *The shot:* today it reads "first shootable sprite" from the crosshair pixels' post tests. It would read the post
+  tokens of its 7 columns at the crosshair row instead (a second key with only shootable slots: 7 queries, cheap).
+  (Doom's hitscan really tests the thing's box, not its picture: plan item 2 fixes that.)
+- *Expected:* ~650 of the ~1,580 units per pixel gone (~40M token-units, ~5 ms); costs: one 64000-query lookup with
+  ~120 keys per bucket (~1-1.5 ms, like the span lookup), 38,400 post tokens of ~60 units (~2M token-units), the
+  column-side clip and rank work (tiny). Net ~3-4 ms of 54, and 8 / 4 slots or 10 posts no longer multiply per-pixel cost.
+- *Open questions:* is half a row at overlap edges acceptable; post tokens add ~38k tokens to x (5.8 GB now: +2.5 GB
+  at 16,384 channels; within the 20 GB card, but check the plan's peak); the probe frame must have overlaps so the
+  lookup's margins get checked.
 
 ## Pitfalls already paid for (do not relearn)
 - **Exact zeros are what the engine skips:** a key is a candidate if non-zero at all, a query open if its gate is
