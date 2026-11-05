@@ -32,6 +32,8 @@ from texdata import HALF                                    # (posts are built w
 W, HT, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 KS = int(__import__("os").environ.get("KS", 8))                    # sprite list entries per column
 KG = int(__import__("os").environ.get("KG", 4))                    # grate list entries per column (see-through middles)
+NSPAN = 2 * K + 1                                                   # span tokens per column: each wall-list entry from below
+                                                                    # and from above, and the run nothing stops
 RB = int(__import__("os").environ.get("RB", 8))                    # texel rows per texture token (a block of a column)
 NBLK = TS // RB
 LAM = 20.0
@@ -191,6 +193,7 @@ def _compile_vis(tex=False, control=False):
     # which column a pixel is in: its index, matched by the table trick (score 2 i k - k^2: thinker.read), 4 channels
     # instead of W one-hots (the column tokens hold the keys)
     pxi = I('pxi', (0.0, float(W - 1)))
+    cxd = [I('cxh%d' % i) for i in range((W + 15) // 16)] + [I('cxl%d' % i) for i in range(16)] if tex else []   # column digits
     ck = [I('ck1', (0.0, 2.0 * W)), I('ck2', (0.5 - W ** 2, 0.5)), I('ckpad', (0.0, 2.0 * W * W))]
     check = [I('chk%d' % j) for j in range(NL)]                 # starts at zero; peels tick walls off
     checkS = [I('chks%d' % j) for j in range(NW - NL)]          # the same for the sprite list
@@ -437,7 +440,7 @@ def _compile_vis(tex=False, control=False):
             inv, invc, t, uw, dl = hit(p)
             ut_k = wrap(c.mul(f_[20], uw) + HALF, iscol)      # (masked middles tile sideways, never up and down)
             gslots.append(thr[:2] + [t, ut_k, f_[17], f_[18], f_[21], f_[22], doom_light(f_[12], dl), p[11], p[12]] +
-                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]) + [strictly(t, sl_[7]) for sl_ in slots])
+                          posts(f_[17], ut_k, f_[18], invc, MAXP, f_[22]))
             # grate slot: 0-1 its line's low / high thresholds (its opening), 2 t, 3 u (wrapped), 4 tid, 5 top, 6 sy,
             # 7 present, 8 light, 9-10 ia ib, 11.. post thresholds on v (start, end) x MAXP, then per wall-list entry:
             # is it nearer than this grate (by more than a hair: the grate's own line is not)
@@ -453,64 +456,112 @@ def _compile_vis(tex=False, control=False):
             # sprite slot: 0 t, 1 light, 2 tid, 3 top, 4 sy, 5 present, 6 u, 7.. post thresholds x MAXP, then its id,
             # then (the game) shootable
 
+    if tex:
+        # ================= spans (Doom's clip arrays, R_DrawColumn's runs): the column resolves which wall-list entry
+        # stops the ray in which run of rows; each run is a span token; a pixel finds its span by one lookup. Entry k
+        # stops rows below its bottom threshold (v < lo_k) and above its top (v > hi_k); the first entry to stop a row
+        # wins. With B_k the running max of lo (Doom's floorclip) and T_k the running min of hi (ceilingclip), entry k
+        # owns [B_k-1, min(B_k, T_k)) from below and (max(T_k, B_k), T_k-1] from above; the run between B_K-1 and T_K-1,
+        # where nothing stops the ray, goes to the last entry (no wall: fuzz, as before).
+        QC_ = thk.QC
+        lo_ = [c.clamp1(sl_[3]) for sl_ in slots]; hi_ = [c.clamp1(sl_[4]) for sl_ in slots]   # (|v| < 0.6: lossless)
+        Bs, Ts, r_ = lo_, hi_, 1
+        while r_ < K:                                          # running max / min: log2(K) rounds (Hillis-Steele)
+            Bs = [Bs[k] + c.relu(Bs[k - r_] - Bs[k]) if k >= r_ else Bs[k] for k in range(K)]
+            Ts = [Ts[k] - c.relu(Ts[k] - Ts[k - r_]) if k >= r_ else Ts[k] for k in range(K)]
+            r_ *= 2
+        SPF = [0, 1, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, IAW, IAW + 1, 5, 6]
+        sk = [I('spk%d' % k) for k in range(K)]                   # a span token's entry (one-hot)
+        isspan, slo, shi, smid = I('isspan'), I('slo'), I('shi'), I('smid')
+        # every span token reads its entry's fields and bounds from its column: one head per entry, into shared channels
+        spv = None
+        for k in range(K):
+            vals_ = [slots[k][i] for i in SPF] + [Bs[k - 1] if k else lit(-2.0), Bs[k], Ts[k - 1] if k else lit(2.0), Ts[k]]
+            out_ = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]], vals_, sk[k] * 50.0 - 25.0,
+                            beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)), into=spv)
+            spv = spv or out_
+        F_ = dict(zip(SPF, spv[:len(SPF)])); Bp, Bk, Tp, Tk = spv[len(SPF):]
+        c.pool('spans')
+        ov = c.relu(Bk - Tk)
+        a_ = c.on(slo, Bp) + c.on(shi, Tk + ov) + c.on(smid, Bk)            # the run [a, b) in v
+        b_ = c.on(slo, Bk - ov) + c.on(shi, Tp) + c.on(smid, Tk)
+        valid = c.cstep(c.clamp1((b_ - a_) * 1e4) - 0.5, S=100)
+        # the key: -(v - a)(v - b) = v (a + b) - a b is > 0 inside the run, the best there; an empty run scores -2. With
+        # the column's id digits (2 per matching digit) the engine buckets the keys by column (a lookup).
+        skey = [c.on(isspan, c.sel(valid, a_ + b_)), c.on(isspan, c.sel(valid, -c.mul(a_, b_)) - 2.0 * (1.0 - valid))]
+        skey += [c.on(isspan, d_ * 2 ** 0.5) for d_ in cxd]
+        side = lambda i_lo, i_hi: c.on(slo, F_[i_lo]) + c.on(shi, F_[i_hi])   # the lower or the upper wall's field
+        spvals = [F_[0], F_[1], F_[2], F_[7], F_[8]] + [side(9 + i, 13 + i) for i in range(4)] +                  [F_[17], F_[19], F_[24], F_[18], F_[20], F_[25], F_[21], F_[5], F_[6], 1.0 - smid, F_[IAW], F_[IAW + 1],
+                  F_[22], F_[23]]
+        spvals = [c.on(isspan, z) for z in spvals]
+        # span: 0-2 id, 3 t, 4 u, 5-8 wall tid, v, sx, sy, 9-11 floor tid, height, light, 12-14 the ceiling's, 15 wall
+        # light, 16 floor stop, 17 ceiling stop (thresholds on v), 18 has a wall (not the middle run), 19-20 ia ib,
+        # 21-22 1 / (floor, ceiling height above the eye)
+
     # ================= pixels: read the column's list, find the first slot that stops the ray
     c.pool(None)
     QC_ = thk.QC                                                 # (neighbouring columns: 1000 logits apart, as thinker.read)
     got = c.attend([pxi, lit(1.0), lit(QC_), lit(0.0)], [ck[0], ck[1], lit(0.0), ck[2]],
-                   [z for sl in slots + gslots + sslots for z in sl], ispix * 50.0 - 25.0,
+                   [z for sl in (gslots + sslots if tex else slots) for z in sl], ispix * 50.0 - 25.0,
                    beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + QC_ ** 2)))
     NS = len(slots[0]); NSS = len(sslots[0]) if sslots else 0; NG_ = len(gslots[0]) if gslots else 0
-    sl = [got[NS * k:NS * k + NS] for k in range(K)]
-    o_ = NS * K; gl = [got[o_ + NG_ * g:o_ + NG_ * g + NG_] for g in range(len(gslots))]
+    sl = [got[NS * k:NS * k + NS] for k in range(K)] if not tex else None
+    o_ = NS * K if not tex else 0; gl = [got[o_ + NG_ * g:o_ + NG_ * g + NG_] for g in range(len(gslots))]
     o_ += NG_ * len(gslots); ssl = [got[o_ + NSS * k:o_ + NSS * k + NSS] for k in range(len(sslots))]
-    blocked, low, high, fl, ce = [], [], [], [], []
-    for k in range(K):
-        tlo, thi, tfl, tce = sl[k][3:7]
-        # which part of the column this pixel is in (below the wall's bottom, above its top, past the floor or ceiling
-        # stop): sharp, so a pixel on a boundary is decisively one surface (at S 1e4 ~1.6% of boundary pixels were
-        # half wall, half floor, and their texture ids averaged into a third texture). Thresholds reach thousands up
-        # close: clamped to [-1, 1] first (exact near 0), so the sharp step stays exact in fp32.
-        sh = lambda a: c.cstep(c.clamp1(a), S=1e6)
-        low.append(sh(tlo - v)); high.append(sh(v - thi))
-        blocked.append(low[-1] + high[-1])
-        fl.append(sh(tfl - v)); ce.append(sh(v - tce))
-    for k in range(K): c.output('dbg_blk%d' % k, blocked[k]); c.output('dbg_sid%d' % k, sl[k][0] * 256 + sl[k][1] * 16 + sl[k][2])
-    first = []
-    for k in range(K):
-        mine = blocked[k] if k < K - 1 else lit(1.0)           # the last slot always stops it: fuzz, not holes
-        # blocked is 2 where a sector's floor is above its ceiling (below the one, above the other): earlier stops
-        # count double, so such a slot can never be a second "first"
-        first.append(c.cstep(mine - 2.0 * sum(blocked[:k], lit(0.0)) - 0.5, S=100))
-    for i in range(3):
-        c.output('d%d' % i, sum((c.sel(first[k], sl[k][i]) for k in range(K)), lit(0.0)))
-    isF = [c.cstep(first[k] + fl[k] - 1.5, S=100) for k in range(K)]
-    isC = [c.cstep(first[k] + ce[k] - 1.5, S=100) for k in range(K)]
-    # wall parts exclude both the floor and the ceiling: a one-sided wall "blocks low" at every height
-    isLo = [c.cstep(first[k] + low[k] - fl[k] - ce[k] - 1.5, S=100) for k in range(K)]
-    isUp = [c.cstep(first[k] + high[k] - ce[k] - fl[k] - 1.5, S=100) for k in range(K)]
-    c.output('floor', sum(isF, lit(0.0))); c.output('ceil', sum(isC, lit(0.0)))
-    fsh = c.pwl(c.relu(v) + c.relu(-v), [0.0, 0.02, 0.06, 0.15, 0.3], [0.3, 0.45, 0.68, 0.9, 1.0])
+    sh = lambda a: c.cstep(c.clamp1(a), S=1e6)             # sharp tests on v (clamped first: exact in fp32)
     if not tex:
-        # colour: walls already lit at the column; floors and ceilings fade towards the horizon
-        rgb_w, rgb_fc = [lit(0.0)] * 3, [lit(0.0)] * 3
+        blocked, low, high, fl, ce = [], [], [], [], []
         for k in range(K):
-            lw, uw, fcol, ccol = sl[k][7:10], sl[k][10:13], sl[k][13:16], sl[k][16:19]
-            for i in range(3):
-                rgb_w[i] = rgb_w[i] + c.sel(isLo[k], lw[i]) + c.sel(isUp[k], uw[i])
-                rgb_fc[i] = rgb_fc[i] + c.sel(isF[k], fcol[i]) + c.sel(isC[k], ccol[i])
-        for i, nm in enumerate('rgb'): c.output(nm, rgb_w[i] + c.mul(fsh, rgb_fc[i]))
-        if control: ct.control_stage(c)
-        return c.finish()
+            tlo, thi, tfl, tce = sl[k][3:7]
+            # which part of the column this pixel is in (below the wall's bottom, above its top, past the floor or ceiling
+            # stop): sharp, so a pixel on a boundary is decisively one surface (at S 1e4 ~1.6% of boundary pixels were
+            # half wall, half floor, and their texture ids averaged into a third texture). Thresholds reach thousands up
+            # close: clamped to [-1, 1] first (exact near 0), so the sharp step stays exact in fp32.
+            sh = lambda a: c.cstep(c.clamp1(a), S=1e6)
+            low.append(sh(tlo - v)); high.append(sh(v - thi))
+            blocked.append(low[-1] + high[-1])
+            fl.append(sh(tfl - v)); ce.append(sh(v - tce))
+        for k in range(K): c.output('dbg_blk%d' % k, blocked[k]); c.output('dbg_sid%d' % k, sl[k][0] * 256 + sl[k][1] * 16 + sl[k][2])
+        first = []
+        for k in range(K):
+            mine = blocked[k] if k < K - 1 else lit(1.0)           # the last slot always stops it: fuzz, not holes
+            # blocked is 2 where a sector's floor is above its ceiling (below the one, above the other): earlier stops
+            # count double, so such a slot can never be a second "first"
+            first.append(c.cstep(mine - 2.0 * sum(blocked[:k], lit(0.0)) - 0.5, S=100))
+        for i in range(3):
+            c.output('d%d' % i, sum((c.sel(first[k], sl[k][i]) for k in range(K)), lit(0.0)))
+        isF = [c.cstep(first[k] + fl[k] - 1.5, S=100) for k in range(K)]
+        isC = [c.cstep(first[k] + ce[k] - 1.5, S=100) for k in range(K)]
+        # wall parts exclude both the floor and the ceiling: a one-sided wall "blocks low" at every height
+        isLo = [c.cstep(first[k] + low[k] - fl[k] - ce[k] - 1.5, S=100) for k in range(K)]
+        isUp = [c.cstep(first[k] + high[k] - ce[k] - fl[k] - 1.5, S=100) for k in range(K)]
+        c.output('floor', sum(isF, lit(0.0))); c.output('ceil', sum(isC, lit(0.0)))
+        fsh = c.pwl(c.relu(v) + c.relu(-v), [0.0, 0.02, 0.06, 0.15, 0.3], [0.3, 0.45, 0.68, 0.9, 1.0])
+        if not tex:
+            # colour: walls already lit at the column; floors and ceilings fade towards the horizon
+            rgb_w, rgb_fc = [lit(0.0)] * 3, [lit(0.0)] * 3
+            for k in range(K):
+                lw, uw, fcol, ccol = sl[k][7:10], sl[k][10:13], sl[k][13:16], sl[k][16:19]
+                for i in range(3):
+                    rgb_w[i] = rgb_w[i] + c.sel(isLo[k], lw[i]) + c.sel(isUp[k], uw[i])
+                    rgb_fc[i] = rgb_fc[i] + c.sel(isF[k], fcol[i]) + c.sel(isC[k], ccol[i])
+            for i, nm in enumerate('rgb'): c.output(nm, rgb_w[i] + c.mul(fsh, rgb_fc[i]))
+            if control: ct.control_stage(c)
+            return c.finish()
 
-    # ================= textures: where did the ray hit, in texture space?
-    pick = lambda flags, idx: sum((c.sel(flags[k], sl[k][idx]) for k in range(K)), lit(0.0))
-    both = lambda f1, f2, i1, i2: sum((c.sel(f1[k], sl[k][i1]) + c.sel(f2[k], sl[k][i2]) for k in range(K)), lit(0.0))
-    tw, uw = pick(first, 7), pick(first, 8)                    # depth and texture u of the stopping wall
-    tid_w, vt_w, sx_w, sy_w = (both(isLo, isUp, 9 + i, 13 + i) for i in range(4))
-    tid_f = both(isF, isC, 17, 18); h_f = both(isF, isC, 19, 20)
-    shade_w = pick(first, 21)
-    fcl = [isF[k] + isC[k] for k in range(K)]
-    isW = sum(isLo + isUp, lit(0.0)); isFC = sum(fcl, lit(0.0))
+    # ================= textures: where did the ray hit, in texture space? One lookup: this pixel's span (the column's
+    # run of rows it lies in: the bucket is the column, the key -(v - a)(v - b) picks the run)
+    spq = [d_ * 2 ** 0.5 for d_ in cxd] + [v, lit(1.0)]
+    sp = c.attend(spq, skey[2:] + skey[:2], spvals, ispix * 50.0 - 25.0, beta=1e7 * 2.3)
+    for i in range(3): c.output('d%d' % i, sp[i])
+    tw, uw = sp[3], sp[4]                                      # depth and texture u of the stopping wall
+    tid_w, vt_w, sx_w, sy_w = sp[5:9]
+    isF, isC = sh(sp[16] - v), sh(v - sp[17])                  # past its floor or ceiling stop: the flat in front
+    c.output('floor', isF); c.output('ceil', isC)
+    isW = c.cstep(sp[18] - isF - isC - 0.5, S=100); isFC = isF + isC
+    tid_f = c.sel(isF, sp[9]) + c.sel(isC, sp[12]); h_f = c.sel(isF, sp[10]) + c.sel(isC, sp[13])
+    flt = c.sel(isF, sp[11]) + c.sel(isC, sp[14])
+    shade_w = sp[15]
     invv, pu = I('invv'), I('pu')
     zmap = (e + c.mul(v, tw)) * SC                             # height of the hit on the wall
     ut_w = c.mul(sx_w, uw); vt_w2 = c.mul(sy_w, vt_w - zmap)
@@ -544,16 +595,16 @@ def _compile_vis(tex=False, control=False):
         u_t, v_t = c.on(1.0 - isbar, u_t) + c.on(isbar, u_b), c.on(1.0 - isbar, v_t) + c.on(isbar, v_b)
     texel = fetch(tid, u_t, v_t)
     # flats: inverse depth = |v| / |height above the eye|, at most 80 levels brighter (Doom's zlight table)
-    inv_f = c.mul(c.relu(v) + c.relu(-v), both(isF, isC, 22, 23))
+    inv_f = c.mul(c.relu(v) + c.relu(-v), c.sel(isF, sp[21]) + c.sel(isC, sp[22]))
     dl_f = 0.3125 * inv_f - c.relu(0.3125 * inv_f - 80.0)
-    shade_f = doom_light(both(isF, isC, 24, 25), dl_f)
+    shade_f = doom_light(flt, dl_f)
     shade = c.sel(isW, shade_w) + c.sel(isFC, shade_f)
 
     # ================= see-through: masked middle textures and sprites in front of the hit, by their posts
     # A wall-list entry is opaque here when it blocks the ray, or carries a see-through texture with v in one of that
     # texture column's posts. The first opaque entry is what the ray really meets (a wall or a grate); a sprite shows
     # when it is in a post and nearer than that. Any number of see-through things stack; only the winner fetches.
-    t_sol = pick(first, 7)                                     # depth of the first solid stop in the wall list
+    t_sol = tw                                                 # depth of the solid stop (its span)
     # grates (the grate list, nearest first): in a post, inside their line's opening (not its own upper or lower wall),
     # present, and no wall-list entry nearer than it blocks the ray here (the column's flags: no wait for t_sol); the
     # first such is what the ray meets
@@ -563,8 +614,7 @@ def _compile_vis(tex=False, control=False):
         inpost = sum((c.cstep(po[2 * j] - v) - c.cstep(po[2 * j + 1] - v) for j in range(MAXP)), lit(0.0))
         sh_ = lambda a: c.cstep(c.clamp1(a), S=1e6)
         inopen = 2.0 - sh_(gl[g][0] - v) - sh_(v - gl[g][1])
-        occ = sum((c.sel(gl[g][11 + 2 * MAXP + k], blocked[k]) for k in range(K)), lit(0.0))
-        gvis.append(c.cstep(inpost + gl[g][7] + inopen - 2.0 * occ - 3.5, S=100))
+        gvis.append(c.cstep(inpost + gl[g][7] + inopen - 2.0 * strictly(gl[g][2], t_sol) - 3.5, S=100))
     gfirst = [c.cstep(gvis[g] - 2.0 * sum(gvis[:g], lit(0.0)) - 0.5, S=100) for g in range(len(gl))]
     gp = lambda idx: sum((c.sel(gfirst[g], gl[g][idx]) for g in range(len(gl))), lit(0.0))
     anyg = sum(gfirst, lit(0.0))
@@ -575,7 +625,7 @@ def _compile_vis(tex=False, control=False):
     # against nor pokes through one it stands behind; and a wall more than 32 units behind the sprite here never hides
     # it (Doom skips segs wholly behind the sprite: a line's far extension must not clip)
     if tex:                                                     # (the solid stop's line; grates in front: by depth, below)
-        ia_s, ib_s = pick(first, IAW), pick(first, IAW + 1)
+        ia_s, ib_s = sp[19], sp[20]
     cs, csx = [], []
     for k in range(len(ssl)):
         po = ssl[k][7:7 + 2 * MAXP]
@@ -1117,7 +1167,8 @@ def layout(c):
     NW = nwalls(tex); NS = len(mp['S']) if tex else 0
     ntab = thk.ntokens(c) if tex else 0                        # table rows (thinker.py: Doom's state table)
     o = dict(per=0, tex=nper, tab=nper + ntex, sec=nper + ntex + ntab)
-    o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW; o['pix'] = o['cols'] + W
+    o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW
+    o['spans'] = o['cols'] + W; o['pix'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['qb'] = o['copies'] + NW; o['final'] = o['qb'] + ct.NB
@@ -1378,6 +1429,16 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     for i in range(2 * W): vals['t%d' % i][cs] = tcol[:, i]
     vals['ispix'][ps] = 1.0
     yy, xx = np.mgrid[0:HT, 0:W]
+    if 'isspan' in vals:                                      # span tokens: per column x, entry k from below / above, the middle
+        sp0 = lay['spans']; xs_ = np.repeat(np.arange(W), NSPAN); ii = np.tile(np.arange(NSPAN), W)
+        sps = slice(sp0, sp0 + NSPAN * W); vals['rdply'][sps] = 0.0
+        vals['isspan'][sps] = 1.0; vals['pxi'][sps] = xs_
+        kk_ = np.where(ii < 2 * K, ii // 2, K - 1)
+        for k in range(K): vals['spk%d' % k][sps] = kk_ == k
+        vals['slo'][sps] = (ii < 2 * K) & (ii % 2 == 0); vals['shi'][sps] = (ii < 2 * K) & (ii % 2 == 1); vals['smid'][sps] = ii == 2 * K
+        for rows_, xv in ((sps, xs_), (ps, xx.ravel())):          # the column's id digits: span keys, pixel queries
+            for i in range((W + 15) // 16): vals['cxh%d' % i][rows_] = xv // 16 == i
+            for i in range(16): vals['cxl%d' % i][rows_] = xv % 16 == i
     vals['v'][ps] = v[yy.ravel()]
     if tex:                                                   # the eye-level row (odd heights) sees no floor: 1/v -> 0 there
         vy = v[yy.ravel()]; vals['invv'][ps] = np.divide(1.0, vy, out=np.zeros(len(vy)), where=np.abs(vy) > 0.25 * dv)
