@@ -185,8 +185,13 @@ format and kernel, how often it speaks (every few tics, or on events).
 layers (planning finds sparse structure; Qwen has none, and its growing text would break the cached plan); only the
 game's writes into the word slots are planned. (b) No game words inside its sentences: the game is a *dashboard* of
 fixed slots (state plus a short rolling list of recent events) rewritten in place each tic; new tokens read it, old
-ones keep what they saw. The host gives Qwen turns (an event, every few seconds, the owner's typed line) only between
-sentences.
+ones keep what they saw. **Turns (owner's idea): Qwen always has one.** Every tic it gets a look and either speaks or
+emits a pass token; a pass is computed and thrown away (no growing transcript: 35 a second of silence). Once speaking
+it emits a word-piece a tic, each reading the current dashboard, so it can switch tack mid-sentence. The owner's typed
+line goes on the dashboard (seen at its next look, mid-sentence too) and into the transcript at its next pause.
+Chattiness: a bias on the pass token's probability (drifting with time since its last comment), tuned so it decides
+for itself but neither chatters nor reacts robotically to every hit. Unknown until phase 0: whether a small model
+uses the pass token well from a prompt alone (else the bias and a minimum gap, still no training).
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
