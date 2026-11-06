@@ -144,13 +144,25 @@ class DocLog:
         if events: s.seen = max(s.seen, max(e[0] for e in events))
         for e in new: s.lines.append(f'[{clock(e[2])}] {e[1][0].upper() + e[1][1:]}.')
         if new or gt - s.last_status >= status_every:
-            s.lines.append(f'[{clock(gt)}] {state_line}'); s.last_status = gt
-        return bool(new)
+            s.lines.append(f'[{clock(gt)}] {state_line}'); s.last_status = gt; return True
+        return False                       # (nothing added: no look; the same page again is only another roll of the dice)
 
     def texts(s, cfg):
         name = cfg.get('name', 'Qwen').upper()
         head = cfg['doc'].replace('{name}', cfg.get('name', 'Qwen')).replace('{NAME}', name).rstrip('\n') + '\n'
         return head, '\n'.join(s.lines) + '\n'
+
+
+def ngrams(t, n):
+    w = [x.strip('.,!?;:"\'()*-').lower() for x in t.split()]; w = [x for x in w if x]
+    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+
+
+def sentence_end(t, n):
+    """Where the n-th sentence ends, once the next one has begun (a space after the mark), else None."""
+    import re
+    ends = [m.end() for m in re.finditer(r'[.!?]+["\')]*(?=\s+\S)', t)]
+    return ends[n - 1] if n and len(ends) >= n else None
 
 
 class Brain:
@@ -210,11 +222,18 @@ class Brain:
         if passed: return None, st(0, 0.0)
         stops = ['\n'] + ([pt] if speak is None and pt != 'end' else [])
         shown, line = '', None
+        NG = cfg.get('repeat_words', 4); old = {g for a in avoid for g in ngrams(a, NG)} if NG else set()
+        def drop():                                                    # (a pass after all; take back what was shown)
+            if on_tok and shown: on_tok(None)
+            return None, st(0, 0.0)
         for _ in range(cfg.get('max_tokens', 40)):
             txt = s.tok.decode(toks, skip_special_tokens=True)
-            if speak is None and pt != 'end' and txt.lstrip().startswith(pt): return None, st(0, 0.0)   # (a pass after all)
+            if speak is None and pt != 'end' and txt.lstrip().startswith(pt): return drop()
             cut = min([txt.find(x) for x in stops if x in txt.lstrip()] or [-1]) if txt.strip() else -1
             if cut > 0 and txt[:cut].strip(): line = txt[:cut]; break
+            e = sentence_end(txt, cfg.get('sentences', 2))             # (its length: a sentence or two, then it stops)
+            if e is not None: line = txt[:e]; break
+            if old and ngrams(txt.rsplit(' ', 1)[0], NG) & old: return drop()   # (saying it again: dropped)
             safe = txt[:-1] if txt.endswith('�') else txt
             if on_tok and len(safe) > len(shown) and safe.strip(): on_tok(safe[len(shown):].lstrip() if not shown else safe[len(shown):]); shown = safe
             if tk in s.end_ids: break
@@ -227,7 +246,7 @@ class Brain:
         t2 = time.perf_counter()
         if line is None: line = s.tok.decode(toks, skip_special_tokens=True)
         line = line.strip()
-        if not line: return None, st(0, 0.0)
+        if not line or (old and ngrams(line, NG) & old): return drop()
         if on_tok and len(line) > len(shown.strip()): on_tok(line[len(shown.strip()):])
         return line, st(len(toks), 1000 * (t2 - t1) / len(toks))
 
@@ -278,6 +297,7 @@ class Commentator:
         C = s.cfg; doc = C.get('style', 'chat') == 'doc'; name = C.get('name', 'Qwen')
         if doc:
             news = s.doc.add_game(state.replace('\n', ' '), events, gt, C.get('status_every', 8.0))
+            if not news and not owner: return None
             for o in owner: s.doc.lines.append(f'PLAYER: {o}')
             cached, fresh = s.doc.texts(C)
         else:
@@ -285,7 +305,7 @@ class Commentator:
             cached, fresh = chat_texts(s.brain.tok, C, user_text(state, events, list(s.said), owner, now, s.prev_look))
         s.prev_look = now
         adj = C.get('pass_bias', 0.0) + s.bias_adj - C.get('drift', 0.0) * (now - s.last_line) - C.get('news_bonus', 0.0) * news
-        line, st = s.brain.look(C, cached, fresh, adj, answer=bool(owner), on_tok=lambda t: s.on_text('tok', t),
+        line, st = s.brain.look(C, cached, fresh, adj, answer=bool(owner), on_tok=lambda t: s.on_text('tok', t) if t is not None else s.on_text('retract', ''),
                                 avoid=[a for _, who, a in s.said if who == 'me'], speak=(name.upper() + ':') if doc else None)
         s.stats.append(st)
         for o in owner: s.said.append((now, 'you', o))

@@ -1083,6 +1083,9 @@ def monster_stage(c, mfloor):
                                                                         I('bmkpad')], [I('bmw'), I('bmok')], gate_p, beta=1e6)
     FL = ('lax', 'lay', 'ldx', 'ldy', 'lr', 'lx0', 'lx1', 'ly0', 'ly1', 'l2s', 'lblk', 'lbm', 'ltop', 'lbot', 'lff', 'lbf',
           'lw', 'ltr', 'lthing', 'llen')
+    sid_of = lambda pf: sum((float(16 * i) * I('%sh%d' % (pf, i)) for i in range(1, SH)), lit(0.0)) + \
+        sum((float(i) * I('%sl%d' % (pf, i)) for i in range(1, 16)), lit(0.0))
+    FL = FL + ('lfsid', 'lbsid'); L = dict(L, lfsid=sid_of('qr'), lbsid=sid_of('ql'))   # (the line's two sectors, by id)
     Lp = dict(zip(FL, c.attend([lid, lit(1.0), lit(thk.QC), lit(0.0)], [I('wk1'), I('wk2'), lit(0.0), I('wkpad')],
                                [L[k] for k in FL], gate_p, beta=1e3 * float(np.sqrt((NW - 1) ** 2 + 1.0 + thk.QC ** 2)))))
     def per_type(f, v):                                        # v times my monster type's constant (one unit per value)
@@ -1175,10 +1178,20 @@ def monster_stage(c, mfloor):
     zn = [c.on(pm[m], t0) * 2.0 - c.on(pm[m], c.sel(t0, ad / 64.0)) for m in range(NI)]
     zb = c.attend(imq, [zt2[m] + imq[m] for m in range(NI)], [c.on(ispair, Lp['lbot']), ispair], isid * 50.0 - 25.0, beta=1e5)
     zc = c.attend(imq, [zn[m] + imq[m] for m in range(NI)], [c.on(ispair, Lp['lff']), ispair,
-                  c.on(ispair, c.sel(ge(sP0), Lp['lbf'] - Lp['lff']))], isid * 50.0 - 25.0, beta=1e5)
+                  c.on(ispair, c.sel(ge(sP0), Lp['lbf'] - Lp['lff'])), c.on(ispair, Lp['lfsid']),
+                  c.on(ispair, c.sel(ge(sP0), Lp['lbsid'] - Lp['lfsid']))], isid * 50.0 - 25.0, beta=1e5)
     t2, tany = c.cstep(zb[1] - 0.5, S=100), c.cstep(zc[1] - 0.5, S=100)
-    ocf = c.attend(mdq, mone, [I('mcf')], isdec * 50.0 - 25.0, beta=1e3)[0]
+    # its sector (msid): the side of the nearest line it touches, else the one it was in; touching none, it stands on
+    # that sector's floor as it is now (P_ChangeSector: things on a lift ride it; before, the floor last seen at a line)
+    osid = c.attend(mdq, mone, [I('msid')], isdec * 50.0 - 25.0, beta=1e3)[0]
+    shd = [lit(1.0)] + [c.cstep(osid - 16 * k + 0.5, S=100) for k in range(1, SH)] + [lit(0.0)]
+    lo_v = osid - sum(shd[1:SH], lit(0.0)) * 16.0
+    sld = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
+    sdq = [c.on(isid, shd[k] - shd[k + 1]) for k in range(SH)] + [c.on(isid, sld[k] - sld[k + 1]) for k in range(16)]
+    szk = [I('zh%d' % i) for i in range(SH)] + [I('zl%d' % i) for i in range(16)]
+    ocf = c.attend(sdq, szk, [I('sf')], isid * 50.0 - 25.0, beta=1e3)[0]
     ncf = ocf + c.sel(tany, zc[0] + c.on(isid, zc[2]) - ocf)
+    nsid = osid + c.sel(tany, zc[3] + c.on(isid, zc[4]) - osid)
     nfz = ncf + c.sel(t2, zb[0] - ncf)
     # the other imps (Doom's monsters are solid to each other, PIT_CheckThing): every mover's position and whether it is
     # a live imp, on every decision token (one equal-weight read); a step towards a live imp within 56 (each axis: the
@@ -1323,7 +1336,7 @@ def monster_stage(c, mfloor):
     c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
     c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
     c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), nmcnt)); c.output('nmz', pick(bz, nfz))
-    c.output('nmcf', pick(lit(0.0), ncf))
+    c.output('nmcf', pick(lit(0.0), ncf)); c.output('nmsid', pick(lit(0.0), nsid))
     c.output('nmdir', pick(lit(8.0), ndir))
     c.output('nmsee', pick(lit(0.0), see))                    # (an imp's sight of the player, used next tic)
     for k in range(8): c.output('dbg_free%d' % k, free[k])
@@ -1863,14 +1876,14 @@ FEED = [('final', 'player', dict(ptel='ntel', px='npx', py='npy', e='ne', ca='nc
         ('pick', 'pickups', dict(gone='ngone')),
         ('mdrop', 'drops', dict(ax='nmx', bx='nmx', ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', dhp='nmhp', mz='nmz')),
         ('swc', 'switches', dict(swon='nswon')), ('swc', 'swcopies', dict(swon='nswon', swt='nswt')),
-        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', mcf='nmcf', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
+        ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', mcf='nmcf', msid='nmsid', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
                                 ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa')),
         ('sdec', 'sectors', dict(sf='nsf', sc='nsc', smode='nsmode', stimer='nstimer', sspd='nsspd', sfound='nsfound', slev='nslev', slc='nslc', sdest='nsdest')),
         ('shot', 'player', dict(fxset='nfxset')),
         ('fxd', 'fxs', dict(ax='nfxx', bx='nfxx', ay='nfxy', by='nfxy', cwx='-nfxx', cwy='-nfxy', fz='nfxz', fvz='nfxvz', ffl='nfxfl',
                             fxkd='nfxkd', fxfr='nfxfr', fxt='nfxt', fxr='nfxr'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
-         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
+         'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msid', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
          'sspd', 'sdest', 'slev', 'slc', 'ptel', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
          'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt', 'wpn', 'wpend', 'wsg', 'pstr', 'refire', 'wam'} | {'wn%d' % i for i in range(7)}
 
@@ -2577,9 +2590,11 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             if 'mdeaf' in vals: vals['mdeaf'][mr[imp]] = [o.get('deaf', 0.0) for o in spr if 'mon' in o and o['mon'] != thk.BALL]
             vals['mst'][mr[ball]] = thk.SID[thk.MOBJ[thk.BALL]['spawn']]; vals['mtics'][mr[ball]] = -1.0
             if 'mhp' in vals: vals['mhp'][mr[imp]] = [thk.MOBJ[t_]['health'] for t_ in MT_]
-            if 'mcf' in vals:                                    # an imp stands on its spawn sector's floor
+            if 'mz' in vals:                                     # an imp stands on its spawn sector's floor
                 fz = np.array([mp['S'][o['sec']]['f'] for o in spr if 'mon' in o], float)   # (by its sector: tests move imps)
-                vals['mcf'][mr[imp]] = fz[imp]; vals['mz'][mr[imp]] = fz[imp]
+                vals['mz'][mr[imp]] = fz[imp]
+                if 'mcf' in vals: vals['mcf'][mr[imp]] = fz[imp]
+                if 'msid' in vals: vals['msid'][mr[imp]] = np.array([o['sec'] for o in spr if 'mon' in o], float)[imp]
             if 'mcnt' in vals: vals['mcnt'][mr[imp]] = (np.arange(NI_) * 5) % 16
             if 'mdir' in vals: vals['mdir'][mr] = 8.0                   # no direction yet (DI_NODIR)
             for m_, r_ in enumerate(mr): vals['mone%d' % m_][r_] = 1.0

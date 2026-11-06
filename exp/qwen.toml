@@ -27,6 +27,8 @@ look_every = 0.5    # seconds between looks when nothing new happens (a new even
 temperature = 0.8
 repeat_penalty = 0  # taken off the logits of every token in its recent lines (against saying the same thing again)
 max_tokens = 40     # a line's length cap (tokens)
+sentences = 2       # a line ends after this many sentences
+repeat_words = 4    # a line sharing this many words in a row with one of its recent lines is dropped (0: off)
 history = 10        # earlier exchanges it remembers (its lines, your lines, what prompted them)
 
 # what it calls the monsters (Freedoom draws its own, but this is Doom talking)

@@ -39,7 +39,7 @@ def state(t, p):
 
 
 for vn in names:
-    cfg = dict(base); cfg.update(V[vn]); random.seed(0); torch.manual_seed(0)
+    cfg = dict(base); cfg.update(V.get(V[vn].get("base", ""), {})); cfg.update(V[vn]); random.seed(0); torch.manual_seed(0)
     out = []
     def on_text(kind, t):
         if kind == 'you': out.append(f'        > {t}')

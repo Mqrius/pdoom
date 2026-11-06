@@ -138,6 +138,7 @@ if QWEN:                                                    # Qwen, in its own t
         with feed_lock: feed.append((kind, t))
         if kind == 'tok': sys.stdout.write(t); sys.stdout.flush()
         elif kind == 'end': sys.stdout.write('\n'); sys.stdout.flush()
+        elif kind == 'retract': sys.stdout.write(' [dropped: a repeat]\n'); sys.stdout.flush()
         elif kind in ('you', 'info'): print(f'[{"you" if kind == "you" else "qwen"}] {t}', flush=True)
     facts = cm.Facts(c, x, pl, mrows, cm.load_cfg(QCFG).get('names', {}))
     qlog = (rec.logpath.replace('play_', 'qwen_') if rec is not None else os.path.join('logs', time.strftime('qwen_%Y%m%d_%H%M%S.log')))
@@ -159,6 +160,7 @@ if QWEN:                                                    # Qwen, in its own t
         for kind, t in items:
             if kind == 'tok': panel_lines[-1] += t
             elif kind == 'end': panel_lines.append('')
+            elif kind == 'retract': panel_lines[-1] = ''
             elif kind == 'pass':
                 if panel_lines[-1] != '' or (len(panel_lines) > 1 and panel_lines[-2] != ''): panel_lines.append('')
             elif kind == 'you': panel_lines[-1:] = ([panel_lines[-1]] if panel_lines[-1] else []) + ['> ' + t, '']

@@ -37,7 +37,7 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), llen=(0.0, 4096.0), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 1023.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
+              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, msid=(0.0, 1023.0), psid=(0.0, 1023.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
               am=(0.0, 200.0), hp=(0.0, 200.0), ap=(0.0, 200.0), pcap=(0.0, 300.0),
               shigh=HGT, sdest=HGT, ltx=(-8192.0, 8192.0), lty=(-8192.0, 8192.0), ltz=HGT, ltc=HGT, ltsid=(0.0, 1023.0),
               ltca=(-1.0, 1.0), ltsa=(-1.0, 1.0), slc=(0.0, 66.0), llt=(0.0, 2.0), lmx=(0.0, 15.0), lmn=(0.0, 15.0), ldk=(0.0, 35.0), lro=(0.0, 256.0),   # lights
