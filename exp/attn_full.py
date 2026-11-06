@@ -220,6 +220,10 @@ def _compile_vis(tex=False, control=False):
     wone = [I('w%d' % j) for j in range(NW)]
     # ---- column and pixel positions
     therm = [I('t%d' % i) for i in range(2 * W)]
+    # the peels' query: this column as a one-hot (differences of its thermometer: t_d = [d <= x]) and a constant 1. The
+    # keys hold each column's score directly, so the score is one product per key, not a sum over ~W thermometer ones
+    # (the fused kernel loops over the query's non-zeros: the peels cost ~0.25 ms a step that way)
+    colq = [therm[d] - therm[d + 1] for d in range(W - 1)] + [therm[W - 1], lit(1.0)] + [lit(0.0)] * (W - 1)
     u = I('u'); v = I('v')
     # which column a pixel is in: its index, matched by the table trick (score 2 i k - k^2: thinker.read), 4 channels
     # instead of W one-hots (the column tokens hold the keys)
@@ -284,27 +288,27 @@ def _compile_vis(tex=False, control=False):
         # and the list ran out early: a far black spot). Dropping such close lines instead hid walls you stand next to.
         inv_x = ia + ucol[x] * ib
         fx.append(c.sel(cov, 1.0 + (inv_x - c.relu(inv_x - 1152.0)) / 64.0 + sbias))
-    kx = [fx[0] + tb * 1e-5] + [fx[x] - fx[x - 1] for x in range(1, W)]
+    kx = fx                                                    # (column x's score; the tie-breaker: the constant dim)
     # exactly 0 on every other token (the engine skips only exact-zero keys; with the camera read through attention,
     # non-walls' keys came out ~1e-20 and every token became a peel candidate: 4 -> 45 ms a peel). Walls and sprites
     # are peeled into two lists, side by side in parallel heads: sprites no longer crowd walls out of theirs.
     isw = I('isw'); onlyw = isw - spr if tex else isw
     if tex: onlyw = onlyw - I('nopeel')                       # lines that draw nothing take no slot (invisible_lines)
-    key = [c.on(onlyw, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[:NL]]
-    keyS = [c.on(spr, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in wone[NL:]] if tex else None
+    key = [c.on(onlyw, k) for k in kx] + [c.on(onlyw, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[:NL]]
+    keyS = [c.on(spr, k) for k in kx] + [c.on(spr, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[NL:]] if tex else None
     # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
     # (>= 1). An empty peel then takes it decisively instead of a faint blend of every earlier token (garbage, and
     # slow: the engine adds the zero-score keys' share by a cumsum over all of them).
-    key[0] = key[0] + 0.5 * isply
+    key[W] = key[W] + 0.5 * isply
     wpen = [I('wng%d' % g) for g in range(WG)] if tex else []   # wall-list groups: -LAM where a line is not in group g
-    if tex: keyS[0] = keyS[0] + 0.5 * isply
+    if tex: keyS[W] = keyS[W] + 0.5 * isply
     if tex:
         # the grate list: lines with a see-through middle texture on either side, peeled into a short list of their own
         # (like the sprites), so the main list's entries test no posts: post tests per pixel no longer grow with K, and
         # a far grate needs no room in the main list
         issee = I('issee'); oneG = [wone[j] for j in SEEL]
-        keyG = [c.on(issee, k) for k in kx] + [lit(0.0)] * W + [w * -LAM for w in oneG]
-        keyG[0] = keyG[0] + 0.5 * isply
+        keyG = [c.on(issee, k) for k in kx] + [c.on(issee, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in oneG]
+        keyG[W] = keyG[W] + 0.5 * isply
     ff = fR + c.mul(left, fL - fR); fc = cR + c.mul(left, cL - cR)
     def th(h, solid, low=False):
         a, b = c.mul(h - e, ia), c.mul(h - e, ib)
@@ -406,9 +410,9 @@ def _compile_vis(tex=False, control=False):
         """n entries, nearest first: each attend takes the nearest unlisted token covering this column."""
         outs = []
         for k in range(n):
-            # attention normalises the query, and |therm| = sqrt(W): scale beta up by that, or near ties blend (3e6 /
-            # sqrt(W) left score gaps of ~3e-5 at a few logits)
-            out = c.attend(therm + chk, key_, ones + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W),
+            # attention normalises the query (|colq| ~ sqrt(2), more as walls are taken): beta 3e6 per unit of score, or
+            # near ties blend (score gaps of ~3e-5 at a few logits)
+            out = c.attend(colq + chk, key_, ones + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(2.0),
                            into=chk + [None] * len(payload))
             outs.append(out[len(ones):])
         return outs
@@ -445,7 +449,9 @@ def _compile_vis(tex=False, control=False):
         (top - h1 - e) inv up to (top - h0 - e) inv."""
         # entries without a see-through texture (tid 0) ask for a real one, whose posts their present = 0 discards:
         # every lookup then has an exact match (no near-miss blends, and the engine can bucket the keys by id)
-        po = column_of(tid + (1.0 - pres) * SEE0, ut, tpo[:2 * n], True, iscol)
+        # (an absent entry's tid and u are leftovers: it asks for SEE0's first column exactly, else its id is between
+        # ids and the engine cannot bucket the read: a 150k-key scan per column, ~0.9 ms)
+        po = column_of(c.sel(pres, tid) + (1.0 - pres) * SEE0, c.sel(pres, ut) + (1.0 - pres) * 0.5, tpo[:2 * n], True, iscol)
         return [c.mul(invc, top - e - h / SC) for h in po]
 
     def peel_group(n, g):
@@ -454,10 +460,10 @@ def _compile_vis(tex=False, control=False):
         fallback's 1/2), and only this group's lines' 'taken' channels are in the query and running totals, so the
         groups peel in the same layers (the depth is n, not K)."""
         grp = [j for j in range(NL) if j % WG == g]
-        q_ = therm + [check[j] if j % WG == g else lit(0.0) for j in range(NL)] + [lit(1.0 if h == g else 0.0) for h in range(WG)]
+        q_ = colq + [check[j] if j % WG == g else lit(0.0) for j in range(NL)] + [lit(1.0 if h == g else 0.0) for h in range(WG)]
         outs = []
         for k in range(n):
-            out = c.attend(q_, key + wpen, [wone[j] for j in grp] + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(W),
+            out = c.attend(q_, key + wpen, [wone[j] for j in grp] + payload, iscol * 50.0 - 25.0, beta=3e6 * np.sqrt(2.0),
                            into=[check[j] for j in grp] + [None] * len(payload))
             outs.append(out[len(grp):])
         return outs

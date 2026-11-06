@@ -105,10 +105,18 @@ def _buckets(qq, kq, vv, num, den, mm, scale):
     hit = (mm >= 104.0) & (ps[:, 0] - ps[:, 1] > 1e-3 * ps[:, 0].abs())
     ref, got = num / den[:, None], n2 / d2[:, None]
     errq = (ref - got).abs().max(1).values / ref.abs().max(1).values.clamp(min=1e-30)
-    good = hit & (errq < 1e-5)
+    # a query whose dense answer is itself a blend of two near-equal keys (top two within 104: both weights non-zero,
+    # e.g. a texture column sampled exactly on the boundary between two columns) gets one of them from the lookup, as a
+    # planned hard pick would: allowed, like hard picks' near-ties (the dense blend is garbage there anyway)
+    amb = torch.zeros_like(hit); mis = (hit & (errq >= 1e-5)).nonzero(as_tuple=True)[0]   # (only the mismatches:
+    for i in range(0, len(mis), 64):                                   # scoring every query against 459k keys at once
+        t2 = (qq[mis[i:i + 64]] @ kq * scale).topk(2, 1).values       # raised the plan's peak to 21 GB)
+        amb[mis[i:i + 64]] = (t2[:, 0] - t2[:, 1]) < 104.0
+    good = hit & ((errq < 1e-5) | amb)
     err = float(errq[hit].max()) if hit.any() else 0.0
     info = (f'{G} buckets of up to {Bmax}, {int((~hit).sum())} of {len(hit)} queries without a unique match, '
-            f'{int((hit & ~good).sum())} matched but not reproduced (max rel. diff {err:.2g})')
+            f'{int((hit & ~good).sum())} matched but not reproduced (max rel. diff {err:.2g}), '
+            f'{int((hit & amb & (errq >= 1e-5)).sum())} near-ties picked')
     # a lookup is one where >= 99% of all queries have a unique match that reproduces the probe exactly: never vacuous (a
     # head whose "id" patterns tie for most queries, like the peels' "taken" channels, fails), and one pixel on a texel
     # block's edge (the full softmax blends two blocks, the lookup takes the better one) no longer turns off the lookup
