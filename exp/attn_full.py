@@ -1445,7 +1445,9 @@ def world_stage(c):
     live = c.cstep(I('hp') - 0.5 - 2.0 * c.cstep(I('wis') - 0.5, S=100), S=100)
     onfl = c.cstep(c.cstep(I('pz') - sf + 0.5, S=100) + c.cstep(sf - I('pz') + 0.5, S=100) - 1.5, S=100)
     c.output('nsfound', c.on(issd, c.cstep(sfound + c.cstep(I('ssec') + is_(I('psid'), I('sdid')) + onfl + live - 3.5, S=100) - 0.5, S=100)))
-    c.exit_used = c.on(lcopy, AND(used, I('lexit')))           # (the exit switch, read by the player's last token)
+    # the exits (G_ExitLevel, G_SecretExitLevel): a switch (11; 51 secret) used or a line (52; 124 secret) walked over
+    xit = OR(AND(used, I('lexit')), AND(walked, I('lwexit')))
+    c.exit_used = c.on(lcopy, xit); c.exit_secret = c.on(lcopy, AND(xit, I('lsx')))   # (read by the player's last token)
     # switches (P_ChangeSwitchTexture, P_StartButton): on the switch line's copy, used -> on; an SR switch (62) goes
     # back after 35 tics (BUTTONTIME); the host copies swon to the wall token, which shows the SW2 texture
     isswc, swon, swt = I('isswc'), I('swon'), I('swt')
@@ -1723,11 +1725,13 @@ def player_stage(c):
     lt = I('ltic') + 1.0 - inter0; wrap35 = c.cstep(lt - 34.5, S=100)
     lsec = I('lsec') + wrap35; lt = lt - 35.0 * wrap35
     lm = I('lmod') + 1.0 - inter0; lm = lm - 32.0 * c.cstep(lm - 31.5, S=100)
-    # ---- the exit switch (line special 11): the tally starts (G_ExitLevel -> WI_Start: state 1, a second's pause,
+    # ---- an exit (switch 11, 51; walk-over 52, 124): the tally starts (G_ExitLevel -> WI_Start: state 1, a second's pause,
     # every count -1: not drawn)
-    xu = c.attend([lit(1.0)], [c.on(I('lcopy'), c.exit_used) * 2.0 + ispend], [c.on(I('lcopy'), c.exit_used)],
-                  ispend * 50.0 - 25.0, beta=1e3, keyon=[I('lcopy'), ispend])[0]
+    xu, xsec = c.attend([lit(1.0)], [c.on(I('lcopy'), c.exit_used) * 2.0 + ispend], [c.on(I('lcopy'), c.exit_used), c.exit_secret],
+                  ispend * 50.0 - 25.0, beta=1e3, keyon=[I('lcopy'), ispend])
     start = c.cstep(c.cstep(xu - 0.5, S=100) + live0 - 1.5, S=100)
+    # which exit (the host picks the next map at the tally's end: the secret one goes to E1M9)
+    c.output('nxsec', c.on(ispend, I('xsec') + c.sel(start, c.cstep(xsec - 0.5, S=100) - I('xsec'))))
     # ---- WI_updateStats: per state; use or fire newly pressed (acceleratestage) jumps to the end, and at the end
     # restarts (Doom: the next map; here the level again)
     s_ = I('wis'); st_ = [is_(s_, float(k)) for k in range(11)]
@@ -1808,7 +1812,7 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
                                  opy='nopy', pvh='npvh')),
         ('shot', 'player', dict(wst='nwst', wtics='nwtics', wdy='nwdy', refire='nrefire', prnd='nprnd', fst='nfst', ftics='nftics',
                                 wtid='nwtid', xlight='nxlight')),
-        ('pend', 'player', dict(hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0',
+        ('pend', 'player', dict(xsec='nxsec', hp='nhp', flook='nflook', fcnt='nfcnt', frage='nfrage', ftid='nftid', fu0='nfu0', fv0='nfv0',
                                 am='npam', sh='nsh', wpn='nwpn', wpend='nwpend', wsg='nwsg', pstr='npstr', wam='nwam', rk='nrk', ce='nce', ap='nap', at='nat', kb='nkb', ky='nky', kr='nkr',
                                 wcs='nwcs', kcnt='nkcnt', icnt='nicnt', scnt='nscnt', ltic='nltic', lsec='nlsec',
                                 lmod='nlmod', wis='nwis', wip='nwip', wck='nwck', wci='nwci', wcx='nwcx', wct='nwct',
@@ -1824,7 +1828,7 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
                             fxkd='nfxkd', fxfr='nfxfr', fxt='nfxt', fxr='nfxr'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
          'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
-         'sspd', 'slev', 'slc', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
+         'sspd', 'slev', 'slc', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
          'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt', 'wpn', 'wpend', 'wsg', 'pstr', 'refire', 'wam'} | {'wn%d' % i for i in range(7)}
 
 
@@ -1935,9 +1939,10 @@ def world_data():
     LD, S_, D_ = ml.LD, mp['S'], mp['D']; NS_ = len(S_)
     sp = np.array([L[3] for L in LD]); tag = np.array([float(L[4]) for L in LD])
     back = np.array([float(D_[L[6]]['sec']) if L[6] != -1 else -1.0 for L in LD])
-    line = dict(luse=np.isin(sp, [1, 117, 62, 23, 26, 27, 28, 11]) * 1.0, lexit=(sp == 11) * 1.0, ldr=np.isin(sp, [1, 117, 26, 27, 28]) * 1.0,
+    line = dict(luse=np.isin(sp, [1, 117, 62, 23, 26, 27, 28, 11, 51]) * 1.0, lexit=np.isin(sp, [11, 51]) * 1.0,
+                lwexit=np.isin(sp, [52, 124]) * 1.0, lsx=np.isin(sp, [51, 124]) * 1.0,   # (exits: walk-over 52, 124; secret 51, 124) ldr=np.isin(sp, [1, 117, 26, 27, 28]) * 1.0,
                 lkb=(sp == 26) * 1.0, lky=(sp == 27) * 1.0, lkr=(sp == 28) * 1.0, lfast=(sp == 117) * 1.0,
-                lsw=(sp == 62) * 1.0, lfl=(sp == 23) * 1.0, lwalk=np.isin(sp, [2, 88]) * 1.0, lwl=(sp == 88) * 1.0,
+                lsw=(sp == 62) * 1.0, lfl=(sp == 23) * 1.0, lwalk=np.isin(sp, [2, 88, 52, 124]) * 1.0, lwl=(sp == 88) * 1.0,
                 lwd=(sp == 2) * 1.0, ltag=tag, lbid=np.maximum(back, 0.0))
     nb = [set() for _ in range(NS_)]; box = np.array([[1e9, 1e9, -1e9, -1e9]] * NS_)
     for j, L in enumerate(LD):
@@ -2009,7 +2014,7 @@ HUD0 = (50.0, 100.0, 0.0)                                   # Doom's start (unti
 # 0..255: every draw is RNDTABLE at it plus a fixed offset per use), the fire button
 # the flash's thinker (Doom's second psprite), the gun's texture (frame, flash: copied back from the shot token so
 # the pixels have it from the start), the flash's extra light (A_Light1: one light level, everywhere)
-GAME = dict(wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), fxset=[0.0, 1.0], bfire=[0.0, 1.0], fst=(0.0, 60.0),
+GAME = dict(xsec=[0.0, 1.0], wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), fxset=[0.0, 1.0], bfire=[0.0, 1.0], fst=(0.0, 60.0),
             ftics=(-1.0, 10.0), wtid=(0.0, 1024.0), xlight=[0.0, 1.0],
             flook=(0.0, 2.0), fcnt=(0.0, 17.0), frage=(0.0, 70.0), ftid=(0.0, 1024.0), fu0=(0.0, 128.0), fv0=(0.0, 128.0),
             sh=(0.0, 50.0), rk=(0.0, 50.0), ce=(0.0, 300.0), at=[0.0, 1.0, 2.0], kb=[0.0, 1.0], ky=[0.0, 1.0], kr=[0.0, 1.0],

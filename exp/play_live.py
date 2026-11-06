@@ -29,6 +29,35 @@ lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
 st1 = next(t for t in af.mp['T'] if int(t[3]) == 1)          # player 1's start (MAP=E1Mn picks the level)
 P = np.array([float(st1[0]), float(st1[1])]); eye = af.lv.floor_under(*P) + ct.VIEW
 log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, np.radians(float(st1[2]))); x = x.cuda()
+# ---- levels: the tally's end goes to the next map (G_WorldDone); the player keeps health, armour, ammo, weapons and
+# the ready weapon (G_PlayerFinishLevel drops keys and power-ups), which comes up from the bottom (P_SetupPsprites).
+# A new map is a new network: this process ends and starts again with MAP set (the old one's GPU memory goes with it)
+NEXT = dict(E1M1='E1M2', E1M2='E1M3', E1M3='E1M4', E1M9='E1M4', E1M4='E1M5', E1M5='E1M6', E1M6='E1M7', E1M7='E1M8', E1M8='E1M1')
+TOO_BIG = {'E1M6', 'E1M7'}                                  # (need the visible-wall slots: NOTES, 'Other levels')
+CARRY = ['hp', 'ap', 'at', 'am', 'sh', 'rk', 'ce', 'wsg', 'wcs', 'wpn']
+CARRY_FILE = os.path.join('.cache', 'carry.json')
+FRESH = {k: float(x[pl, c.inputs[k]]) for k in CARRY + ['wst', 'wtics', 'wdy'] if k in c.inputs}   # (a death: a pistol start)
+if os.environ.get('PDOOM_CARRY') == '1' and os.path.isfile(CARRY_FILE):
+    import json, thinker as th_
+    cr = json.load(open(CARRY_FILE))
+    for k, v in cr.items():
+        if k in c.inputs: x[pl, c.inputs[k]] = float(v)
+    w_ = int(round(cr.get('wpn', 1)))                       # the ready weapon, raised from the bottom
+    x[pl, c.inputs['wst']], x[pl, c.inputs['wtics']], x[pl, c.inputs['wdy']] = th_.SID[th_.WEAPONS[w_]['up']], 1.0, 96.0
+    log(f'{af.MAP}: carried over {cr}')
+
+def next_level(secret):
+    import json
+    nxt = 'E1M9' if (secret and af.MAP == 'E1M3') else NEXT.get(af.MAP, 'E1M1')
+    while nxt in TOO_BIG: log(f'{nxt} does not fit the GPU yet: skipped'); nxt = NEXT[nxt]
+    carry = {k: float(x[pl, c.inputs[k]]) for k in CARRY if k in c.inputs}
+    fresh = af.MAP == 'E1M8'                                # (the episode's end: a new game)
+    os.makedirs('.cache', exist_ok=True); json.dump({} if fresh else carry, open(CARRY_FILE, 'w'))
+    log(f'{af.MAP} done: next {nxt} (compiling and planning it the first time takes minutes; then seconds)')
+    pygame.quit()
+    if rec is not None: rec.close()
+    env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1')
+    import subprocess; subprocess.Popen([sys.executable] + sys.argv, env=env); os._exit(0)
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
@@ -131,7 +160,11 @@ while running:
     sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
-    fb.apply(x, o * sc[:, None])                              # the next state (player, gun, face, movers), copied back
+    oc = o * sc[:, None]
+    if fb.rb is not None and float(oc[fb.rb, fb.col['nreborn']]) > 0.5 and float(x[pl, c.inputs['wis']]) > 0.5:
+        next_level(float(x[pl, c.inputs['xsec']]) > 0.5)     # (the tally's end: the next level)
+    if fb.apply(x, oc):                                       # the next state (player, gun, face, movers), copied back
+        for k, v in FRESH.items(): x[pl, c.inputs[k]] = v      # (died: the level again from a pistol start, as Doom)
     if snd: snd.tic(s0, snd.snap(x))
     sync(); tp.append(time.perf_counter())
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()

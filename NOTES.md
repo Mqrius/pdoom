@@ -51,8 +51,13 @@ let any opening overlapping the two eye heights through; and closed doors, gap 0
 **First release (owner, 2026-11-06):** done: autoaim, flickering lights (1, 12; not 8 glow, 17 fire), puffs and
 blood, berserk's red haze, **sound** (`exp/sound.py`: the host plays Doom's DS* lumps for what changed in the
 state the network hands back, as it shows the pixels; Doom's distance and stereo; `sound_test` checks the events
-against the state; `play_live ... mute` turns it off). Left: other levels (see 'Other levels'), level transitions,
-and Qwen integration (the owner: maybe the most important).
+against the state; `play_live ... mute` turns it off), **exits and level transitions** (switches 11, 51 secret;
+walk-over 52, 124 secret: `exit_lines_test`; at the tally's end play_live starts itself again as the next map
+(E1M3's secret exit: E1M9), carrying health, armour, ammo, weapons and the ready weapon (raised from the bottom);
+keys and power-ups dropped; a death restarts the level from a pistol start; E1M6-7 skipped until they fit; after
+E1M8 a new game. The transition itself is untested in the window). Left: Qwen integration (the owner: maybe the
+most important); sound ids from the network instead of the host's diffing (the owner's idea: the tokens that
+decide an event output its sound, as pixels output colours).
 **Playtest notes (owner, 2026-11-06), open:** a twitching sprite (the body on a pole, far ahead and right of the
 start: a snap note); ViZDoom missing geometry (snap note); vertical render glitches; fireballs may not fly
 diagonally down (unsure); 160x100 plays at ~30 fps, not the ~40 the frame time allows (the host's Python?); the
