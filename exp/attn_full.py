@@ -1315,7 +1315,7 @@ def monster_stage(c, mfloor):
                    (AND(opos, alive), lit(S_['pistol'])), (AND(ospos, alive), lit(S_['shotgn'])), (scratch, lit(S_['claw'])),
                    (throw, lit(S_['firsht'])), (AND(osarg, alive), lit(S_['sgtatk'])), (AND(owake, alive), dq(lambda i: i['ssee'])),
                    (AND(ochase, alive, c.cstep(2.5 - roll(100, 'v'), S=100)), dq(lambda i: i['sact']))):
-        hit_ = AND(f_, left); isnd = isnd + c.sel(hit_, v_); left = left - hit_
+        hit_ = c.cstep(f_ - (1.0 - left) - 0.5, S=100); isnd = isnd + c.sel(hit_, v_); left = left - f_   # (none before it)
     c.output('nmsnd', pick(c.sel(boom, lit(S_['firxpl'])), isnd))
     c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
     c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
@@ -1584,8 +1584,9 @@ def shot_stage(c):
     fxrec = []; FXR = thk.read(c, 'rndfx', prnd, isshot)          # (the effects' draws: z jitter, tics)
     rhit, rfx = [], []                                         # per ray: the nearest candidate's id (0: a wall) and depth
     for k_, R in enumerate(c.rays):
-        got_ = c.attend([lit(1.0)], [R['key']], [R['id'], R['d']] + R['fx'], isshot * 50.0 - 25.0, beta=1e3, keyon=R['keyon'])
-        rhit.append(got_[:2]); rfx.append(got_[2:])
+        got_ = c.attend([lit(1.0)], [R['key']], [R['id'], R['d']], isshot * 50.0 - 25.0, beta=1e3, keyon=R['keyon'])
+        rhit.append(got_)                                      # (the hit first: damage does not wait for the effects' point)
+        rfx.append(c.attend([lit(1.0)], [R['key']], R['fx'], isshot * 50.0 - 25.0, beta=1e3, keyon=R['keyon']))
         c.output('shid%d' % k_, got_[0]); c.output('shd%d' % k_, got_[1])
     for j in range(7):
         s_ = RW['v_%d' % (3 * j + 1)] - RW['v_%d' % (3 * j + 2)]
