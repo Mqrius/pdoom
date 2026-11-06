@@ -1013,22 +1013,31 @@ def monster_stage(c, mfloor):
         tr_ = L['ltr'] + (BR - ct.R)
         thg = AND(L['lthing'], gt(tr_ - (qx - L['lax'])), gt(tr_ + (qx - L['lax'])), gt(tr_ - (qy - L['lay'])), gt(tr_ + (qy - L['lay'])))
         blk[m] = [c.on(lcopy, OR(AND(tch, hit), thg))] * 8
-    # sight (Doom's P_CheckSight, simplified): the segment from monster m's eye (z + 42) to the player's (z + 41)
-    # crosses this line, and the line is one-sided or closed, or its opening lies wholly above or below both eyes.
+    # sight (Doom's P_CheckSight, per line): the segment from monster m's eye (z + 42) towards the player crosses this
+    # line at fraction f of the way; the line is one-sided or closed (gap <= 0), or its opening alone shuts Doom's window: the
+    # player's body spans [pz, pz + 56] at the far end, so the bottom (where floors differ) shuts it when
+    # (lbot - eye) / f >= pz + 56 - eye, the top when (ltop - eye) / f <= pz - eye. (Doom narrows one window over all
+    # lines crossed; per line this misses a bottom from one line and a top from another shutting it together.) With
+    # the sides' cross products sM, sP (opposite signs), f = |sM| / (|sM| + |sP|): the tests multiply instead of divide.
     # Masked middles (grates) do not block sight. In units of 64 map units (the cross products stay small on every token).
     PX64, PY64, PZ = I('px') * (SC / 64.0), I('py') * (SC / 64.0), I('pz')
     ax64, ay64, bx64, by64 = L['lax'] / 64.0, L['lay'] / 64.0, I('lbx') / 64.0, I('lby') / 64.0
     side = lambda ox, oy, dx_, dy_, qx_, qy_: c.mul(dx_, qy_ - oy) - c.mul(dy_, qx_ - ox)   # > 0: q left of o + t d
     XOR = lambda a_, b_: OR(AND(a_, 1.0 - b_), AND(b_, 1.0 - a_))
     sbs = []
-    sP = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64))   # the player's side of the line (every slot's)
+    sPr = side(ax64, ay64, bx64 - ax64, by64 - ay64, PX64, PY64); sP = gt(sPr)   # the player's side (every slot's)
+    aP = c.relu(sPr) + c.relu(-sPr)
+    fdif = gt(c.relu(dz) + c.relu(-dz) - 0.5)                 # floors differ (Doom tests the bottom only then)
+    dzc = I('lfc') - I('lbc'); cdif = gt(c.relu(dzc) + c.relu(-dzc) - 0.5)   # (ceilings: the top)
     for j in range(MSLOT):
         mx, my, zm = gotm[3 * j] / 64.0, gotm[3 * j + 1] / 64.0, gotm[3 * j + 2]
-        sM = gt(side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my))
+        sMr = side(ax64, ay64, bx64 - ax64, by64 - ay64, mx, my); sM = gt(sMr)
         sA = gt(side(mx, my, PX64 - mx, PY64 - my, ax64, ay64)); sB = gt(side(mx, my, PX64 - mx, PY64 - my, bx64, by64))
-        eM, eP = zm + 42.0, PZ + 41.0
-        lo_e = eM - c.relu(eM - eP); hi_e = eM + c.relu(eP - eM)
-        shut = OR(1.0 - L['l2s'], gt(-gap, EH), gt(lo_e - L['ltop'], EH), gt(L['lbot'] - hi_e, EH))
+        eM = zm + 42.0; aM = c.relu(sMr) + c.relu(-sMr); den = aM + aP
+        # (c.mul's first factor must stay above about -K: the magnitudes go first, the heights can be -200)
+        bot = gt(c.mul(den, L['lbot'] - eM) - c.mul(aM, PZ + 56.0 - eM) + 1e-3)   # (>=: Doom shuts on topslope <= bottomslope)
+        top = gt(c.mul(aM, PZ - eM) - c.mul(den, L['ltop'] - eM) + 1e-3)
+        shut = OR(1.0 - L['l2s'], gt(EH - gap), AND(fdif, bot), AND(cdif, top))   # (a closed door: bottom >= top)
         sbs.append(AND(XOR(sM, sP), XOR(sA, sB), shut, L['lw']))
     sblk = [c.on(mcg[gof(m)], sbs[jof(m)]) for m in range(NI)]
     # ---- one decision token per mover: its own state by id; which of its 8 moves some line copy blocks: one read

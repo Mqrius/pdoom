@@ -41,9 +41,14 @@ raising, refire spread, P_CheckAmmo, pellets), the full status bar (numbers, sma
 height, and tries 5.6 degrees left and right); no infighting (monster attacks only hit the player); no gibs for the
 new monster types; the chainsaw cycle is 9 tics (Doom's 0-tic row); weapon pickups switch a tic late; melee does not
 turn the player to the target; no reaction time (Doom: 8 tics before a first missile); no screen melt, no sounds;
-monsters do not open doors; sight is a simplified P_CheckSight; sprites take their light from their spawn sector.
-**Playtest wishes (owner, 2026-11-06):** blood particles where a shot hits a monster (Doom's P_SpawnBlood), so hits
-are obvious; more playtest notes to come.
+monsters do not open doors; sight is Doom's P_CheckSight per line (each line's opening tested alone against the
+window to the player's body: two lines shutting it together are missed; `sight_test` saw none in 1,740 cases); sprites
+take their light from their spawn sector.
+**Playtest wishes (owner, 2026-11-06):** blood where a shot hits a monster (Doom's P_SpawnBlood) and puffs where it
+hits a wall (P_SpawnPuff), so hits are obvious. Fixed: random damage from gunners below a ledge (the old sight test
+let any opening overlapping the two eye heights through; and closed doors, gap 0, did not block).
+**First release (owner, 2026-11-06):** autoaim, flickering lights, puffs and blood, sound (event ids out, the host
+plays them), then wiring in Qwen (babyagi-inside keeps native Qwen in dims 0-2047 and its compiled state beside it).
 
 ## Token layout (in sequence order; `af.layout(c)`)
 1. **Prefix (cached by the engine, never per frame):** period tokens (wraps), texture tokens (every texture at native
@@ -76,6 +81,14 @@ are obvious; more playtest notes to come.
   ~0.1 ms: removing layers by itself saves little.
 - Critical path (`exp/depth.py`): walls 1-13, peel 14-36, hit 37-46, spans 46-61, then **the shot reads the
   crosshair column (61)**, monsters 67-76, player 76-79. All gameplay waits for the renderer; pixels end at 73.
+- **35 FPS budget (2026-11-06, `exp/pix_ceiling.py`, `graph_prof.py`):** a frame must fit 28.6 ms; it is 48: start
+  5.7 ms (zeroing last frame's writes in place), layers 41, read-back 2.1. All 64,000-query pixel heads together are
+  only **10.4 ms** (layers 64, 55, 7, 58, 60, 53...): free pixel lookups would still leave ~37.6 ms. So warp-per-query
+  alone cannot reach 35; it needs all of: faster pixel heads (~-5), no start zeroing (first writes assign instead
+  of add, ~-5), read-back overlapped with the next frame (~-2), and the rest from overlapping logic with rendering
+  (two streams, one tic of lag) or fewer small layers (~43 layers of ~0.2 ms floor = ~8 ms). Game layers 0-9 ~11 ms
+  (MLP-heavy: copies, mpair). (Timing one head's graph repeatedly corrupts the residual: heads add. Restore the
+  head's output channels on its query tokens between timings, as pix_ceiling does; x is 8.3 GB, no full copy.)
 - 160x100: not measured since the gameplay steps (was ~20 ms before them).
 - Channels 13.4k of 16,384 (the residual doubles past it; 12,288 would need <= 12,286); x is 127k frame tokens x
   16,384 = 8.3 GB (38.7k of them post tokens).
@@ -185,6 +198,8 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
   per pixel less, and every table read gets bucketed too.
 
 ## Pitfalls already paid for (do not relearn)
+- `c.mul(a, b)` is exact only while a > ~-K (K = 20: a silu gate on K + a). Put the factor that cannot go very
+  negative first (sight's cross-product magnitudes, not its height differences: those made far ledge sights fail).
 - **Exact zeros are what the engine skips:** a key is a candidate if non-zero at all, a query open if its gate is
   above -20, an MLP unit skipped only if its gate or up inputs are exactly 0 (|x| < 1e-20). Gate values by input
   flags with `c.on(flag, x)` (exactly 0 where the flag is 0). After a structural change run `graph_prof` and look
@@ -247,7 +262,7 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
   real Doom), `col_check.py snap.npz | x y deg` (wrong-wall columns vs the ray cast; DBGCOL=1: the column's list,
   runs, the matched run), `col_sweep.py W H K [poses]`, `hud_snap.py W H K state=value...`, `truth25.py`, `real.py`.
 - **Tests: `exp/suite.py W H K [tests]`** runs them all in one process on one shared plan (~4.5 minutes after a code
-  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
+  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each
