@@ -1,6 +1,8 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K] [imp] [mute]   (default 160 100 24; imp: an imp stands in front of the start, awake; mute: no
-sound; MAP=E1Mn: another level, see NOTES)
+play_live.py [W H K] [imp] [mute] [qwen]   (default 160 100 24; imp: an imp stands in front of the start, awake; mute: no
+sound; qwen: Qwen comments beside the game, exp/commentator.py; MAP=E1Mn: another level, see NOTES)
+With qwen: Enter: say something to it (Enter sends, Esc cancels; or type a line in the terminal), [ quieter, ] chattier,
+its knobs and prompt in exp/qwen.toml (edit it while playing).
 Space or E: use (doors, lift switches). Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
 exp/replay.py rebuilds any frame). Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
@@ -12,7 +14,8 @@ logic; it plays the sound ids the network outputs: exp/sound.py).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
 import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
-IMP = 'imp' in sys.argv[1:]; MUTE = 'mute' in sys.argv[1:]; nums = [a for a in sys.argv[1:] if a not in ('imp', 'mute')]
+IMP = 'imp' in sys.argv[1:]; MUTE = 'mute' in sys.argv[1:]; QWEN = 'qwen' in sys.argv[1:]
+ARGV = list(sys.argv); nums = [a for a in sys.argv[1:] if a not in ('imp', 'mute', 'qwen')]
 W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '24'])
 sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
@@ -57,7 +60,7 @@ def next_level(secret):
     pygame.quit()
     if rec is not None: rec.close()
     env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1')
-    import subprocess; subprocess.Popen([sys.executable] + sys.argv, env=env); os._exit(0)
+    import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); os._exit(0)
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
@@ -75,8 +78,9 @@ bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k
 bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
 
 log('opening the window'); S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
-pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
-pygame.event.set_grab(True); pygame.mouse.set_visible(False)
+PANEL = 420 if QWEN else 0                                  # Qwen's words, beside the game
+pygame.init(); screen = pygame.display.set_mode((size[0] + PANEL, size[1])); pygame.display.set_caption('p(Doom)')
+if not int(os.environ.get('FRAMES', 0)): pygame.event.set_grab(True); pygame.mouse.set_visible(False)   # (FRAMES: a test, no grab)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
 SNAPS = os.path.join('exp', 'snaps')
 
@@ -125,12 +129,74 @@ def inspect(a):
 
 
 rec = playrec.Recorder(c, x, pl, mrows, dict(imp=IMP)) if os.environ.get('REC', '1') != '0' else None
+com = None
+if QWEN:                                                    # Qwen, in its own thread (it loads while the game runs)
+    import threading, commentator as cm
+    QCFG = os.path.join('exp', 'qwen.toml')
+    feed = []; feed_lock = threading.Lock()                 # what the panel shows: (kind, text)
+    def on_text(kind, t):
+        with feed_lock: feed.append((kind, t))
+        if kind == 'tok': sys.stdout.write(t); sys.stdout.flush()
+        elif kind == 'end': sys.stdout.write('\n'); sys.stdout.flush()
+        elif kind in ('you', 'info'): print(f'[{"you" if kind == "you" else "qwen"}] {t}', flush=True)
+    facts = cm.Facts(c, x, pl, mrows, cm.load_cfg(QCFG).get('names', {}))
+    qlog = (rec.logpath.replace('play_', 'qwen_') if rec is not None else os.path.join('logs', time.strftime('qwen_%Y%m%d_%H%M%S.log')))
+    com = cm.Commentator(QCFG, on_text, qlog, log=log)
+    def stdin_lines():                                      # (a line typed in the terminal goes to it too)
+        try:
+            for ln in sys.stdin:
+                if ln.strip(): com.say(ln.strip())
+        except (OSError, ValueError): pass
+    threading.Thread(target=stdin_lines, daemon=True).start()
+    pfont = pygame.font.SysFont('consolas', 15); typing = None
+    panel_lines = ['']                                      # the panel's text: a pass is a line break (runs: one)
+
+    def panel_feed():
+        with feed_lock: items = list(feed); feed.clear()
+        for kind, t in items:
+            if kind == 'tok': panel_lines[-1] += t
+            elif kind == 'end': panel_lines.append('')
+            elif kind == 'pass':
+                if panel_lines[-1] != '' or (len(panel_lines) > 1 and panel_lines[-2] != ''): panel_lines.append('')
+            elif kind == 'you': panel_lines[-1:] = ([panel_lines[-1]] if panel_lines[-1] else []) + ['> ' + t, '']
+            elif kind == 'info': panel_lines[-1:] = ([panel_lines[-1]] if panel_lines[-1] else []) + ['(' + t + ')', '']
+        del panel_lines[:-200]
+
+    def draw_panel():
+        r = pygame.Rect(size[0], 0, PANEL, size[1]); screen.fill((12, 12, 12), r)
+        rows = []
+        for ln in panel_lines:                              # wrapped to the panel
+            col = (120, 200, 255) if ln.startswith('> ') else (130, 130, 130) if ln.startswith('(') else (255, 190, 90)
+            cur = ''
+            for w_ in ln.split(' '):
+                if cur and pfont.size(cur + ' ' + w_)[0] > PANEL - 16: rows.append((cur, col)); cur = w_
+                else: cur = (cur + ' ' + w_) if cur else w_
+            rows.append((cur, col))
+        foot = [(f'> {typing}_', (120, 200, 255))] if typing is not None else \
+               [(f'Enter: talk  [ quieter  ] chattier  bias {com.cfg.get("pass_bias", 0) + com.bias_adj:+.1f}', (90, 90, 90))]
+        if not com.ready: foot = [(f"({com.cfg.get('name', 'Qwen')} is loading...)", (90, 90, 90))] + foot
+        nrow = (size[1] - 8) // 18 - len(foot) - 1
+        for i, (t, col) in enumerate(rows[-nrow:] + [('', (0, 0, 0))] + foot):
+            screen.blit(pfont.render(t, True, col), (size[0] + 8, 4 + 18 * i))
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
 paused = False; prof = []
 while running:
     nf += 1; running = not MAXF or nf < MAXF
     for ev in pygame.event.get():
+        if com is not None and typing is not None:             # talking to Qwen: the keys are text, the game goes on
+            if ev.type == pygame.TEXTINPUT: typing += ev.text
+            elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_BACKSPACE: typing = typing[:-1]
+            elif ev.type == pygame.KEYDOWN and ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                if typing.strip(): com.say(typing.strip())
+                typing = None
+            elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE: typing = None
+            elif ev.type == pygame.QUIT: running = False
+            continue
+        if com is not None and ev.type == pygame.KEYDOWN:
+            if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER): typing = ''; continue
+            if ev.key == pygame.K_LEFTBRACKET: com.nudge(+0.5)
+            if ev.key == pygame.K_RIGHTBRACKET: com.nudge(-0.5)
         if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE): running = False
         if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F2 and rec is not None:
             rec.mark(); log(f'mark at tic {len(rec.P) - 1}')
@@ -141,6 +207,7 @@ while running:
     if paused:                                                 # back: from the centre, so the mouse does not jump the view
         paused = False; pygame.mouse.set_pos(centre); pygame.event.clear(); t_last = time.time(); continue
     k = pygame.key.get_pressed()
+    if com is not None and typing is not None: k = [False] * len(k)   # (typing: no keys for the game)
     fwd = int(k[pygame.K_w] or k[pygame.K_UP]) - int(k[pygame.K_s] or k[pygame.K_DOWN])
     side = int(k[pygame.K_d]) - int(k[pygame.K_a])
     turn = int(k[pygame.K_LEFT]) - int(k[pygame.K_RIGHT])
@@ -149,13 +216,13 @@ while running:
     if pygame.mouse.get_focused(): pygame.mouse.set_pos(centre)
     b = ct.button_inputs(fwd, side, turn, mouse)
     x[pl, bidx] = torch.tensor([b[n] for n in bnames], device='cuda', dtype=x.dtype)
-    x[pl, bfire] = float(pygame.mouse.get_pressed()[0] or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
+    x[pl, bfire] = float((pygame.mouse.get_pressed()[0] and not (com and typing is not None)) or k[pygame.K_LCTRL] or k[pygame.K_RCTRL])   # fire
     if buse is not None: x[pl, buse] = float(k[pygame.K_SPACE] or k[pygame.K_e])               # use: doors, switches
     for n_, key_ in (('bw1', pygame.K_1), ('bw2', pygame.K_2), ('bw3', pygame.K_3)):        # weapons: 1 fist / chainsaw,
         if n_ in c.inputs: x[pl, c.inputs[n_]] = float(k[key_])                              # 2 pistol, 3 shotgun
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
-    sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
+    sync = torch.cuda.current_stream().synchronize; sync(); tp = [time.perf_counter()]   # (this stream only: Qwen has its own)
     o = eng(x, OC, dirty=dirty)                               # only the rows the host writes change
     sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
@@ -163,19 +230,25 @@ while running:
     oc = o * sc[:, None]
     if fb.rb is not None and float(oc[fb.rb, fb.col['nreborn']]) > 0.5 and float(x[pl, c.inputs['wis']]) > 0.5:
         next_level(float(x[pl, c.inputs['xsec']]) > 0.5)     # (the tally's end: the next level)
+    n_snd = len(snd.log) if snd else 0
     if snd: snd.tic(oc, SC0, x)
     if fb.apply(x, oc):                                       # the next state (player, gun, face, movers), copied back
         for k, v in FRESH.items(): x[pl, c.inputs[k]] = v      # (died: the level again from a pistol start, as Doom)
     sync(); tp.append(time.perf_counter())
+    if com is not None:                                       # the game as words for Qwen (phase 0: the host writes them)
+        facts.update(x, [n_ for _, n_ in snd.log[n_snd:]] if snd else ()); com.look_at(*facts.dashboard(), facts.ver)
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
     tp.append(time.perf_counter())
     surf = pygame.surfarray.make_surface(a.transpose(1, 0, 2))
-    screen.blit(pygame.transform.scale(surf, size), (0, 0)); pygame.display.flip()
+    screen.blit(pygame.transform.scale(surf, size), (0, 0))
+    if com is not None: panel_feed(); draw_panel()
+    pygame.display.flip()
     tp.append(time.perf_counter()); prof.append(np.diff(tp))
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
     t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
+if com is not None: com.stop()
 pygame.quit()
 if rec is not None: rec.close()
-if MAXF: print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
+if MAXF: print('DONE'); print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
