@@ -25,8 +25,8 @@ x[mrows[MI], ch('mhp')] = 1000.0                                                
 x[pl, ch('hp')] = 200.0
 fb = af.Feedback(c, x, 4)
 CROW = int(84 * af.HT / 200); crow = [lay['pix'] + CROW * af.W + k for k in range(af.W)]
-OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs[k])) for k in ('shid', 'shd')]
-eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4] + OC[-2:])] + fb.plan_outs())
+OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs['shid%d' % r])) for r in range(8)] + [next(iter(c.outputs['shd%d' % r])) for r in range(8)]
+eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs() + [([lay['shot']], OC[-16:])])
 eng.capture(x); DIRTY = fb.dirty.cuda()
 G = lambda k: float(x[pl, ch(k)]); R = th._state_rows(); RND = th.RNDTABLE; A = th.ACTIONS; WP = th.WEAPONS
 IMPID = af.NL + i + 1
@@ -44,7 +44,7 @@ for t in range(190):
     fire = act_ == 'fire'; x[pl, ch('bfire')] = float(fire)
     prnd = int(round(G('prnd'))); hp0 = float(x[mrows[MI], ch('mhp')])
     o = eng(x, OC, dirty=DIRTY); o = o * (BALL / o[:, :1])
-    shid = o[crow, -2].cpu().numpy(); shd = o[crow, -1].cpu().numpy()
+    shid = o[lay['shot'], -16:-8].cpu().numpy(); shd = o[lay['shot'], -8:].cpu().numpy()   # per ray (7: the accurate centre)
     fb.apply(x, o)
     # ---- Doom's psprites (the reference)
     r = ref; owns = [1, 1, G('wsg') > 0.5, G('wcs') > 0.5]
@@ -75,7 +75,7 @@ for t in range(190):
         for j in range(7 if a == 'fireshotgun' else 1):
             s_ = RND[(prnd + 3 * j + 1) % 256] - RND[(prnd + 3 * j + 2) % 256]
             if a == 'firepistol' and r['refire'] == 0: s_ = 0
-            col = int(np.floor(af.W // 2 - s_ * (2 * np.pi / 16384) * (af.W / 2) + 0.5))
+            col = 7 if (j == 0 and a == 'firepistol' and r['refire'] == 0) else j   # (the shot's ray)
             if int(round(shid[col])) != IMPID: continue
             if a in ('punch', 'saw') and shd[col] * af.SC >= 84.0: continue
             rd = RND[(prnd + 3 * j + 3) % 256]

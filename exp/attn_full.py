@@ -294,6 +294,49 @@ def _compile_vis(tex=False, control=False):
     # are peeled into two lists, side by side in parallel heads: sprites no longer crowd walls out of theirs.
     isw = I('isw'); onlyw = isw - spr if tex else isw
     if tex: onlyw = onlyw - I('nopeel')                       # lines that draw nothing take no slot (invisible_lines)
+    if hud and control:
+        # ---- the shot's rays (Doom's P_LineAttack / PTR_ShootTraverse, no autoaim yet: slope 0), off the renderer.
+        # Each pellet's direction is a screen coordinate u (its spread, (P_Random() - P_Random()) << 18, from the same
+        # random draws the shot token makes: the player token reads them, every wall and sprite reads them from it);
+        # ray 7 is the accurate centre. Along each ray, a wall is a candidate where it blocks the bullet's height
+        # (one-sided; or floors differ and the opening's bottom is above shootz = feet + 36; or ceilings differ and its
+        # top is below), a thing where the ray crosses its box (radius across the ray), shootz is within its height,
+        # it is shootable and within range (2048). The shot token takes the nearest candidate per ray (one hard pick
+        # each): a thing is hit, a wall stops the bullet.
+        cI = lambda n: ct.inp(c, n)
+        RWp = thk.read(c, 'rndw', cI('prnd'), isply)
+        dl_ = [(RWp['v_%d' % (3 * j + 1)] - RWp['v_%d' % (3 * j + 2)]) * (2.0 * np.pi / 16384.0) for j in range(7)]
+        us_ = [d_ + c.mul(c.mul(d_, d_), d_) * (1.0 / 3.0) for d_ in dl_]   # u = tan(angle) to within 2 a^5 / 15 (< 1e-6)
+        uw = c.attend([lit(1.0)], [isply], us_, isw * 50.0 - 25.0, beta=1e3)
+        rays = list(uw) + [lit(0.0)]                          # (ray 7: u = 0)
+        shootz = cI('pz') + 36.0
+        gtz = lambda a: c.cstep(c.clamp1(a * 0.01), S=1e3)   # a > 0, map units
+        fdiff = c.cstep(c.relu(SR[0] - SL[0]) + c.relu(SL[0] - SR[0]) - 0.5, S=100)
+        cdiff = c.cstep(c.relu(SR[1] - SL[1]) + c.relu(SL[1] - SR[1]) - 0.5, S=100)
+        blk = c.cstep(os + c.sel(fdiff, gtz(mf - shootz)) + c.sel(cdiff, gtz(shootz - mc)) - 0.5, S=100)
+        # things: centre (the sprite token's own position), box, bottom (a monster's mz, else its sector floor), height
+        tax, tay = E({c.inputs['ax']: 1.0}), E({c.inputs['ay']: 1.0})
+        rx_, ry_ = tax - px, tay - py
+        pT = c.mul(rx_, sa) - c.mul(ry_, ca); dT = c.mul(rx_, ca) + c.mul(ry_, sa)   # across and along the view
+        reff = c.mul(c.relu(ca) + c.relu(-ca) + c.relu(sa) + c.relu(-sa), cI('thr') * (1.0 / SC))
+        tz = SR[0] + c.on(ismon, cI('mz') - SR[0])
+        zok = c.cstep(c.cstep(shootz - tz + 0.5, S=100) + c.cstep(tz + cI('thh') - shootz + 0.5, S=100) - 1.5, S=100)
+        inr = c.cstep(c.cstep(dT * SC - 1.0, S=100) + c.cstep(2048.0 - dT * SC, S=100) - 1.5, S=100)
+        tok_ = c.cstep(spr + c.cstep(sR[13] - 0.5, S=100) + zok + inr - 3.5, S=100)   # a shootable thing, height and range
+        invT = ct.recip_(c, dT, 1.0 / SC, 4096.0 / SC)
+        cap = lambda z: (z - c.relu(z - 1152.0)) / 64.0
+        c.rays = []
+        for r_ in rays:
+            cA, cB = pA + c.mul(r_, qA), pB + c.mul(r_, qB)
+            cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
+                  c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
+            wc = c.cstep(cov + blk + onlyw - 2.5, S=100)
+            xT = pT + c.mul(r_, dT)                            # the ray's offset from the thing's centre (x depth)
+            box = c.cstep(c.cstep(reff - xT, S=1e4) + c.cstep(reff + xT, S=1e4) - 1.5, S=100)
+            tc = c.cstep(tok_ + box - 1.5, S=100)
+            sc_ = c.sel(wc, 1.0 + cap(ia + c.mul(r_, ib))) + c.sel(tc, 1.0 + cap(invT) + 2e-5)
+            c.rays.append(dict(key=c.on(isw, sc_) + 0.5 * isply, hit=c.on(isw, tc),
+                               id=c.on(isw, c.sel(tc, dig[0] * 256.0 + dig[1] * 16.0 + dig[2])), d=c.on(isw, c.sel(tc, dT))))
     key = [c.on(onlyw, k) for k in kx] + [c.on(onlyw, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[:NL]]
     keyS = [c.on(spr, k) for k in kx] + [c.on(spr, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[NL:]] if tex else None
     # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
@@ -652,9 +695,6 @@ def _compile_vis(tex=False, control=False):
         rkey = [2.0 * z - ispost for z in ind] + [d_ * 2 ** 0.5 for d_ in pdig] + [prio, pad]
         ohp = onehots(c.sel(rpres, rtid) + (1.0 - rpres) * SEE0)   # the texture's id digits, once per run
         rvals = [rt, rl, rtop, rsy, ru, rpres, rid] + ohp[0] + ohp[1]
-        YC = int(84 * HT / 200)                               # the crosshair's row: the shot's key (shootable only)
-        sc_ = c.sel(rshoot, ind[YC])
-        skey = [2.0 * sc_ - ispost] + [d_ * 2 ** 0.5 for d_ in pdig] + [prio, pad]
         c.dbg_post = dict(lo=lo_v, hi=hi_v, rB=rB, rT=rT, iB=iB, iT=iT, pres=rpres, prio=prio, nrows=sum(ind, lit(0.0)),
                           ppost=rpo[0], ppost1=rpo[1], ppost2=rpo[2], ppost3=rpo[3])   # (debugging: exp/post_dbg.py)
         c.pool(None)
@@ -792,13 +832,7 @@ def _compile_vis(tex=False, control=False):
                     keyon=[ispost])
     t_s, shade_s, top_s, sy_s, ut_s, pres_s, id_s = win_[:7]; oh_s = (win_[7:7 + NH], win_[7 + NH:])
     c.dbg_pix = dict(pres=pres_s, id=id_s, t=t_s, top=top_s, ohsum=sum(oh_s[0], lit(0.0)), row0=rowq[0] + 0.0)
-    if hud:                                                    # the crosshair row aims the gun: the nearest shootable
-        # sprite there (Doom's hitscan passes through everything else: fireballs, corpses, decorations, grates), within
-        # its clip window; its id (0: none) and depth (melee range)
-        iscrow = I('iscrow')
-        shw = c.attend([lit(1.0)] + qdig + [lit(1.0), lit(0.0)], skey, [rid, rt], iscrow * 50.0 - 25.0, beta=2e6,
-                       keyon=[ispost])
-        c.output('shid', shw[0]); c.output('shd', shw[1])
+    if hud:
         c.output('dbg_vsid', id_s)                             # (the sprite it shows: exp/shoot_through.py)
     vt_s = c.mul(sy_s, (top_s - e - c.mul(v, t_s)) * SC) + HALF
     tex_s = fetch(None, ut_s, vt_s, alpha=True, oh=oh_s)
@@ -1336,13 +1370,19 @@ def shot_stage(c):
     melee = OR(fpu, fsa)
     on_j = [OR(fpi, fsg, fpu, fsa)] + [fsg] * 6
     dmgs, hs = [], [[] for _ in ids]
+    rhit = []                                                  # per ray: the nearest candidate's id (0: a wall) and depth
+    for k_, R in enumerate(c.rays):
+        got_ = c.attend([lit(1.0)], [R['key']], [R['id'], R['d']], isshot * 50.0 - 25.0, beta=3e6,
+                        keyon=[I('isw'), I('isply')])
+        rhit.append(got_)
+        c.output('shid%d' % k_, got_[0]); c.output('shd%d' % k_, got_[1])
     for j in range(7):
         s_ = RW['v_%d' % (3 * j + 1)] - RW['v_%d' % (3 * j + 2)]
         if j == 0: s_ = c.sel(OR(spread0, fsg, fpu, fsa), s_)
-        col = float(W // 2) - s_ * (2.0 * np.pi / 16384.0) * (W / 2.0)   # (P_Random() - P_Random()) << 18 BAM -> column
-        sid_, sd_ = c.attend([col, lit(1.0), lit(thk.QC), lit(0.0)], [I('qk1'), I('qk2'), lit(0.0), I('qkpad')],
-                             [c.outputs['shid'], c.outputs['shd']], isshot * 50.0 - 25.0,
-                             beta=1e3 * float(np.sqrt((W - 1) ** 2 + 1.0 + thk.QC ** 2)))
+        sid_, sd_ = rhit[j]
+        if j == 0:                                             # (the accurate pistol: the centre ray)
+            acc = 1.0 - OR(spread0, fsg, fpu, fsa)
+            sid_, sd_ = (sid_ + c.sel(acc, rhit[7][0] - sid_), sd_ + c.sel(acc, rhit[7][1] - sd_))
         inr = 1.0 - c.sel(melee, c.cstep(sd_ * SC - 64.0 - 20.0, S=100))   # melee: within 64 of its edge (radius ~20)
         r3 = RW['v3_%d' % (3 * j + 3)]; r10 = RW['v10_%d' % (3 * j + 3)]
         d_ = c.sel(OR(fpi, fsg), 5.0 * (r3 + 1.0)) + c.sel(fpu, c.mul(2.0 * (r10 + 1.0), 1.0 + 9.0 * I('pstr'))) + \
@@ -1887,7 +1927,9 @@ def onehot_families(c):
     one input (any member non-zero: all may be), so tokens that differ only in which member is set share an input
     pattern. Without this every pixel (row one-hot x column) and post token was its own pattern: 124k patterns, the
     analysis' tables over 10 GB."""
-    fams = [[k for k in c.inputs if k.startswith(pf) and k[len(pf):].isdigit()] for pf in ('ry', 'psl', 'ppj', 'pch', 'pcl')]
+    fams = [[k for k in c.inputs if k.startswith(pf) and k[len(pf):].isdigit()]
+            for pf in ('ry', 'psl', 'ppj', 'pch', 'pcl', 'qrh', 'qrl', 'qlh', 'qll')]   # (+ sector ids: a monster placed
+                                                                       # in another sector stays inside the plan)
     return [[c.inputs[k] for k in f] for f in fams if len(f) > 1]
 
 
@@ -2033,7 +2075,8 @@ def _key(*extra):
     main = os.path.abspath(getattr(sys.modules.get('__main__'), '__file__', '') or '')   # (the script itself: not part
     for f in sorted({os.path.abspath(m.__file__) for m in list(sys.modules.values()) if getattr(m, '__file__', None)} - {main}):   # of the network)
         if f.startswith(root) and '.venv' not in f and f.endswith('.py') and os.path.isfile(f): h.update(f.encode()); h.update(open(f, 'rb').read())
-    spr = [(o.get('x'), o.get('y'), o.get('sec')) for o in tex_data()[3]]
+    # (movers' positions are inputs only: a monster moved, even into another sector, compiles to identical weights)
+    spr = [(o.get('x'), o.get('y'), o.get('sec')) for o in tex_data()[3] if 'mon' not in o]
     h.update(repr((W, HT, K, [(e, os.environ.get(e)) for e in ENVS], spr, extra)).encode())
     return h.hexdigest()[:16]
 
@@ -2076,10 +2119,37 @@ def compile_vis(tex=False, control=False):
                    lambda r, p: pickle.dump(r, open(p, 'wb'), protocol=pickle.HIGHEST_PROTOCOL), lambda p: pickle.load(open(p, 'rb')))
 
 
+_suite = {}                                                  # exp/suite.py: one shared plan for the tests
+
+
+def circuit_sig(c):
+    """Which circuit this is, for the suite: its size and heads, and where the sprites stand (tests that move sprites
+    before compiling get a circuit of their own)."""
+    return (c.n, c.L, len(c.attns), tuple((o['x'], o['y'], o.get('sec')) for o in tex_data()[3] if 'mon' not in o))
+
+
+def _covers(spec, rows, OC):
+    """Does the shared plan (row -> channels) compute every (row, channel) this request asks for?"""
+    req = [(rows, OC)] if OC is not None else rows
+    for rs, cs in req:
+        cs = set(int(v) for v in cs)
+        for r in rs:
+            have = spec.get(int(r))
+            if have is None or not cs <= have: return False
+    return True
+
+
 def planned(c, x, rows, OC=None):
     """engine(c) planned for x (rows, OC as Engine.plan: rows and channels, or OC None and rows [(rows, channels)]),
-    from the disk cache when the code, settings and x match."""
+    from the disk cache when the code, settings and x match. Under exp/suite.py: the suite's shared engine when it
+    was planned for the same circuit and covers the request (it was planned from the start frame and holds for every
+    state the host may write, as play_live's plan does); else a plan of its own."""
     import torch
+    if _suite.get('eng') is not None:
+        from progress import log
+        if _suite['sig'] == circuit_sig(c) and x.shape == _suite['shape'] and _covers(_suite['spec'], rows, OC):
+            log('suite: the shared plan'); return _suite['eng']
+        log('suite: this test needs a plan of its own (another circuit, or outputs the shared plan lacks)')
     from engine import Engine
     g = torch.Generator(device='cpu').manual_seed(0)
     probe = torch.rand(x.shape[1], generator=g, dtype=torch.float64).to(x.device)
@@ -2192,6 +2262,10 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
                     vals['isbdec'][lay['mdec'] + NI_ + j] = 1.0; vals['mob%d' % j][lay['mdec'] + NI_ + j] = 1.0
         vals['cwx'][sp], vals['cwy'][sp] = -TP[:, 0], -TP[:, 1]; vals['spr'][sp] = 1.0
         if 'shoot' in vals: vals['shoot'][sp] = [float(o['t'] == 2035) for o in spr]   # barrels (no health yet: they only stop bullets)
+        if 'thr' in vals:                                     # things' boxes for the shot's rays: radius and height
+            th_ = [thk.MOBJ[o['mon']] if 'mon' in o and o['mon'] in thk.MOBJ else None for o in spr]
+            vals['thr'][sp] = [t['radius'] if t else (10.0 if o['t'] == 2035 else 0.0) for t, o in zip(th_, spr)]
+            vals['thh'][sp] = [t['height'] if t else (42.0 if o['t'] == 2035 else 0.0) for t, o in zip(th_, spr)]
         if 'isdrop' in vals:                                  # drops: their monster's floor and health to start
             mvz = [o for o in spr if 'mon' in o]
             for j, o in enumerate(spr):
@@ -2272,10 +2346,6 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['pvh'][pl] = ct.VIEW                                            # (Doom's viewheight: 41 while alive)
         vals['fst'][pl], vals['ftics'][pl] = thk.SID['LIGHTDONE'], -1.0      # no flash
         vals['wtid'][pl] = ui['gun'][(1, 'A', 0)]; vals['wpn'][pl] = 1.0; vals['wpend'][pl] = float(thk.NOWPN)   # the pistol
-        crow = (yy.ravel() == int(84 * HT / 200)); kk_ = xx.ravel().astype(float); n2_ = 4 * kk_ ** 2 + (0.5 - kk_ ** 2) ** 2
-        vals['qk1'][ps] = np.where(crow, 2.0 * kk_, 0.0); vals['qk2'][ps] = np.where(crow, 0.5 - kk_ ** 2, 0.0)
-        vals['qkpad'][ps] = np.where(crow, np.sqrt(4 * (W - 1) ** 2 + (0.5 - (W - 1) ** 2) ** 2) * 1.0001 - 0.0, 0.0)
-        vals['qkpad'][ps] = np.where(crow, np.sqrt(np.maximum(vals['qkpad'][ps] ** 2 - n2_, 0.0)), 0.0)   # (equal lengths)
         vals['ftid'][pl], vals['fu0'][pl], vals['fv0'][pl] = ui['face'][0]            # looking straight, healthy
         if 'iscross' in vals: vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
         vals['isshot'][lay['shot']] = 1.0

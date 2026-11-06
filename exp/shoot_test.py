@@ -30,7 +30,7 @@ fb = af.Feedback(c, x, 4)                                                 # the 
 LOG = ['dbg_fire', 'dbg_shid', 'dbg_dsum', 'nam']   # (nam: the shot's ammo; the host copies the player's last token's, + pickups)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs[k])) for k in LOG]
 col = dict(fb.col, **{k: 4 + len(fb.OC) + j for j, k in enumerate(LOG)})
-eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + fb.rows + mrows.tolist(), OC)
+eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4]), (fb.rows + mrows.tolist(), OC)])   # (pixels: colour only)
 
 R = th._state_rows(); RND = th.RNDTABLE; info = th.MOBJ[3001]
 def ref_step(st, tics, jump=None):

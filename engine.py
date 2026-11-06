@@ -151,6 +151,8 @@ def _bucketed(qq, kq, vv, bk, scale, hard=False):
 FUSE = __import__('os').environ.get('FUSE', '1')    # planned fp32 frames as HIP kernels: '0' off, 'mlp' the MLP only
 FUSE = False if FUSE == '0' else FUSE
 WTOK = 4096          # fused heads with at least this many query (key) tokens build them 32 lanes per token, not a block
+SORTB = __import__('os').environ.get('SORTB', '1') != '0'   # lookups by a nearest number: buckets sorted, peak searched
+RARE = int(__import__('os').environ.get('RARE', '1') != '0')   # lookups pick their pattern from the rarest id dim's list first
 INPLACE = __import__('os').environ.get('INPLACE', '1') != '0'   # plan's probe in the caller's input (Engine.adopt)
 _MLP_SRC = r'''
 #define M 9
@@ -358,7 +360,8 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         const float* K, int nkd, const float* V, int nk, const int* vpos, const int* qi, const int* ki, int nm, float scale,
         int G, int nS, const int* S, const float* Pt, const int* bidx, int Bmax, const int* ip, const int* ig, const float* cnt,
         int nor, const int* orow, const int* op, const int* oj, const float* ov,
-        int ni, const int* ipos, const float* Vc, const float* VP, int cap, int hard) {
+        int ni, const int* ipos, const float* Vc, const float* VP, int cap, int hard,
+        int srt, const int* alw, int mb, const int* bcnt, const int* ub, const float* ua, int ma, float cb, int rare) {
     extern __shared__ float sh[];
     int i = blockIdx.x, t = tok[i], tid = threadIdx.x, bd = blockDim.x;
     float* red = sh; int* si = (int*)(red + bd); float* q = (float*)(si + bd); float* o = q + nq; float* pe = o + nv;
@@ -367,7 +370,7 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
     __syncthreads();
     // queries and softmax rows are mostly zeros: work on in-order lists of the non-zero entries (same sums, fixed order)
     int nql = compact(nm, [&](int m) { return q[qi[m]] != 0.0f; }, ql, si);
-    const int* kl = 0; int n = nk;
+    const int* kl = 0; int n = nk; int bsel = -1;
     if (G) {                                           // a lookup: the best-scoring id pattern (lowest index on ties)
         int nsl = compact(nS, [&](int s) { return q[qi[S[s]]] != 0.0f; }, sl, si);
         auto pscore = [&](int g) {
@@ -383,21 +386,45 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
         };
         // only patterns sharing a non-zero id dim with the query can score above 0: score the union of those dims'
         // pattern lists (ip, ig: per id dim, its patterns); if none scores above 0, every pattern (garbage query)
-        int L = 0; for (int e = 0; e < nsl; e++) L += ip[sl[e] + 1] - ip[sl[e]];
-        float best = NEG; int bi = 0x7fffffff;
-        for (int u = tid; u < L; u += bd) {
-            int e = 0, r = u; while (r >= ip[sl[e] + 1] - ip[sl[e]]) { r -= ip[sl[e] + 1] - ip[sl[e]]; e++; }
-            int g = ig[ip[sl[e]] + r]; float a = pscore(g);
-            if (a > best || (a == best && g < bi)) { best = a; bi = g; }
+        // first only the patterns of the query's rarest id dim: a pattern holding every one of the query's id dims
+        // scores the most any can (all the query's id values positive; a pattern's value per dim is the same in every
+        // pattern), so if one of those does, it is the answer, ties to the lowest index as before; else the union
+        float full = 0.0f; bool pos = true; int emin = 0, lmin = 0x7fffffff;
+        for (int e = 0; e < nsl; e++) {
+            float qv = q[qi[S[sl[e]]]]; if (!(qv > 0.0f)) pos = false;
+            int le = ip[sl[e] + 1] - ip[sl[e]]; if (le < lmin) { lmin = le; emin = e; }
         }
-        argmax(best, bi);
+        float best = NEG; int bi = 0x7fffffff; bool done = false;
+        if (rare && pos && nsl > 0) {
+            for (int e = 0; e < nsl; e++) {            // (the full score, summed in pscore's order)
+                float pv = 0.0f; int d = sl[e];        // a dim's value: any pattern of its list holds it
+                if (ip[d + 1] > ip[d]) pv = Pt[(i64)d * G + ig[ip[d]]];
+                full += q[qi[S[d]]] * pv;
+            }
+            for (int r = tid; r < lmin; r += bd) {
+                int g = ig[ip[sl[emin]] + r]; float a = pscore(g);
+                if (a > best || (a == best && g < bi)) { best = a; bi = g; }
+            }
+            argmax(best, bi);
+            done = red[0] == full;
+            best = NEG; bi = 0x7fffffff;
+        }
+        if (!done) {
+            int L = 0; for (int e = 0; e < nsl; e++) L += ip[sl[e] + 1] - ip[sl[e]];
+            for (int u = tid; u < L; u += bd) {
+                int e = 0, r = u; while (r >= ip[sl[e] + 1] - ip[sl[e]]) { r -= ip[sl[e] + 1] - ip[sl[e]]; e++; }
+                int g = ig[ip[sl[e]] + r]; float a = pscore(g);
+                if (a > best || (a == best && g < bi)) { best = a; bi = g; }
+            }
+            argmax(best, bi);
+        }
         if (!(red[0] > 0.0f)) {
             best = NEG; bi = 0x7fffffff;
             for (int g = tid; g < G; g += bd) { float a = pscore(g); if (a > best) { best = a; bi = g; } }
             argmax(best, bi);
         }
         int b = si[0]; if (b < 0 || b >= G) b = 0;   // a NaN query matches nothing: never index out of range
-        kl = bidx + (i64)b * Bmax; n = Bmax;
+        kl = bidx + (i64)b * Bmax; n = Bmax; bsel = b;
         __syncthreads();
     }
     auto key = [&](int k) { return kl ? kl[k] : k; };
@@ -410,7 +437,23 @@ extern "C" __global__ void att_out(float* x, int H, const int* tok, const float*
     // all keys fit the list space: each score computed once and kept (ps); else computed again per pass
     if (hard) {                                        // a hard pick: the best key's value (on a tie the lowest
         float best = NEG; int bi = 0x7fffffff;          // position), no softmax
-        for (int k = tid; k < n; k += bd) {
+        int lo0 = 0, hi0 = n;
+        if (srt && bsel >= 0) {                        // a bucket sorted by a nearest-number key (2 pos, -pos^2): its
+            bool okq = q[qi[mb]] > 0.0f;               // score is a hill along the order (the query touches no other
+            for (int e = 0; e < nql && okq; e++) if (!alw[ql[e]]) okq = false;   // varying dim): binary-search the
+            int nb_ = bcnt[bsel];                      // peak (every thread alike: no syncs), then score +-4 exactly
+            if (okq && nb_ > 0) {                      // (on the bucket's search list: one key per position, the
+                kl = ub + (i64)bsel * Bmax; n = nb_;   // lowest, as the full scan's tie rule picks among equal scores)
+                // the peak's position from the key structure: score = qa A + qb B, B = -cb A^2, so A* = qa / (2 cb qb);
+                // a search over the sorted positions (scores near the peak are equal up to fp32 noise: a search on
+                // them went the wrong way)
+                const float* av = ua + (i64)bsel * Bmax; float as_ = q[qi[ma]] / (2.0f * cb * q[qi[mb]]);
+                int lo = 0, hi = nb_ - 1;
+                while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (av[mid] <= as_) lo = mid; else hi = mid - 1; }
+                lo0 = max(0, lo - 4); hi0 = min(nb_, lo + 5);
+            }
+        }
+        for (int k = lo0 + tid; k < hi0; k += bd) {
             float v = score(k); int kk = key(k);
             if (kk < nk && (v > best || (v == best && kk < bi))) { best = v; bi = kk; }
         }
@@ -514,6 +557,8 @@ class FusedHead:
             s.bk = (len(bk['P']), len(bk['S']), i32(bk['S']), f32(bk['P'].T), i32(bk['bidx']), bk['Bmax'],
                     ip, i32(nz.nonzero(as_tuple=True)[1]))
         else: s.bk = (0, 0, s.tok, s.Q, s.tok, 0, s.tok, s.tok)     # (unused pointers)
+        s.srt = (0, s.tok, 0, s.tok); s.ub = s.tok; s.ua = s.Q; s.ma = 0; s.cb = 1.0   # (no sorted buckets: unused)
+        if bk is not None and s.hard and SORTB: s._sort_buckets(qi, ki, nk, dev)
         invf, cnt, VP = eng._invis(key, last, vi, open_); s.cnt = f32(cnt)
         if inv_:                                                       # zero-score keys whose values matter: theirs
             vz = (getattr(eng, '_vnz', None) or {}).get(key)          # (only tokens whose value can be non-zero:
@@ -531,6 +576,46 @@ class FusedHead:
         s.BO = 1024 if s.nq < 4096 else s.BOM or (256 if nvd >= 512 else 64)                          # few queries: more threads each (fill the GPU)
         s.cap = min(s.CAP, s.bk[5] if bk is not None else nk)          # list space: no more than the keys scanned
         s.shared = 4 * (s.BO * 2 + len(qs.rows) + nvd + 3 * s.cap + len(qi) + s.bk[1])
+
+    def _sort_buckets(s, qi, ki, nk, dev):
+        """A lookup whose keys (all static prefix keys) pick the nearest number within a bucket: two key dims a, b
+        with b = -c a^2 (c > 0) on every key (the table trick's 2 pos, -pos^2, as k_norm scales them). Then within a
+        bucket the score is c' (2 pos x - pos^2) + constants, a hill along pos: sort each bucket by a, and the kernel
+        binary-searches the peak instead of scoring every key (a texture fetch: 256 keys -> ~20 scores). Exact: the
+        peak's +-4 neighbours are scored as before (ties: the lowest position). Queries touching any other dim whose
+        keys vary fall back to the full scan."""
+        bidx = s.bk[4].long(); G, Bm = bidx.shape[0] if bidx.dim() == 2 else len(bidx) // s.bk[5], s.bk[5]
+        bidx = bidx.view(G, Bm); valid = bidx < nk
+        if bool((bidx[valid] >= s.nP).any()): return                    # frame keys: their values move, no static order
+        S_ = set(int(v) for v in s.bk[2].tolist())
+        Kk = s.K[ki.long()][:, bidx[valid]]                            # (pair dims, bucket keys)
+        vary = [m for m in range(len(ki)) if m not in S_ and bool((Kk[m] != 0).any())]
+        for a in vary:
+            for b in vary:
+                if a == b: continue
+                A, Bv = Kk[a].double(), Kk[b].double(); nzA = A.abs() > 0
+                if not bool(nzA.any()) or bool(((~nzA) & (Bv != 0)).any()): continue
+                cc = -Bv[nzA] / A[nzA] ** 2
+                if not bool((cc > 0).all()) or float((cc.max() - cc.min()) / cc.mean()) > 1e-4: continue
+                Akey = torch.full((G, Bm), float('inf'), dtype=torch.float64, device=dev)
+                Akey[valid] = s.K[int(ki[a])][bidx[valid]].double()
+                # order by (position, key index); the search list keeps one key per position, the lowest index: keys at
+                # one position differ only in dims these queries never touch, so they score alike and the full scan's
+                # tie rule (lowest index) picks that one (a posts read asks for any block: 9 copies of each column)
+                kix = torch.where(valid, bidx, torch.full_like(bidx, nk)).double()
+                order = torch.from_numpy(np.lexsort((kix.cpu().numpy(), Akey.cpu().numpy()), axis=1)).to(dev)
+                sb = torch.gather(bidx, 1, order); As = torch.gather(Akey, 1, order)
+                first = torch.ones_like(sb, dtype=torch.bool); first[:, 1:] = As[:, 1:] != As[:, :-1]
+                first &= torch.isfinite(As)
+                ub = torch.full_like(sb, nk); ucnt = first.sum(1); ua = torch.full(sb.shape, float('inf'), device=dev)
+                for g in range(G): ub[g, :int(ucnt[g])] = sb[g][first[g]]; ua[g, :int(ucnt[g])] = As[g][first[g]].float()
+                alw = torch.ones(len(ki), dtype=torch.int32, device=dev)
+                for m in vary:
+                    if m not in (a, b): alw[m] = 0                     # (a query using another varying dim: full scan)
+                s.bk = s.bk[:4] + (sb.reshape(-1).int().contiguous(),) + s.bk[5:]
+                s.srt = (1, alw.contiguous(), int(b), ucnt.int().contiguous()); s.ub = ub.reshape(-1).int().contiguous()
+                s.ua, s.ma, s.cb = ua.reshape(-1).contiguous(), int(a), float(cc.median())
+                return
 
     @staticmethod
     def fits(eng, L, key):
@@ -553,7 +638,7 @@ class FusedHead:
 
     def __call__(s, x):
         _kern['att_out'](s.nq, s.BO, x, x.shape[1], s.tok, s.Q, s.q[0], s.Gt, s.g[0], s.gi, s.v[0], s.K, *s.att, *s.bk, s.cnt, *s.o,
-                         *s.inv, s.cap, s.hard, shared=s.shared)
+                         *s.inv, s.cap, s.hard, *s.srt, s.ub, s.ua, s.ma, s.cb, RARE, shared=s.shared)
 
 
 class Sparse:

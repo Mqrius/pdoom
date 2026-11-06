@@ -22,7 +22,7 @@ ch = lambda k: c.inputs[k]
 mrows = torch.nonzero(x[:, ch('ismon')] > 0.5).flatten(); row = int(mrows[sum('mon' in o for o in spr[:i])])   # (the imp's mover row: movers are in sprite order)
 fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC + [next(iter(c.outputs['dbg_pdmg']))]
-eng = af.planned(c, x, list(range(lay['pix'], lay['pix'] + npix)) + fb.rows + mrows.tolist(), OC)
+eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4]), (fb.rows + mrows.tolist(), OC)])   # (pixels: colour only)
 eng.capture(x); DIRTY = fb.dirty.cuda()
 pl, pe = lay['player'], lay['pend']; dcol = 4 + len(fb.OC)
 x_init = x.clone()
