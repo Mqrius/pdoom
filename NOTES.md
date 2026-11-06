@@ -67,7 +67,7 @@ are obvious; more playtest notes to come.
    tokens** `sdec` (door and lift thinkers, secrets).
 
 ## Numbers (RX 7900 XT, fp32, Windows ROCm; `exp/graph_prof.py W H K`)
-- Full res 320x200, K=24: **49 ms of layers** (74 layers), whole frame ~57 ms (2026-11-05). 66 before two exact
+- Full res 320x200, K=24: **45 ms of layers** (74 layers), whole frame ~53 ms (2026-11-06). 66 before two exact
   engine fixes, the blockmap pairs and the see-through runs (below). GPU memory 11.4 GB steady, 17.5 GB peak while
   planning (the owner's limit: ~18 GB of the 20; frames run in place in x, Engine.adopt).
 - Where the 55 ms go (2026-11-05): layers 0-12 ~17 ms (movement and monster line tests: copies 7,040 and mcop 4,224
@@ -103,6 +103,14 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
 - **Done: see-through runs** (design below; commit 08d50bf): sprites and grates by one exact lookup per pixel over
   post tokens, Doom's sprite clipping on the columns. Images match the old renderer; 54 -> 49 ms, 79 -> 74 layers.
   Left on the table: the post tokens' 12 slot reads (layers 48-49, ~3.4 ms) and two row-table reads (~1 ms).
+- **Done: peels by one-hot column** (2026-11-06): thermometer queries made the fused kernel sum ~320 products per
+  key; a one-hot column query against per-column scores is one. Peel steps 0.45 -> 0.2 ms, 49 -> 45 ms. (Cluster
+  bounds, the exact form of latent sparse attention, would not have helped here: per-dimension bounds on
+  thermometer-coded scores are loose.) Same lesson as the post lookup: **prefer one-hot queries and keys carrying
+  the value, over thermometer queries and difference keys.**
+- Open: 3 pixels of snap view 2 differ since the see-through runs (sprite edges at (212, 62), (188, 63), (312, 76)):
+  check against real Doom when touching sprite clipping again. One see-through post read (layer 26) still scans
+  150k keys (its block digits tie: its values are per column, any block would do).
 1. **The fetch by numbers** (the owner's "apply the whole texture at once", squinted; see the design's last item):
    an engine that buckets table-trick pairs (2k, -k^2) by round(query) would let fetches take tid, block and row as
    plain numbers: texture-id one-hots (~170 units per pixel left) and block / row picking (~210) go.
