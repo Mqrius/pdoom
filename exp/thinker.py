@@ -110,7 +110,7 @@ MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='
 SOUNDS = ['pistol', 'shotgn', 'punch', 'sawup', 'sawidl', 'sawful', 'sawhit', 'posit', 'bgsit', 'sgtsit', 'popain',
           'dmpain', 'podth', 'bgdth', 'sgtdth', 'slop', 'claw', 'firsht', 'firxpl', 'sgtatk', 'posact', 'bgact', 'dmact',
           'doropn', 'dorcls', 'bdopn', 'bdcls', 'pstart', 'pstop', 'stnmov', 'swtchn', 'swtchx', 'plpain', 'pldeth',
-          'itemup', 'wpnup', 'getpow']
+          'itemup', 'wpnup', 'getpow', 'telept']
 SND = {n: float(i + 1) for i, n in enumerate(SOUNDS)}
 for _t, (_se, _pa, _de, _ac) in {3001: ('bgsit', 'popain', 'bgdth', 'bgact'), 3004: ('posit', 'popain', 'podth', 'posact'),
                                  9: ('posit', 'popain', 'podth', 'posact'), 3002: ('sgtsit', 'dmpain', 'sgtdth', 'dmact')}.items():

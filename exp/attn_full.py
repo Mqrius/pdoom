@@ -1432,7 +1432,7 @@ def world_stage(c):
     adist = c.relu(sP) + c.relu(-sP)                                         # (the nearest used line wins)
     keyU = c.on(lcopy, used) * 2.0 - c.on(lcopy, c.sel(used, adist / 128.0)) + issd
     sO = side(OX, OY)
-    walked = AND(XOR(ge(sO), ge(sP)), ends(OX, OY, PX - OX, PY - OY), lw, I('lwalk'))
+    walked = AND(XOR(ge(sO), ge(sP)), ends(OX, OY, PX - OX, PY - OY), lw, I('lwalk'), 1.0 - I('ptel'))   # (not across a teleport's jump)
     keyW = c.on(lcopy, walked) * 2.0 + issd
     # ---- on every decision token: the events (nothing happened: its own key wins, its values are 0)
     ev = c.attend([lit(1.0)], [keyU], [c.on(lcopy, I(k)) for k in ('lcopy', 'ldr', 'lfast', 'lsw', 'lfl', 'lbid', 'ltag', 'lsd',
@@ -1850,7 +1850,7 @@ def player_stage(c):
 # ---- the game loop's feedback: what the host copies from outputs into inputs each tic. It computes nothing: it
 # copies, and rounds the whole-number state (the network's outputs are whole to ~1e-4). (from token, to tokens,
 # {input: output}); '-' negates (a sprite's cwx, cwy are minus its position).
-FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz',
+FEED = [('final', 'player', dict(ptel='ntel', px='npx', py='npy', e='ne', ca='nca', sa='nsa', mvx='nmvx', mvy='nmvy', pz='npz',
                                  pvz='npvz', pfz='npfz', psf='npsf', psc='npsc', pth='npth', psid='npsid', opx='nopx',
                                  opy='nopy', pvh='npvh')),
         ('shot', 'player', dict(wst='nwst', wtics='nwtics', wdy='nwdy', refire='nrefire', prnd='nprnd', fst='nfst', ftics='nftics',
@@ -1871,7 +1871,7 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
                             fxkd='nfxkd', fxfr='nfxfr', fxt='nfxt', fxr='nfxr'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
          'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
-         'sspd', 'sdest', 'slev', 'slc', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
+         'sspd', 'sdest', 'slev', 'slc', 'ptel', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
          'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt', 'wpn', 'wpend', 'wsg', 'pstr', 'refire', 'wam'} | {'wn%d' % i for i in range(7)}
 
 
@@ -1983,10 +1983,11 @@ LINE_KINDS = dict(
     key_blue={26, 32, 133}, key_yellow={27, 34}, key_red={28, 33},
     lift_switch={62, 123}, lift_walk={88, 120}, floor_switch={23, 102, 71}, floor_walk={19, 36, 38},
     floor_high={19, 102, 36, 71}, floor_turbo={36, 71},
-    exit_sw={11, 51}, exit_walk={52, 124}, secret={51, 124})
+    exit_sw={11, 51}, exit_walk={52, 124}, secret={51, 124}, teleport={39, 97})
 LINE_KINDS['use'] = LINE_KINDS['door_manual'] | LINE_KINDS['door_switch'] | LINE_KINDS['lift_switch'] | \
     LINE_KINDS['floor_switch'] | LINE_KINDS['exit_sw']
 LINE_KINDS['walk'] = LINE_KINDS['door_walk'] | LINE_KINDS['lift_walk'] | LINE_KINDS['floor_walk'] | LINE_KINDS['exit_walk']
+# (teleport lines are found by the player's own move: control.py, not by the walk-over test)
 
 
 def world_data():
@@ -2005,6 +2006,22 @@ def world_data():
                 lkb=inn('key_blue'), lky=inn('key_yellow'), lkr=inn('key_red'), lsw=inn('lift_switch'), lwl=inn('lift_walk'),
                 lfl=inn('floor_switch'), lwf=inn('floor_walk'), lfh=inn('floor_high'), lf8=inn('floor_turbo'),
                 lwalk=inn('walk'), ltag=tag, lbid=np.maximum(back, 0.0))
+    # teleporters (39 W1, 97 WR; EV_Teleport): the destination is the teleport thing (14) in a sector with the line's
+    # tag: its place, its angle, that sector's floor, ceiling and id. (Monster-only ones, 125, 126: not yet.)
+    tel = {k_: np.zeros(len(LD)) for k_ in ('ltel', 'ltx', 'lty', 'ltz', 'ltc', 'ltsid', 'ltca', 'ltsa')}
+    dests = []
+    for t_ in mp['T']:
+        if int(t_[3]) != 14: continue
+        sec_ = lv.sector_at(float(t_[0]), float(t_[1])); si = next(i for i, ss in enumerate(lv.m['S']) if ss is sec_)
+        dests.append((si, float(t_[0]), float(t_[1]), np.radians(float(t_[2]))))
+    for j, L in enumerate(LD):
+        if int(L[3]) not in LINE_KINDS['teleport'] or L[4] == 0: continue
+        d_ = next((d for d in dests if S_[d[0]]['tag'] == L[4]), None)
+        if d_ is None: continue
+        si, tx_, ty_, ta_ = d_
+        for k_, v_ in (('ltel', 1.0), ('ltx', tx_), ('lty', ty_), ('ltz', float(S_[si]['f'])), ('ltc', float(S_[si]['c'])),
+                       ('ltsid', float(si)), ('ltca', np.cos(ta_)), ('ltsa', np.sin(ta_))): tel[k_][j] = v_
+    line.update(tel)
     nb = [set() for _ in range(NS_)]; box = np.array([[1e9, 1e9, -1e9, -1e9]] * NS_)
     for j, L in enumerate(LD):
         ss_ = [D_[L[k]]['sec'] for k in (5, 6) if L[k] != -1]
@@ -2076,7 +2093,7 @@ HUD0 = (50.0, 100.0, 0.0)                                   # Doom's start (unti
 # 0..255: every draw is RNDTABLE at it plus a fixed offset per use), the fire button
 # the flash's thinker (Doom's second psprite), the gun's texture (frame, flash: copied back from the shot token so
 # the pixels have it from the start), the flash's extra light (A_Light1: one light level, everywhere)
-GAME = dict(xsec=[0.0, 1.0], wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), fxset=[0.0, 1.0], bfire=[0.0, 1.0], fst=(0.0, 60.0),
+GAME = dict(xsec=[0.0, 1.0], ptel=[0.0, 1.0], wst=(0.0, 60.0), wtics=(-1.0, 10.0), prnd=(0.0, 255.0), fxset=[0.0, 1.0], bfire=[0.0, 1.0], fst=(0.0, 60.0),
             ftics=(-1.0, 10.0), wtid=(0.0, 1024.0), xlight=[0.0, 1.0],
             flook=(0.0, 2.0), fcnt=(0.0, 17.0), frage=(0.0, 70.0), ftid=(0.0, 1024.0), fu0=(0.0, 128.0), fv0=(0.0, 128.0),
             sh=(0.0, 50.0), rk=(0.0, 50.0), ce=(0.0, 300.0), at=[0.0, 1.0, 2.0], kb=[0.0, 1.0], ky=[0.0, 1.0], kr=[0.0, 1.0],

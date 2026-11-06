@@ -39,7 +39,8 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
               mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 1023.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
               am=(0.0, 200.0), hp=(0.0, 200.0), ap=(0.0, 200.0), pcap=(0.0, 300.0),
-              shigh=HGT, sdest=HGT, slc=(0.0, 66.0), llt=(0.0, 2.0), lmx=(0.0, 15.0), lmn=(0.0, 15.0), ldk=(0.0, 35.0), lro=(0.0, 256.0),   # lights
+              shigh=HGT, sdest=HGT, ltx=(-8192.0, 8192.0), lty=(-8192.0, 8192.0), ltz=HGT, ltc=HGT, ltsid=(0.0, 1023.0),
+              ltca=(-1.0, 1.0), ltsa=(-1.0, 1.0), slc=(0.0, 66.0), llt=(0.0, 2.0), lmx=(0.0, 15.0), lmn=(0.0, 15.0), ldk=(0.0, 35.0), lro=(0.0, 256.0),   # lights
               fxr=(0.0, 1024.0), fz=HGT, fvz=(-64.0, 2.0), ffl=HGT, fxkd=(0.0, 2.0), fxfr=(0.0, 4.0), fxt=(0.0, 8.0),   # effects
               **{"pg_" + b: (0.0, 200.0) for b in ("h100", "h200", "a100", "a200", "am", "sh", "rk", "ce")})   # every other input is a flag (ranges.py)
 
@@ -324,6 +325,28 @@ def control_stage(c):
         ca2 = c.sel(alive, ca2) + c.sel(dead, dca); sa2 = c.sel(alive, sa2) + c.sel(dead, dsa)
         c.output('dbg_kface', c.on(qcs, near5))
         c.output('npvh', vh)
+    # a teleport (P_Teleport): the move that crossed one goes to its destination instead: there, on its floor, facing
+    # its way, momentum 0 (no reaction time here: Doom freezes the player 18 tics); fog not drawn; its sound
+    # (found as the world's walk-over lines are: last tic's step O -> P crossed it from its front, so the player arrives a
+    # tic after Doom's; read the way the sector decisions read their walked lines, which works where reading it with
+    # this tic's crossed line came out 0)
+    OX_, OY_ = I('opx') * SC, I('opy') * SC
+    sO_ = pmul(OY_ - L['lay'], L['ldx']) - pmul(OX_ - L['lax'], L['ldy']); sP_ = pmul(Y - L['lay'], L['ldx']) - pmul(X - L['lax'], L['ldy'])
+    eA = ge(pmul(L['lay'] - OY_, X - OX_) - pmul(L['lax'] - OX_, Y - OY_)); eB = ge(pmul(L['lby'] - OY_, X - OX_) - pmul(L['lbx'] - OX_, Y - OY_))
+    wt = AND(1.0 - ge(sO_), ge(sP_), OR(AND(eA, 1.0 - eB), AND(eB, 1.0 - eA)), I('ltel'), 1.0 - I('ptel'), L['lcopy'])
+    tv = c.attend([lit(1.0)], [c.on(L['lcopy'], wt) * 2.0 + qcs], [c.on(L['lcopy'], wt)] + [c.on(L['lcopy'], c.sel(wt, I(k)))
+                  for k in ('ltx', 'lty', 'ltz', 'ltc', 'ltsid', 'ltca', 'ltsa')], qcs * 50.0 - 25.0, beta=1e3)
+    tel = c.cstep(tv[0] - 0.5, S=100); TX_, TY_, TZ_, TC_, TS_, TCA, TSA = tv[1:]
+    nx_ = nx_ + c.sel(tel, TX_ - nx_); ny_ = ny_ + c.sel(tel, TY_ - ny_)
+    nz = nz + c.sel(tel, TZ_ - nz); nvz = c.sel(1.0 - tel, nvz); nfz = nfz + c.sel(tel, TZ_ - nfz)
+    nsf = nsf + c.sel(tel, TZ_ - nsf); nsc = nsc + c.sel(tel, TC_ - nsc)
+    if SECT: nsid = nsid + c.sel(tel, TS_ - nsid)
+    nmx, nmy = c.sel(1.0 - tel, nmx), c.sel(1.0 - tel, nmy)
+    ca2 = ca2 + c.sel(tel, TCA - ca2); sa2 = sa2 + c.sel(tel, TSA - sa2)
+    c.output('ntel', tel)                                               # (next tic: no walk-over test across the jump)
+    c.output('dbg_telF', tv[0]); c.output('dbg_tv0', tv[1]); c.output('dbg_crF', tv[2])
+    import thinker as thk_
+    c.output('ntsnd', c.sel(tel, lit(thk_.SND['telept'])))
     outs = dict(npx=nx_ / SC, npy=ny_ / SC, ne=(nz + vh) / SC, nca=ca2, nsa=sa2, nmvx=nmx, nmvy=nmy, npz=nz, npvz=nvz,
                 npfz=nfz, npsf=nsf, npsc=nsc, npth=th1)
     if SECT: outs['npsid'] = nsid

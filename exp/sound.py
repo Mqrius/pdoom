@@ -12,7 +12,7 @@ import attn_full as af, thinker as th
 from wad import Wad
 
 RATE = 44100
-OUTS = ['nmsnd', 'nwsnd', 'nssnd', 'npsnd', 'nswsnd', 'nplsnd']
+OUTS = ['nmsnd', 'nwsnd', 'nssnd', 'npsnd', 'nswsnd', 'nplsnd', 'ntsnd']
 
 
 class Sound:
@@ -39,6 +39,7 @@ class Sound:
         if 'sdec' in lay: s.groups.append(('nssnd', list(range(lay['sdec'], lay['sdec'] + len(S_))), ('sector', None)))
         s.groups.append(('npsnd', nz('ispick'), None)); s.groups.append(('nswsnd', nz('isswc'), None))
         if 'pend' in lay: s.groups.append(('nplsnd', [lay['pend']], None))
+        if 'final' in lay: s.groups.append(('ntsnd', [lay['final']], None))
         s.groups = [g for g in s.groups if g[0] in c.outputs and g[1]]
         s.OC = [next(iter(c.outputs[g[0]])) for g in s.groups]
         s.ix = {k: c.inputs[k] for k in ('px', 'py', 'ca', 'sa', 'ax', 'ay')}
