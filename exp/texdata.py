@@ -71,7 +71,8 @@ MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SA
 BALL = -1                                       # the imp's fireball: a pseudo type (one slot per imp), as thinker.BALL
 MONTYPES = {3001: ('TROO', 'ABCDEFGHIJKLM'),    # frames with images (the imp's gib frames N-U: later)
             3004: ('POSS', 'ABCDEFGHIJKL'), 9: ('SPOS', 'ABCDEFGHIJKL'), 3002: ('SARG', 'ABCDEFGHIJKLMN'),   # (no gibs yet)
-            BALL: ('BAL1', 'ABCDE')}
+            BALL: ('BAL1', 'ABCDE'), -2: ('PUFF', 'ABCD'), -3: ('BLUD', 'ABC')}   # (-2, -3: the shot's puffs, blood)
+PUFF, BLOOD, FXT, NFX = -2, -3, -4, 14          # effects: 14 sprites (two sets of the 7 pellets), drawn from the network
 GUN = ('PISG', 'ABC', 'PISFA0')                   # the weapon: sprite, its frames, the muzzle flash
 SKILL = 2          # thing flag bit for "hurt me plenty"; ViZDoom's default skill 3
 UI_NUM, UI_NUMY, UI_DW, UI_DH = (44, 90, 221), 3, 13, 16   # ammo, health, armour: right edges; top row in the bar; digit size
@@ -398,6 +399,15 @@ def build(lv, mp, ml, monsters=False, ui_px=(1.0, 1.0)):
               st, (sec['f'] + to) / 4096.0, (sec['f'] + to - sh) / 4096.0, TS / sw, vsc[st], 1.0]
         spr.append(dict(x=o['x'], y=o['y'], t=t_, aoff=-lo, boff=sw - lo, f=sec['f'], c=sec['c'], fields=f_, dep=dep,
                         sec=o['sec'], pick=t_, dropper=m_))
+    # the shot's effects (P_SpawnPuff, P_SpawnBlood): NFX sprites after everything, their picture, position and height
+    # from the network (attn_full.fx_stage); lit as a mid-bright sector (Doom: the sector they are in; here the first
+    # puff frame is full bright anyway)
+    st = mon[PUFF][0][0][0]
+    for k in range(NFX):
+        dep = {k_: 0.0 for k_ in DEP}
+        f_ = [st, 0.0, 1.0, 1.0, st, 0.0, 1.0, 1.0, 0.0, 0.0, tid(S[0]['ft'], 'flat'), tid(S[0]['ct'], 'flat'),
+              sm(11), 0.0, 0.0, S[0]['f'] / 4096.0, S[0]['c'] / 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        spr.append(dict(x=0.0, y=0.0, t=FXT, aoff=0.0, boff=0.0, f=S[0]['f'], c=S[0]['c'], fields=f_, dep=dep, sec=0, fx=k))
     secflat = np.array([(tid(S_['ft'], 'flat'), tid(S_['ct'], 'flat')) for S_ in S], float)   # every sector's flats
     sky = index.get(('F_SKY1', 'flat'), -1)
     tex = imgs                                              # per texture: (rows, cols, rgba), native sizes

@@ -141,7 +141,7 @@ def _state_rows():
 
 def _rnd_rows():
     r = np.array(RNDTABLE, float)
-    return dict(v=r, v2=r % 2, v3=r % 3, v5=r % 5, v8=r % 8, v10=r % 10, v15=r % 16)   # (v3: the pistol's damage; v5:
+    return dict(v=r, v2=r % 2, v3=r % 3, v5=r % 5, v8=r % 8, v10=r % 10, v15=r % 16, v64=np.bitwise_and(r.astype(int), 64).astype(float))   # (v3: the pistol's damage; v5:
     # the zombies' bullets; v8: the imp's scratch; v10: the demon's bite; v15: movecount)
 
 
