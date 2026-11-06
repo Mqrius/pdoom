@@ -192,6 +192,11 @@ line goes on the dashboard (seen at its next look, mid-sentence too) and into th
 Chattiness: a bias on the pass token's probability (drifting with time since its last comment), tuned so it decides
 for itself but neither chatters nor reacts robotically to every hit. Unknown until phase 0: whether a small model
 uses the pass token well from a prompt alone (else the bias and a minimum gap, still no training).
+**Tuned live, shown live (owner):** prompting is a vibe, not a test: the system prompt, pass bias, minimum gap and
+temperature live in a small file play_live re-reads when it changes (edit it mid-playtest; no restart, no replan: Qwen
+is outside the plan), plus hotkeys for chattier / quieter; each change is logged beside the play recording. Its
+tokens show the moment they come (a panel beside the game, or the terminal): a pass is a line break, runs of passes
+collapse into one.
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
