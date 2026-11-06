@@ -37,8 +37,9 @@ monsters (imps with fireballs, zombiemen, shotgun guys, demons: Doom's state tab
 ambush flags, blocking each other), weapons (fist, pistol, shotgun, chainsaw: switching with keys 1-3, lowering and
 raising, refire spread, P_CheckAmmo, pellets), the full status bar (numbers, small ammo table, keys, arms panel, face).
 
-**Known differences from Doom** (open): no vertical autoaim (a target must cover the crosshair row; Doom aims at any
-height, and tries 5.6 degrees left and right); no infighting (monster attacks only hit the player); no gibs for the
+**Known differences from Doom** (open): autoaim measures a thing's distance to its centre, not to where the ray
+crosses its box diagonal (slopes within ~5%, `hitscan_test` shows them; no hit changed); melee fires at slope 0 (Doom
+aims it within 64 at the punch's angle); a ray sees only its 12 nearest intercepts that can matter; no infighting (monster attacks only hit the player); no gibs for the
 new monster types; the chainsaw cycle is 9 tics (Doom's 0-tic row); weapon pickups switch a tic late; melee does not
 turn the player to the target; no reaction time (Doom: 8 tics before a first missile); no screen melt, no sounds;
 monsters do not open doors; sight is Doom's P_CheckSight per line (each line's opening tested alone against the
@@ -72,7 +73,8 @@ plays them), then wiring in Qwen (babyagi-inside keeps native Qwen in dims 0-204
    tokens** `sdec` (door and lift thinkers, secrets).
 
 ## Numbers (RX 7900 XT, fp32, Windows ROCm; `exp/graph_prof.py W H K`)
-- Full res 320x200, K=24: **41 ms of layers** (73 layers), whole frame ~48 ms (2026-11-06). 66 before two exact
+- Full res 320x200, K=24: **43 ms of layers** (74 layers), whole frame ~50 ms (2026-11-06, with autoaim's ray
+  tokens: +1 layer, +2 ms; 41 / 73 / 48 before). 66 before two exact
   engine fixes, the blockmap pairs and the see-through runs (below). GPU memory 11.4 GB steady, 17.5 GB peak while
   planning (the owner's limit: ~18 GB of the 20; frames run in place in x, Engine.adopt).
 - Where the 55 ms go (2026-11-05): layers 0-12 ~17 ms (movement and monster line tests: copies 7,040 and mcop 4,224
@@ -127,9 +129,15 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
 1. **The fetch by numbers** (the owner's "apply the whole texture at once", squinted; see the design's last item):
    an engine that buckets table-trick pairs (2k, -k^2) by round(query) would let fetches take tid, block and row as
    plain numbers: texture-id one-hots (~170 units per pixel left) and block / row picking (~210) go.
-2. **Autoaim** (P_AimLineAttack: the slope toward the nearest shootable thing, within the window the openings in
-   front leave; and +-5.6 degrees). Done 2026-11-06: **the shot off the renderer** (8 rays on the wall tokens, Doom's
-   box hits; `hitscan_test`). Then a logic-only pass (no renderer) could run extra tics between frames for real-time
+2. **Done 2026-11-06: autoaim, on ray tokens** (12 tokens after the walls, `lay['rays']`: 3 aim tries, 7 pellets,
+   the centre, melee). Each wall and shootable thing scores per ray where it can matter (a crossed line that is
+   one-sided or whose floors or ceilings differ; a thing whose box the ray crosses); each ray token peels its 12
+   nearest such intercepts like a column (same check channels) and walks them in order: the aim tries narrow Doom's
+   window line by line and take the first thing meeting it (P_AimLineAttack, exact); the shot rays read the tries
+   (earlier tokens) and take the first intercept that stops the bullet at that slope (P_LineAttack). The shot token
+   reads the shot rays. **Why tokens: attention only looks back.** The player token (before the walls) cannot read
+   them, and the walls cannot learn a slope found later; a first try that did both crashed the plan (a head with no
+   key candidates: `vpos.max()` on an empty tensor) and then hung on exit. Then a logic-only pass (no renderer) could run extra tics between frames for real-time
    35 tics a second (now one tic per frame: ~20 a second, mild slow motion).
 3. **Infighting**: target id per monster (read the target's position like `ipos`), pairwise hit tests on the decision
    tokens, damage through `sum_read`, Doom's retarget rules. (The pairs make per-monster line work cheap.)
@@ -198,6 +206,13 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
   per pixel less, and every table read gets bucketed too.
 
 ## Pitfalls already paid for (do not relearn)
+- **A stage written inline in `_compile_vis` shares its names with what follows.** The ray tokens' code once reused
+  `u` (the column/pixel coordinate) and `lo`/`hi` (the walls' heights): the renderer computed from ray values, 108
+  layers instead of 74 and a pixel lookup that could not bucket (2.8 s a frame), while hitscan_test still passed.
+  New stages go in their own function (`_ray_tokens`).
+- `into=` channels shared by two stages on different tokens still order every write: the columns' peels waited for
+  the rays' (74 -> 86 layers). Each peeling stage gets its own 'taken' channels (`chkr`).
+- When a test 'hangs', look at the frame time first (graph_prof): a slow plan looks like a hang.
 - `c.mul(a, b)` is exact only while a > ~-K (K = 20: a silu gate on K + a). Put the factor that cannot go very
   negative first (sight's cross-product magnitudes, not its height differences: those made far ledge sights fail).
 - **Exact zeros are what the engine skips:** a key is a candidate if non-zero at all, a query open if its gate is

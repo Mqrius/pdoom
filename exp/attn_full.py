@@ -295,7 +295,7 @@ def _compile_vis(tex=False, control=False):
     isw = I('isw'); onlyw = isw - spr if tex else isw
     if tex: onlyw = onlyw - I('nopeel')                       # lines that draw nothing take no slot (invisible_lines)
     if hud and control:
-        # ---- the shot's rays (Doom's P_LineAttack / PTR_ShootTraverse, no autoaim yet: slope 0), off the renderer.
+        # ---- the shot's rays (Doom's P_LineAttack / PTR_ShootTraverse at the autoaim slope, below), off the renderer.
         # Each pellet's direction is a screen coordinate u (its spread, (P_Random() - P_Random()) << 18, from the same
         # random draws the shot token makes: the player token reads them, every wall and sprite reads them from it);
         # ray 7 is the accurate centre. Along each ray, a wall is a candidate where it blocks the bullet's height
@@ -310,33 +310,123 @@ def _compile_vis(tex=False, control=False):
         uw = c.attend([lit(1.0)], [isply], us_, isw * 50.0 - 25.0, beta=1e3)
         rays = list(uw) + [lit(0.0)]                          # (ray 7: u = 0)
         shootz = cI('pz') + 36.0
-        gtz = lambda a: c.cstep(c.clamp1(a * 0.01), S=1e3)   # a > 0, map units
         fdiff = c.cstep(c.relu(SR[0] - SL[0]) + c.relu(SL[0] - SR[0]) - 0.5, S=100)
         cdiff = c.cstep(c.relu(SR[1] - SL[1]) + c.relu(SL[1] - SR[1]) - 0.5, S=100)
-        blk = c.cstep(os + c.sel(fdiff, gtz(mf - shootz)) + c.sel(cdiff, gtz(shootz - mc)) - 0.5, S=100)
         # things: centre (the sprite token's own position), box, bottom (a monster's mz, else its sector floor), height
         tax, tay = E({c.inputs['ax']: 1.0}), E({c.inputs['ay']: 1.0})
         rx_, ry_ = tax - px, tay - py
         pT = c.mul(rx_, sa) - c.mul(ry_, ca); dT = c.mul(rx_, ca) + c.mul(ry_, sa)   # across and along the view
         reff = c.mul(c.relu(ca) + c.relu(-ca) + c.relu(sa) + c.relu(-sa), cI('thr') * (1.0 / SC))
         tz = SR[0] + c.on(ismon, cI('mz') - SR[0])
-        zok = c.cstep(c.cstep(shootz - tz + 0.5, S=100) + c.cstep(tz + cI('thh') - shootz + 0.5, S=100) - 1.5, S=100)
         inr = c.cstep(c.cstep(dT * SC - 1.0, S=100) + c.cstep(2048.0 - dT * SC, S=100) - 1.5, S=100)
-        tok_ = c.cstep(spr + c.cstep(sR[13] - 0.5, S=100) + zok + inr - 3.5, S=100)   # a shootable thing, height and range
         invT = ct.recip_(c, dT, 1.0 / SC, 4096.0 / SC)
         cap = lambda z: (z - c.relu(z - 1152.0)) / 64.0
-        c.rays = []
-        for r_ in rays:
-            cA, cB = pA + c.mul(r_, qA), pB + c.mul(r_, qB)
-            cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
-                  c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
-            wc = c.cstep(cov + blk + onlyw - 2.5, S=100)
-            xT = pT + c.mul(r_, dT)                            # the ray's offset from the thing's centre (x depth)
-            box = c.cstep(c.cstep(reff - xT, S=1e4) + c.cstep(reff + xT, S=1e4) - 1.5, S=100)
-            tc = c.cstep(tok_ + box - 1.5, S=100)
-            sc_ = c.sel(wc, 1.0 + cap(ia + c.mul(r_, ib))) + c.sel(tc, 1.0 + cap(invT) + 2e-5)
-            c.rays.append(dict(key=c.on(isw, sc_) + 0.5 * isply, hit=c.on(isw, tc),
-                               id=c.on(isw, c.sel(tc, dig[0] * 256.0 + dig[1] * 16.0 + dig[2])), d=c.on(isw, c.sel(tc, dT))))
+        AND_ = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+        sgt = lambda a, S0=1e5: c.cstep(c.clamp1(a * S0), S=1e3)          # a > 0 (slopes, fine)
+
+        def covr(r_):                                           # the ray at screen coordinate u = r_ crosses this wall
+            mu = (lambda q_: r_ * q_) if isinstance(r_, float) else (lambda q_: c.mul(r_, q_))
+            cA, cB = pA + mu(qA), pB + mu(qB)
+            return c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
+                   c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
+        tsh = c.cstep(spr + c.cstep(sR[13] - 0.5, S=100) - 1.5, S=100)   # a shootable thing
+        def _ray_tokens():                                 # (its own scope: the wall program after it uses u, lo, hi)
+            # ---- the ray tokens (after the walls: attention looks back only, so the walls cannot learn the slope, nor the
+            # player token read the walls). NR = 12 tokens, one ray each: 0-2 Doom's autoaim tries (P_BulletSlope: along the
+            # view, 5.625 degrees left, right), 3-9 the pellets, 10 the accurate centre, 11 pellet 0 again at slope 0 (melee).
+            # Each wall and thing scores per ray where it can matter there: a wall the ray crosses that is one-sided or whose
+            # floors or ceilings differ, a shootable thing whose box the ray crosses (Doom's diagonal: |offset| <= r (|dx| +
+            # |dy|)); nearer scores higher (1 + inverse depth, capped below the taken penalty). Each ray token peels its KR
+            # nearest such intercepts, as the columns peel walls, and walks them in order (below).
+            AND_ = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+            NR, KR = 12, int(__import__('os').environ.get('RAYK', 12))
+            TA = float(np.tan(np.pi / 32))
+            ur = [lit(0.0), lit(TA), lit(-TA)] + list(uw) + [lit(0.0), uw[0]]
+            matters = c.cstep(os + fdiff + cdiff - 0.5, S=100)
+            keyR = []
+            for r in range(NR):
+                r_ = ur[r]; cv = {0: 0.0, 1: TA, 2: -TA, 10: 0.0}.get(r)
+                mu = (lambda q_, v=cv: v * q_) if cv is not None else (lambda q_, r_=r_: c.mul(r_, q_))
+                cA, cB = pA + mu(qA), pB + mu(qB)
+                cov = c.cstep(c.cstep(cA + EDGE, S_COV) + c.cstep(-cB - EDGE, S_COV) + ccw + seen - 3.5, S=100) + \
+                      c.cstep(c.cstep(cB + EDGE, S_COV) + c.cstep(-cA - EDGE, S_COV) + (1.0 - ccw) + seen - 3.5, S=100)
+                relw = AND_(cov, onlyw, matters)
+                xT = pT + mu(dT)                                   # the ray's offset from the thing's centre (x depth)
+                box = c.cstep(c.cstep(reff - xT, S=1e4) + c.cstep(reff + xT, S=1e4) - 1.5, S=100)
+                relt = AND_(tsh, box, inr)
+                keyR.append(c.on(isw, c.sel(relw, 1.0 + cap(ia + mu(ib))) + c.sel(relt, 1.0 + cap(invT) + 2e-5)) + 0.5 * isply)
+            keyR += [w * -LAM for w in wone]
+            stop = c.cstep(os + c.cstep(mf - mc + 0.5, S=100) - 0.5, S=100)   # one-sided or closed
+            payR = [c.on(isw, v_) for v_ in (lit(1.0), tsh, c.on(tsh, dig[0] * 256.0 + dig[1] * 16.0 + dig[2]), c.on(tsh, invT),
+                                              c.on(tsh, dT), ia, ib, stop, fdiff, cdiff, mf, mc, c.on(tsh, tz), c.on(tsh, cI('thh')))]
+            c.pool('rays')
+            isray = I('isray'); rq = [I('rq%d' % r) for r in range(NR)]
+            # their own 'taken' channels (NW of them): with the columns' (other tokens, the same channels) the compiler
+            # orders every write to them, and the renderer's peels wait for the rays' (160x100: 74 -> 86 layers)
+            chkR = [I('chkr%d' % j) for j in range(NW)]
+            ents = []
+            for k in range(KR):
+                out = c.attend(rq + chkR, keyR, list(wone) + payR, isray * 50.0 - 25.0, beta=3e6 * np.sqrt(2.0),
+                               into=chkR + [None] * len(payR))
+                ents.append(out[len(wone):])
+            # this token's ray: u (the pellets' from the player token's draws), shootz, distance factor sqrt(1 + u^2)
+            upl = c.attend([lit(1.0)], [isply], list(us_), isray * 50.0 - 25.0, beta=1e3)
+            u = rq[1] * TA - rq[2] * TA + sum((c.on(rq[3 + j], upl[j]) for j in range(7)), lit(0.0)) + c.on(rq[11], upl[0])
+            sq = 1.0 + 0.5 * c.mul(u, u)
+            szR = cI('pz') + 36.0
+            slope_ = lambda inv_, h_: c.clamp1(c.mul(inv_, h_ - szR) * (1.0 / SC))   # (h - shootz) / view depth (x sq below)
+            E_ = []
+            for p_ in ents:
+                pres, isth, tid, ivT, dTk, iak, ibk, stp, fd, cd, mfk, mck, tzk, thk_ = p_
+                iw = c.relu(iak + c.mul(u, ibk))                   # a wall's inverse depth on this ray
+                inv_ = c.sel(isth, ivT) + c.sel(1.0 - isth, iw)
+                E_.append(dict(pres=c.cstep(pres - 0.5, S=100), th=c.cstep(isth - 0.5, S=100), tid=tid, d=dTk, inv=inv_,
+                               stop=stp, fd=fd, cd=cd, lo=slope_(iw, mfk), hi=slope_(iw, mck), top=slope_(ivT, tzk + thk_), bot=slope_(ivT, tzk)))
+            isq = 1.0 - 0.5 * c.mul(u, u)                         # 1 / sqrt(1 + u^2), |u| <= 0.1
+            sl = lambda v_: c.mul(isq, v_)
+            # ---- aim rays: Doom's window (+-100/160) narrowed by every line before the thing, in order; the first thing whose
+            # [bottom, top] meets it, within 1024, is the target: slope = the middle of the overlap
+            B_, T_ = lit(-0.625), lit(0.625); oks, sls = [], []
+            for e_ in E_:
+                wall = AND_(e_['pres'], 1.0 - e_['th'])
+                lo = c.sel(wall, c.sel(e_['stop'], lit(2.0)) + c.sel(1.0 - e_['stop'], c.sel(e_['fd'], sl(e_['lo']) + 1.0) - 1.0) + 1.0) - 1.0
+                hi = 1.0 - c.sel(wall, c.sel(e_['cd'], 1.0 - sl(e_['hi'])))
+                top, bot = sl(e_['top']), sl(e_['bot'])
+                near = c.cstep(e_['inv'] - 4.0 * 1.0, S=100)       # within 1024 (view depth: x sq ~ 1.005 at 5.6 degrees)
+                ok = AND_(e_['pres'], e_['th'], near, c.cstep(c.clamp1((T_ - B_) * 1e5), S=1e3),
+                          c.cstep(c.clamp1((top - B_) * 1e5 + 1e-2), S=1e3), c.cstep(c.clamp1((T_ - bot) * 1e5 + 1e-2), S=1e3))
+                oks.append(ok); sls.append(0.5 * ((top - c.relu(top - T_)) + (bot + c.relu(B_ - bot))))
+                B_ = B_ + c.relu(lo - B_); T_ = T_ - c.relu(T_ - hi)
+            first = [oks[0]] + [AND_(*([1.0 - o for o in oks[:k]] + [oks[k]])) for k in range(1, KR)]
+            fnd = c.cstep(sum(oks, lit(0.0)) - 0.5, S=100)
+            aimR = sum((c.sel(f_, v_) for f_, v_ in zip(first, sls)), lit(0.0))
+            # the shot rays read the three tries (earlier tokens) and take the first that found a target
+            shotq = (isray - rq[0] - rq[1] - rq[2]) * 50.0 - 25.0   # (the shot rays: tokens 3-11, after the tries)
+            tries = [c.attend([lit(1.0)], [rq[r]], [c.on(rq[r], fnd), c.on(rq[r], aimR)], shotq, beta=1e3, keyon=[rq[r]])
+                     for r in range(3)]
+            pk = [c.cstep(tries[0][0] - 0.5, S=100)]
+            pk.append(AND_(1.0 - pk[0], c.cstep(tries[1][0] - 0.5, S=100)))
+            pk.append(AND_(1.0 - pk[0], 1.0 - pk[1], c.cstep(tries[2][0] - 0.5, S=100)))
+            sR_ = sum((c.sel(f_, t_[1]) for f_, t_ in zip(pk, tries)), lit(0.0))
+            sR_ = sR_ - c.on(rq[11], sR_)                          # (the melee ray: slope 0)
+            c.output('aimsl', c.on(isray, sR_))
+            # ---- shot rays (P_LineAttack at that slope): the first intercept that takes the bullet: a one-sided line, or
+            # (floors differ) an opening's bottom above the bullet, or (ceilings differ) its top below; a thing whose
+            # [bottom, top] holds the slope. Its id (0: a wall) and depth.
+            hits = []
+            for e_ in E_:
+                wall = AND_(e_['pres'], 1.0 - e_['th'])
+                wb = c.cstep(e_['stop'] + c.sel(e_['fd'], c.cstep(c.clamp1((sl(e_['lo']) - sR_) * 1e5), S=1e3))
+                             + c.sel(e_['cd'], c.cstep(c.clamp1((sR_ - sl(e_['hi'])) * 1e5), S=1e3)) - 0.5, S=100)
+                tb = AND_(e_['pres'], e_['th'], c.cstep(c.clamp1((sl(e_['top']) - sR_) * 1e5 + 1e-2), S=1e3),
+                          c.cstep(c.clamp1((sR_ - sl(e_['bot'])) * 1e5 + 1e-2), S=1e3))
+                hits.append((c.cstep(AND_(wall, wb) + tb - 0.5, S=100), tb, e_))
+            firstH = [hits[0][0]] + [AND_(*([1.0 - h_[0] for h_ in hits[:k]] + [hits[k][0]])) for k in range(1, KR)]
+            hid = sum((c.sel(AND_(f_, h_[1]), h_[2]['tid']) for f_, h_ in zip(firstH, hits)), lit(0.0))
+            hd = sum((c.sel(AND_(f_, h_[1]), h_[2]['d']) for f_, h_ in zip(firstH, hits)), lit(0.0))
+            c.rays = [dict(key=rq[r], id=c.on(rq[r], hid), d=c.on(rq[r], hd), keyon=[rq[r]]) for r in range(3, NR)]
+            c.pool('walls')
+        _ray_tokens()
     key = [c.on(onlyw, k) for k in kx] + [c.on(onlyw, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[:NL]]
     keyS = [c.on(spr, k) for k in kx] + [c.on(spr, tb * 1e-5)] + [lit(0.0)] * (W - 1) + [w * -LAM for w in wone[NL:]] if tex else None
     # A fallback for columns that run out of walls: the player token scores 1/2 in every column, below any covering wall
@@ -1321,9 +1411,8 @@ def shot_stage(c):
     while fire is held and there is ammo (P_CheckAmmo: none -> the best weapon with ammo becomes pending, and this one
     lowers); A_Lower drops it 6 a tic and at the bottom swaps in the pending one (its raise rows); A_Raise lifts it 6 a
     tic, then its ready row; A_ReFire fires again while fire is held (the pistol then spreads). Hits are reads of the
-    crosshair row's pixels by column: each pellet's angle (P_Random() - P_Random()) << 18 is a column; the read gives
-    the shootable sprite shown there (the renderer decided it, see-through gaps included) and its depth (melee: within
-    64). Damage: pistol and shotgun pellets 5 (P_Random() % 3 + 1), fist (P_Random() % 10 + 1) * 2 (x10 berserk),
+    shot ray tokens (each pellet's angle (P_Random() - P_Random()) << 18, at the autoaim slope; melee: ray 8, slope
+    0, within 64): the first shootable thing hit (0: a line stopped it) and its depth. Damage: pistol and shotgun pellets 5 (P_Random() % 3 + 1), fist (P_Random() % 10 + 1) * 2 (x10 berserk),
     chainsaw (P_Random() % 10 + 1) * 2. Sets c.shot: per monster "hit" and its damage, and the token."""
     I = lambda n: ct.inp(c, n)
     isshot = I('isshot')
@@ -1381,8 +1470,7 @@ def shot_stage(c):
     dmgs, hs = [], [[] for _ in ids]
     rhit = []                                                  # per ray: the nearest candidate's id (0: a wall) and depth
     for k_, R in enumerate(c.rays):
-        got_ = c.attend([lit(1.0)], [R['key']], [R['id'], R['d']], isshot * 50.0 - 25.0, beta=3e6,
-                        keyon=[I('isw'), I('isply')])
+        got_ = c.attend([lit(1.0)], [R['key']], [R['id'], R['d']], isshot * 50.0 - 25.0, beta=1e3, keyon=R['keyon'])
         rhit.append(got_)
         c.output('shid%d' % k_, got_[0]); c.output('shd%d' % k_, got_[1])
     for j in range(7):
@@ -1392,6 +1480,7 @@ def shot_stage(c):
         if j == 0:                                             # (the accurate pistol: the centre ray)
             acc = 1.0 - OR(spread0, fsg, fpu, fsa)
             sid_, sd_ = (sid_ + c.sel(acc, rhit[7][0] - sid_), sd_ + c.sel(acc, rhit[7][1] - sd_))
+            sid_, sd_ = (sid_ + c.sel(melee, rhit[8][0] - sid_), sd_ + c.sel(melee, rhit[8][1] - sd_))   # (slope 0)
         inr = 1.0 - c.sel(melee, c.cstep(sd_ * SC - 64.0 - 20.0, S=100))   # melee: within 64 of its edge (radius ~20)
         r3 = RW['v3_%d' % (3 * j + 3)]; r10 = RW['v10_%d' % (3 * j + 3)]
         d_ = c.sel(OR(fpi, fsg), 5.0 * (r3 + 1.0)) + c.sel(fpu, c.mul(2.0 * (r10 + 1.0), 1.0 + 9.0 * I('pstr'))) + \
@@ -1968,7 +2057,8 @@ def layout(c):
     nbm = bmap()['nx'] * bmap()['ny'] * bmap()['C'] if 'bmk1x' in c.inputs else 0   # the blockmap's rows (bmap)
     o = dict(per=0, tex=nper, tab=nper + ntex, bm=nper + ntex + ntab, sec=nper + ntex + ntab + nbm)
     o['player'] = o['sec'] + NS; o['walls'] = o['player'] + 1; o['cols'] = o['walls'] + NW
-    o['spans'] = o['cols'] + W; o['posts'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
+    o['rays'] = o['cols'] + W; NRT = 12 if 'isray' in c.inputs else 0   # (the shot's ray tokens: after the walls)
+    o['spans'] = o['rays'] + NRT; o['posts'] = o['spans'] + (NSPAN * W if tex else 0)   # (spans: per column, its runs)
     o['pix'] = o['posts'] + (NPOST * W if tex else 0)       # (post tokens: per column, its see-through runs)
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
@@ -2358,6 +2448,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['ftid'][pl], vals['fu0'][pl], vals['fv0'][pl] = ui['face'][0]            # looking straight, healthy
         if 'iscross' in vals: vals['iscross'][ps] = (yy.ravel() == int(84 * HT / 200)) & (xx.ravel() == W // 2)   # the crosshair: view centre
         vals['isshot'][lay['shot']] = 1.0
+        if 'isray' in vals:                                   # the ray tokens: the aim tries, the shot rays, melee
+            vals['isray'][lay['rays']:lay['rays'] + 12] = 1.0
+            for r in range(12): vals['rq%d' % r][lay['rays'] + r] = 1.0
         if 'ispend' in vals: vals['ispend'][lay['pend']] = 1.0
         X = (xx.ravel() + 0.5) * 320.0 / W; Y = (yy.ravel() + 0.5) * 200.0 / HT; Yb = Y - 168.0
         # each screen pixel samples the centre of the first texel of its box (the pictures are pre-filtered over it)
