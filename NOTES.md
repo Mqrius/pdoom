@@ -134,7 +134,12 @@ Every freedoom E1 map compiles and embeds. At 160x100:
 | E1M6 | 2818 | 227 | **32,768** | 16.0 GB | lost souls |
 | E1M7 | 4337 | 268 | **32,768** | 21.1 GB | over the card even at 160x100 |
 
-(2026-11-06, playtest: E1M2 runs at 142 ms a frame against E1M1's 29: not looked into yet. With Qwen beside it
+(2026-11-06, playtest: E1M2 ran at 142 ms a frame against E1M1's 29. Found (`exp/unfused.py`, `graph_prof.py`
+MAP=E1M2): 36 wall-peel heads (rays' 12, columns' 24: a checklist dim per wall, ~2,500 query and value dims) did not
+fit FusedHead's shared memory and ran unfused at ~2.8 ms each. Now each head picks its key-chunk size (2048, 1024,
+512: FusedHead.cap_for); E1M2 bit-identical (`exact_ab.py`, 12 tics), layers 136 -> 56 ms, frame 142.6 -> 63.2 ms.
+What is left in E1M2: layers 0-5 ~25 ms (monster sight: mcop copies every wall per 10 monsters, 23,760 tokens;
+blockmap culling of sight lines would cut it), the start copy 7.2 ms (x is 5.1 GB). Earlier: With Qwen beside it
 (+8.5 GB in fp16) E1M2-E1M4 were over the owner's 18 GB limit; with the 4-bit engine (+2.6 GB) they fit. Loading E1M2 crashed in capture: a host read of "can a key
 come after this query" inside graph recording, which E1M1's plan never needed; now kept from the warm-up.)
 | E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |

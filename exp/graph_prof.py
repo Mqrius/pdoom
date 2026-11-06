@@ -13,7 +13,8 @@ if IMP:
     spr[i_]['sec'] = next(j for j, s_ in enumerate(S_) if s_ is sec_)
 c = af.compile_vis(tex=True, control=True); lay = af.layout(c)
 npix = af.HT * af.W
-P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
+st1 = next(t for t in af.mp['T'] if int(t[3]) == 1)          # player 1's start (MAP=E1Mn: any level)
+P = np.array([float(st1[0]), float(st1[1])]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, np.radians(float(st1[2]))); x = x.cuda()
 # planned as play_live plans it (the game's outputs too: shot, movers' decisions, the player's last token)
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC

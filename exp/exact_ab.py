@@ -7,7 +7,8 @@ import attn_full as af, control as ct
 from compiler import B as BALL
 mode, name = sys.argv[4], sys.argv[5]; T = int(sys.argv[6]) if len(sys.argv) > 6 else 12
 c = af.compile_vis(tex=True, control=True); lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
-P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()
+st1 = next(t for t in af.mp['T'] if int(t[3]) == 1)          # player 1's start (MAP=E1Mn: any level)
+P = np.array([float(st1[0]), float(st1[1])]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, np.radians(float(st1[2]))); x = x.cuda()
 fb = af.Feedback(c, x, 4)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
 eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs()); eng.capture(x)

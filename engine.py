@@ -574,7 +574,7 @@ class FusedHead:
         # threads per query: few queries -> many each (fill the GPU); many queries -> few, more for wide value rows
         # (measured at 320x200: 64 best for narrow heads, 256 for 1080 value dims)
         s.BO = 1024 if s.nq < 4096 else s.BOM or (256 if nvd >= 512 else 64)                          # few queries: more threads each (fill the GPU)
-        s.cap = min(s.CAP, s.bk[5] if bk is not None else nk)          # list space: no more than the keys scanned
+        s.cap = min(FusedHead.cap_for(L), s.bk[5] if bk is not None else nk)   # list space: no more than the keys scanned
         s.shared = 4 * (s.BO * 2 + len(qs.rows) + nvd + 3 * s.cap + len(qi) + s.bk[1])
 
     def _sort_buckets(s, qi, ki, nk, dev):
@@ -618,11 +618,22 @@ class FusedHead:
                 return
 
     @staticmethod
+    def cap_for(L):
+        """Keys per chunk: CAP, or less for wide heads so that the per-query data fits shared memory (64 KB). The
+        kernel takes the keys in chunks of cap either way (more keys than cap: scores computed twice). E1M2's wall
+        peels (a checklist dim per wall: ~2,500 query and value dims) did not fit with 2048 and ran unfused, 36 heads
+        at ~2.8 ms each (2026-11-06); with 1024 / 512 they fuse."""
+        rest = 2048 + len(L['q'].rows) + len(L['v'].rows) + 2 * len(L['qk'][0])
+        for cap in (FusedHead.CAP, 1024, 512, 256):
+            if 3 * cap + rest <= 15000: return cap
+        return 0
+
+    @staticmethod
     def fits(eng, L, key):
         """Planned heads with open queries whose per-query data fits shared memory (64 KB)."""
         open_, last, cand, vi, inv_ = eng.roles[key]
         if len(open_) == 0 or vi is None: return False
-        return 3 * FusedHead.CAP + 2048 + len(L['q'].rows) + len(L['v'].rows) + 2 * len(L['qk'][0]) <= 15000
+        return FusedHead.cap_for(L) > 0
 
     def prep(s, x, sc):
         """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""
