@@ -268,13 +268,46 @@ class Q8Embedding(nn.Module):
         return e.to(s.q.dt).view(*sh, s.q.k)
 
 
+# (all printable ASCII: a prose-only set, no + = * $, made it add 8 + 10 + 20 + 17 = 45 again: it reasons in symbols)
+PROSE = {chr(i) for i in range(32, 127)} | set('\n\t’‘“”—–…')
+
+
+def prose_tokens(tok):
+    """The token ids that decode to plain-ASCII text (and a few typographic marks) and the special tokens (turn
+    ends, thinking tags): 128k of Qwen3.5's 248k."""
+    keep = [i for i in range(len(tok)) if (lambda s_: s_ and '�' not in s_ and all(ch in PROSE for ch in s_))(tok.decode([i]))]
+    spec = set(tok.all_special_ids) | {tok.convert_tokens_to_ids(t) for t in ('<think>', '</think>', '<|im_end|>', '<|endoftext|>')}
+    return sorted(set(keep) | {i for i in spec if i is not None and 0 <= i < len(tok)})
+
+
+class SubsetHead(nn.Module):
+    """The output matrix's rows for the kept tokens only (owner, 2026-11-07: English only); the logits come back at
+    full vocabulary size, the rest -inf, so token ids mean what they meant."""
+    def __init__(s, q, keep, V):
+        super().__init__(); s.q = q; s.V = V
+        s.register_buffer('keep', torch.as_tensor(keep, dtype=torch.long, device='cuda'))
+
+    def forward(s, x):
+        y = s.q(x); out = torch.full((*y.shape[:-1], s.V), float('-inf'), device=y.device, dtype=y.dtype)
+        out[..., s.keep] = y
+        return out
+
+
 @torch.no_grad()
-def quantize_model(model, log=print, bits=4):
+def quantize_model(model, log=print, bits=4, keep=None):
     """Every nn.Linear (but the vision tower's, if any) -> Q4Linear (or Q8Linear) on the GPU; the tied input
     embedding reads the output matrix's rows; the rest moves to the GPU. Load the model on the CPU first: the GPU
     never holds fp16 weights (beside the game, a full fp16 copy would pass the owner's 18 GB)."""
     scratch = {}; n = 0; QL, QE = (Q8Linear, Q8Embedding) if bits == 8 else (Q4Linear, Q4Embedding)
     tied = model.lm_head.weight is model.model.embed_tokens.weight
+    V = model.lm_head.weight.shape[0]
+    if keep is not None:                                       # (the output head: the kept tokens' rows only; the
+        sub = nn.Linear(model.lm_head.in_features, len(keep), bias=False)   # input embedding keeps every row)
+        sub.weight.data = model.lm_head.weight.data[torch.as_tensor(keep)]
+        full = QL(model.lm_head, scratch) if tied else None
+        model.lm_head = SubsetHead(QL(sub, scratch), keep, V); n += 1
+        if tied: model.model.embed_tokens = QE(full)
+        tied = False
     for name, mod in list(model.named_modules()):
         for cn, ch in list(mod.named_children()):
             if isinstance(ch, nn.Linear) and 'visual' not in name:

@@ -207,8 +207,9 @@ class Brain:
         s.tok = AutoTokenizer.from_pretrained(mid); s.engine = cfg.get('engine', 'q4')
         if s.engine in ('q4', 'q8'):                             # 4 or 8 bits, our kernel, one GPU graph a token (q4.py,
             import q4, qfast                                     # qfast.py): loaded on the CPU, quantized onto the GPU
+            keep = q4.prose_tokens(s.tok) if cfg.get('english', True) else None   # (output: English prose only)
             s.model = q4.quantize_model(AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).eval(), log,
-                                        bits=8 if s.engine == 'q8' else 4)
+                                        bits=8 if s.engine == 'q8' else 4, keep=keep)
             s.fq = qfast.FastQwen(s.model)
         else:
             s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
