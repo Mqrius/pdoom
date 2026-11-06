@@ -31,10 +31,10 @@ for li in range(max(LS) + 1):
                     fn = lambda f=f: (f.prep(xs, sc), f(xs))
                     parts.append((f'   head {h} prep only', timed(lambda f=f: f.prep(xs, sc))))
                     H_ = xs.shape[1]
-                    if len(f.kf): parts.append((f'   head {h} keys+values only ({len(f.kf)} keys)', timed(lambda f=f: hk['att_kv'](len(f.kf), f.BD, xs, H_, sc, f.kf, f.D, f.eps, *f.k, *f.v, f.K, f.Vf, f.nP, f.K.shape[1]))))
+                    if len(f.kf): parts.append((f'   head {h} keys+values only ({len(f.kf)} keys)', timed(lambda f=f: hk['att_kv_w']((len(f.kf) + 7) // 8, 256, len(f.kf), xs, H_, sc, f.kf, f.D, f.eps, *f.k, *f.v, f.K, f.Vf, f.nP, f.K.shape[1]))))
                     if f.itok is not None and len(f.itok):
                         parts.append((f'   head {h} zero-score values only ({len(f.itok)} tokens x {f.v[0]} dims)', timed(lambda f=f: hk['att_iv'](len(f.itok), f.BD, xs, H_, sc, f.itok, *f.v, f.Vi))))
-                    if f.nq: parts.append((f'   head {h} queries only', timed(lambda f=f: hk['att_q'](f.nq, f.BD, xs, xs.shape[1], sc, f.tok, f.D, f.eps, *f.q, *f.g, f.Q, f.Gt))))
+                    if f.nq: parts.append((f'   head {h} queries only', timed(lambda f=f: hk['att_q_w']((f.nq + 7) // 8, 256, f.nq, xs, xs.shape[1], sc, f.tok, f.D, f.eps, *f.q, *f.g, f.Q, f.Gt))))
                 else: fn = lambda Hd=Hd, h=h: eng._head(xs, sc, Hd, (li, h))
                 parts.append((f'head {h} {"fused" if f is not None else "torch"} {len(op)}x{0 if vi is None else len(vi)}'
                               f' qdims {len(Hd["q"].rows)} vdims {len(Hd["v"].rows)} qk {len(Hd["qk"][0])}', timed(fn)))

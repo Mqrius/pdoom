@@ -150,6 +150,7 @@ def _bucketed(qq, kq, vv, bk, scale, hard=False):
 
 FUSE = __import__('os').environ.get('FUSE', '1')    # planned fp32 frames as HIP kernels: '0' off, 'mlp' the MLP only
 FUSE = False if FUSE == '0' else FUSE
+WTOK = 4096          # fused heads with at least this many query (key) tokens build them 32 lanes per token, not a block
 INPLACE = __import__('os').environ.get('INPLACE', '1') != '0'   # plan's probe in the caller's input (Engine.adopt)
 _MLP_SRC = r'''
 #define M 9
@@ -234,7 +235,7 @@ def _kernels():
     if _kern: return
     import hipk
     _kern['act'], _kern['out'] = hipk.Kernel(_MLP_SRC, 'mlp_act'), hipk.Kernel(_MLP_SRC, 'mlp_out')
-    for n in ('att_q', 'att_kv', 'att_out', 'att_iv', 'att_scan'): _kern[n] = hipk.Kernel(_ATT_SRC, n)
+    for n in ('att_q', 'att_kv', 'att_out', 'att_iv', 'att_scan', 'att_q_w', 'att_kv_w'): _kern[n] = hipk.Kernel(_ATT_SRC, n)
     _kern['restore'] = hipk.Kernel(_RESTORE_SRC, 'restore')
 
 
@@ -303,6 +304,32 @@ __device__ void normed(const float* xr, float s, int n, const int* rows, const i
     for (int m = threadIdx.x; m < n; m += blockDim.x) { float a = proj(xr, s, rows[m], p, c, v); out[(i64)m * st] = a; ss += a * a; }
     float f = rsqrtf(bsum(ss, red) / D + eps);
     for (int m = threadIdx.x; m < n; m += blockDim.x) out[(i64)m * st] = out[(i64)m * st] * f * w[m];
+}
+// the same per 32 lanes (one token each, 8 per block of 256: a 64000-token head launched 64000 blocks of 128 threads
+// to build 3-number queries, ~0.4 ms of launch and reduction overhead), the norm's sum by lane shuffles
+__device__ float wsum(float v) { for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32); return v; }
+__device__ void normed_w(const float* xr, float s, int n, const int* rows, const int* p, const int* c, const float* v,
+                         const float* w, float D, float eps, float* out, int lane, int st = 1) {
+    float ss = 0.0f;
+    for (int m = lane; m < n; m += 32) { float a = proj(xr, s, rows[m], p, c, v); out[(i64)m * st] = a; ss += a * a; }
+    float f = rsqrtf(wsum(ss) / D + eps);
+    for (int m = lane; m < n; m += 32) out[(i64)m * st] = out[(i64)m * st] * f * w[m];
+}
+extern "C" __global__ void att_q_w(int ntok, const float* x, int H, const float* sc, const int* tok, float D, float eps,
+        int nq, const int* qr, const int* qp, const int* qc, const float* qv, const float* qw,
+        int ng, const int* gr, const int* gp, const int* gc, const float* gv, float* Q, float* Gt) {
+    int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); if (i >= ntok) return;
+    int t = tok[i]; const float* xr = x + (i64)t * H; float s = sc[t];
+    normed_w(xr, s, nq, qr, qp, qc, qv, qw, D, eps, Q + (i64)i * nq, lane);
+    for (int j = lane; j < ng; j += 32) Gt[(i64)i * ng + j] = 1.0f / (1.0f + expf(-proj(xr, s, gr[j], gp, gc, gv)));
+}
+extern "C" __global__ void att_kv_w(int ntok, const float* x, int H, const float* sc, const int* tok, float D, float eps,
+        int nk, const int* kr, const int* kp, const int* kc, const float* kv, const float* kw,
+        int nv, const int* vr, const int* vp, const int* vc, const float* vv, float* K, float* V, int off, int nall) {
+    int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); if (i >= ntok) return;
+    int t = tok[i]; const float* xr = x + (i64)t * H; float s = sc[t];
+    normed_w(xr, s, nk, kr, kp, kc, kv, kw, D, eps, K + off + i, lane, nall);
+    for (int j = lane; j < nv; j += 32) V[(i64)i * nv + j] = proj(xr, s, vr[j], vp, vc, vv);
 }
 // queries: the normalised query and the sigmoid gate per value dim
 extern "C" __global__ void att_q(const float* x, int H, const float* sc, const int* tok, float D, float eps,
@@ -515,9 +542,11 @@ class FusedHead:
     def prep(s, x, sc):
         """The reads of x: queries, gates, frame keys and values (all heads of a layer prep before any writes)."""
         H, BD = x.shape[1], s.BD
-        if s.nq: _kern['att_q'](s.nq, BD, x, H, sc, s.tok, s.D, s.eps, *s.q, *s.g, s.Q, s.Gt)
+        if s.nq >= WTOK: _kern['att_q_w']((s.nq + 7) // 8, 256, s.nq, x, H, sc, s.tok, s.D, s.eps, *s.q, *s.g, s.Q, s.Gt)
+        elif s.nq: _kern['att_q'](s.nq, BD, x, H, sc, s.tok, s.D, s.eps, *s.q, *s.g, s.Q, s.Gt)   # (few tokens: a block each)
         if len(s.kf) and getattr(s, 'kv_from', None) is None:          # (else an earlier head's, the same: see _share_kv)
-            _kern['att_kv'](len(s.kf), BD, x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.K, s.Vf, s.nP, s.K.shape[1])
+            if len(s.kf) >= WTOK: _kern['att_kv_w']((len(s.kf) + 7) // 8, 256, len(s.kf), x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.K, s.Vf, s.nP, s.K.shape[1])
+            else: _kern['att_kv'](len(s.kf), BD, x, H, sc, s.kf, s.D, s.eps, *s.k, *s.v, s.K, s.Vf, s.nP, s.K.shape[1])
         if s.itok is not None and len(s.itok):
             _kern['att_iv'](len(s.itok), BD, x, H, sc, s.itok, *s.v, s.Vi)
             _kern['att_scan'](s.v[0], 256, s.Vi, len(s.itok), s.v[0])
