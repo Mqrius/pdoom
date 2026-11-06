@@ -19,11 +19,12 @@ g.set_episode_timeout(0)
 # worked but the player never moved (mouse turning: TURN_LEFT_RIGHT_DELTA)
 B = vzd.Button
 for b in (B.MOVE_FORWARD, B.MOVE_BACKWARD, B.MOVE_LEFT, B.MOVE_RIGHT, B.TURN_LEFT, B.TURN_RIGHT, B.ATTACK, B.USE,
-          B.SELECT_WEAPON1, B.SELECT_WEAPON2, B.SELECT_WEAPON3, B.TURN_LEFT_RIGHT_DELTA):
+          B.SELECT_WEAPON1, B.SELECT_WEAPON2, B.SELECT_WEAPON3, B.SELECT_WEAPON4, B.SELECT_WEAPON5,
+          B.TURN_LEFT_RIGHT_DELTA):
     g.add_available_button(b)
 binds = [('w', '+forward'), ('s', '+back'), ('a', '+moveleft'), ('d', '+moveright'), ('uparrow', '+forward'),
          ('downarrow', '+back'), ('leftarrow', '+left'), ('rightarrow', '+right'), ('e', '+use'), ('space', '+use'),
-         ('mouse1', '+attack'), ('ctrl', '+attack'), ('1', 'weapon 1'), ('2', 'weapon 2'), ('3', 'weapon 3')]
+         ('mouse1', '+attack'), ('ctrl', '+attack'), ('1', 'slot 1'), ('2', 'slot 2'), ('3', 'slot 3'), ('4', 'slot 4'), ('5', 'slot 5')]
 g.add_game_args(' '.join(f'+bind {k} "{a}"' for k, a in binds) + ' +freelook 0 +lookspring 1 +cl_run 0 +m_pitch 0')
 g.init(); g.new_episode()
 t0 = time.time()
