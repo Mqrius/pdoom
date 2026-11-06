@@ -138,8 +138,12 @@ Every freedoom E1 map compiles and embeds. At 160x100:
 MAP=E1M2): 36 wall-peel heads (rays' 12, columns' 24: a checklist dim per wall, ~2,500 query and value dims) did not
 fit FusedHead's shared memory and ran unfused at ~2.8 ms each. Now each head picks its key-chunk size (2048, 1024,
 512: FusedHead.cap_for); E1M2 bit-identical (`exact_ab.py`, 12 tics), layers 136 -> 56 ms, frame 142.6 -> 63.2 ms.
-What is left in E1M2: layers 0-5 ~25 ms (monster sight: mcop copies every wall per 10 monsters, 23,760 tokens;
-blockmap culling of sight lines would cut it), the start copy 7.2 ms (x is 5.1 GB). Earlier: With Qwen beside it
+Then monster sight: the copies hold only lines that can ever block sight (sight_lines: one-sided, a height step,
+or a moving sector; no things): exact, 2,640 -> 1,990 lines a group, frame 59.1 ms. Tried and reverted: sight slots
+for only the imps that read sight next tic (A_Look / A_Chase entered, a hitscan now; ranked, 3 groups instead of 9):
+the copies fell 17,910 -> 5,970 tokens but the frame only to 58.7 ms (the slot reads cost a layer of 2.1 ms) and
+3% of E1M2's sight checks went wrong (ranks of high-index imps). Sight was not the cost: layers 0-4 are the movement
+pairs (mpair: 87 imps x 60 blockmap slots, MLP-heavy) and the line copies. The start copy 6 ms (x 4.8 GB). Earlier: With Qwen beside it
 (+8.5 GB in fp16) E1M2-E1M4 were over the owner's 18 GB limit; with the 4-bit engine (+2.6 GB) they fit. Loading E1M2 crashed in capture: a host read of "can a key
 come after this query" inside graph recording, which E1M1's plan never needed; now kept from the warm-up.)
 | E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |
