@@ -7,6 +7,7 @@ import sys, time, torch
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 import commentator as cm
 which = sys.argv[1] if len(sys.argv) > 1 else 'both'
+THINK = int(sys.argv[2]) if len(sys.argv) > 2 else 0          # thinking mode: at most this many thinking tokens (0: off)
 base = cm.load_cfg('exp/qwen.toml')
 PERSONA = base['prompt'].replace('{name}', base.get('name', 'Qvetch')).replace(
     ' You watch quietly and speak only when something is worth it; when you have nothing to say you write @.', '')
@@ -53,8 +54,9 @@ def run(engine):
         print(f'\n=== {title}', flush=True); msgs = [dict(role='system', content=sysm)]
         for u in turns:
             msgs.append(dict(role='user', content=u)); t1 = time.time()
-            r = b.write(msgs, max_tokens=160, temperature=0.3); msgs.append(dict(role='assistant', content=r))
-            print(f'> {u}\n{r}\n  ({time.time() - t1:.1f} s)', flush=True)
+            r = b.write(msgs, max_tokens=160, temperature=0.3, think=THINK); msgs.append(dict(role='assistant', content=r))
+            tn = f', thought {b.think_n} tokens' if THINK else ''
+            print(f'> {u}\n{r}\n  ({time.time() - t1:.1f} s{tn})', flush=True)
     del b; torch.cuda.empty_cache()
 
 

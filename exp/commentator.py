@@ -232,15 +232,26 @@ class Brain:
         s.fq.restore(s.pcache); return s.fq.prefill(fids).float()
 
     @torch.inference_mode()
-    def write(s, msgs, max_tokens=120, temperature=0.7):
+    def write(s, msgs, max_tokens=120, temperature=0.7, think=0):
         """Plain generation (naming areas, writing the story so far): the chat messages -> the reply's text. The cached
-        prompt is dropped (the next look builds it again)."""
-        ids = s.tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False, tokenize=True,
+        prompt is dropped (the next look builds it again). think: Qwen's thinking mode, at most this many thinking
+        tokens (cut there: '</think>' is fed and it answers); the thinking is kept in s.last_think, not returned."""
+        ids = s.tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=bool(think), tokenize=True,
                                         return_dict=True)['input_ids']
         s.ptext = None
         if s.engine == 'hf': lg = s._begin('', list(ids))
         else: s.fq.reset(); lg = s.fq.prefill(list(ids)).float()
-        out = []
+        out = []; s.last_think = ''
+        if think:
+            end_t = s.enc('</think>'); th = []
+            for _ in range(think):
+                tk = s._sample(lg, temperature)
+                if tk in s.end_ids: break
+                th.append(tk); lg = s._feed([tk])
+                if th[-len(end_t):] == end_t: break
+            else: lg = s._feed(end_t + s.enc('\n\n'))           # (out of thinking budget: close it, answer)
+            s.last_think = s.tok.decode(th, skip_special_tokens=True).replace('</think>', '').strip()
+            s.think_n = len(th)
         for _ in range(max_tokens):
             tk = s._sample(lg, temperature)
             if tk in s.end_ids: break
