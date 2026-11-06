@@ -181,6 +181,12 @@ Context stays small (a few dozen words of game state plus the owner's lines).
    turns them into state edits (the sector and mover tokens are already host-editable: edit_demo.py).
 **Open:** which Qwen (the family our checkpoint's architecture comes from; the owner mentions newer ones), 4-bit
 format and kernel, how often it speaks (every few tics, or on events).
+**Decided after (owner, 2026-11-06):** (a) Qwen stays out of the engine's planning: a dense block of its own in the same
+layers (planning finds sparse structure; Qwen has none, and its growing text would break the cached plan); only the
+game's writes into the word slots are planned. (b) No game words inside its sentences: the game is a *dashboard* of
+fixed slots (state plus a short rolling list of recent events) rewritten in place each tic; new tokens read it, old
+ones keep what they saw. The host gives Qwen turns (an event, every few seconds, the owner's typed line) only between
+sentences.
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
@@ -198,6 +204,14 @@ format and kernel, how often it speaks (every few tics, or on events).
   (shows, plays, types in); the deciding token emits what happened. Qwen's commentary is the same pattern.
 - **Depth grows with features** (160x100: 74 -> 86 layers today); sequential choices become one-step forms
   (the sound pick), and reads split so slow values don't hold up fast ones (the shot's hit vs its effects' point).
+- **Write ordering is the compiler's, not the transformer's:** heads and MLPs of one layer may add into one channel
+  together (that is the residual); only same-token writes the reader needs both of must be ordered. The compiler keys
+  "when is this channel ready" by channel alone, not by the token kind written (the pools half-know kinds): teaching it
+  that would let stages share write channels without serializing.
+- **To do: a frame debugger** (`trace_frame.py`): a frame's state (a play recording or a test's), run on the GPU layer
+  by layer saving chosen tokens' rows, and on the CPU with compiler.run_sparse (the same arithmetic); per layer the
+  value of a chosen output or channel on those tokens, the first layer where they differ, and that unit's or head's
+  source line (the compiler records each channel's origin; depth.py prints them). It would place the mystery below.
 - **Unexplained, watch for it:** reading a teleport line's values through the movement's crossing read came out 0
   (the inputs were there; the same values read like the world stage's walk-over reads came through). An engine or
   planner behaviour not understood yet; it may bite elsewhere.
