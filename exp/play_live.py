@@ -1,16 +1,18 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K] [imp]   (default 160 100 24; imp: an imp stands in front of the start, awake)
+play_live.py [W H K] [imp] [mute]   (default 160 100 24; imp: an imp stands in front of the start, awake; mute: no
+sound; MAP=E1Mn: another level, see NOTES)
 Space or E: use (doors, lift switches). Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
 exp/replay.py rebuilds any frame). Tab: inspect. The game freezes and the mouse is free: left-click marks pixels (right-click: undo), typing adds a
 note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, and the input rows that rebuild this
 exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
-shows its pixels, and copies the final token's next-state outputs back into the player token (it computes nothing).
+shows its pixels, and copies the final token's next-state outputs back into the player token (it computes no game
+logic; it plays Doom's sounds for what changed in that state: exp/sound.py).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
 import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
-IMP = 'imp' in sys.argv[1:]; nums = [a for a in sys.argv[1:] if a != 'imp']
+IMP = 'imp' in sys.argv[1:]; MUTE = 'mute' in sys.argv[1:]; nums = [a for a in sys.argv[1:] if a not in ('imp', 'mute')]
 W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '24'])
 sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
@@ -24,8 +26,9 @@ if IMP: playrec.demo_imp()                                  # an imp stands in f
 log(f'play_live {af.W}x{af.HT}: compiling, building, planning (about a minute; seconds when cached in .cache/)')
 c = af.compile_vis(tex=True, control=True)
 lay = af.layout(c); npix = af.HT * af.W; pl = lay['player']
-P = np.array([-416., 256.]); eye = af.lv.floor_under(*P) + ct.VIEW
-log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, 0.0); x = x.cuda()
+st1 = next(t for t in af.mp['T'] if int(t[3]) == 1)          # player 1's start (MAP=E1Mn picks the level)
+P = np.array([float(st1[0]), float(st1[1])]); eye = af.lv.floor_under(*P) + ct.VIEW
+log('embedding the start frame'); x, _, _ = af.embed(c, P, eye, np.radians(float(st1[2]))); x = x.cuda()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
@@ -35,6 +38,8 @@ mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'ms
 import thinker as th
 if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
+import sound
+snd = sound.Sound(c, lay, x) if not MUTE else None          # Doom's sound effects, from the state the network hands back
 dirty = torch.unique(torch.cat([torch.tensor([pl], device='cuda'), mrows, fb.dirty.cuda()]))   # (+ sectors, pickups: doors, lifts, items taken)
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
@@ -121,11 +126,13 @@ while running:
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
+    s0 = snd.snap(x) if snd else None
     o = eng(x, OC, dirty=dirty)                               # only the rows the host writes change
     sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
     img = (o[lay['pix']:lay['pix'] + npix, 1:4] * sc[lay['pix']:lay['pix'] + npix, None]).reshape(af.HT, af.W, 3)
     fb.apply(x, o * sc[:, None])                              # the next state (player, gun, face, movers), copied back
+    if snd: snd.tic(s0, snd.snap(x))
     sync(); tp.append(time.perf_counter())
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
     tp.append(time.perf_counter())

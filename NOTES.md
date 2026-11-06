@@ -49,8 +49,10 @@ take their light from their spawn sector.
 hits a wall (P_SpawnPuff), so hits are obvious. Fixed: random damage from gunners below a ledge (the old sight test
 let any opening overlapping the two eye heights through; and closed doors, gap 0, did not block).
 **First release (owner, 2026-11-06):** done: autoaim, flickering lights (1, 12; not 8 glow, 17 fire), puffs and
-blood, berserk's red haze. Left: sound (maybe pre-release: "adds so much ambiance"), other levels than E1M1 (what
-breaks?), level transitions, and Qwen integration (the owner: maybe the most important).
+blood, berserk's red haze, **sound** (`exp/sound.py`: the host plays Doom's DS* lumps for what changed in the
+state the network hands back, as it shows the pixels; Doom's distance and stereo; `sound_test` checks the events
+against the state; `play_live ... mute` turns it off). Left: other levels (see 'Other levels'), level transitions,
+and Qwen integration (the owner: maybe the most important).
 **Playtest notes (owner, 2026-11-06), open:** a twitching sprite (the body on a pole, far ahead and right of the
 start: a snap note); ViZDoom missing geometry (snap note); vertical render glitches; fireballs may not fly
 diagonally down (unsure); 160x100 plays at ~30 fps, not the ~40 the frame time allows (the host's Python?); the
@@ -329,7 +331,7 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
   real Doom), `col_check.py snap.npz | x y deg` (wrong-wall columns vs the ray cast; DBGCOL=1: the column's list,
   runs, the matched run), `col_sweep.py W H K [poses]`, `hud_snap.py W H K state=value...`, `truth25.py`, `real.py`.
 - **Tests: `exp/suite.py W H K [tests]`** runs them all in one process on one shared plan (~4.5 minutes after a code
-  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `fx_test` (lights, puffs, blood), `sector_test` (the player's sector at vertices), `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
+  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `fx_test` (lights, puffs, blood), `sector_test` (the player's sector at vertices), `sound_test` (sound events vs the state), `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each
