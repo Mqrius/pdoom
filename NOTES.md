@@ -143,8 +143,12 @@ Every freedoom E1 map compiles and embeds. At 160x100:
   a compiler alias for inputs; saves ~NW, enough for E1M2-4 and E1M9. (2) E1M6-7 need the routed visible walls
   (post-release item 9: a fixed number of wall slots per frame, filled from a visibility table): every NW-sized
   family becomes slot-sized, and render work stops growing with the map.
+- **Done (2026-11-06):** doors, lifts and floors by kind (`attn_full.LINE_KINDS`: manual, switch, walk-over;
+  stay-open; blazing; floor targets lowest, highest, highest + 8 turbo): `special_test` (MAP=E1M2: all 25 sectors of
+  its 19 kinds match Doom for 250 tics). **Fixed: sector ids over 255** (two digits, 16 x 16: E1M2's sector 258 read
+  as 2, for walls, collision and movers alike): the high digit now takes as many values as needed (`SH`).
 - **Gameplay not there yet** (per map in `exp/map_probe.py`'s survey): line specials: teleporters (39, 97, 125, 126),
-  more doors (31-34 D1 + keyed, 103, 105, 109, 114, 117), lifts and floors (19, 36, 38, 71, 102, 120, 123), stairs (7),
+  stairs (7),
   crushers (6, 77), scrolling walls (48), switches (61, 63, 133, 138), exit W1 (52); sector lights 8 (glow) and 17
   (fire flicker), 2/3 strobes (built, untested); monsters: spectres (58: the demon, drawn fuzzy), lost souls (3006),
   barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
@@ -356,7 +360,7 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
   real Doom), `col_check.py snap.npz | x y deg` (wrong-wall columns vs the ray cast; DBGCOL=1: the column's list,
   runs, the matched run), `col_sweep.py W H K [poses]`, `hud_snap.py W H K state=value...`, `truth25.py`, `real.py`.
 - **Tests: `exp/suite.py W H K [tests]`** runs them all in one process on one shared plan (~4.5 minutes after a code
-  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `fx_test` (lights, puffs, blood), `sector_test` (the player's sector at vertices), `sound_test` (sound events vs the state), `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
+  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `fx_test` (lights, puffs, blood), `sector_test` (the player's sector at vertices), `sound_test` (sound events vs the state), `special_test` (MAP=E1Mn: every door, lift, floor kind vs Doom), `exit_lines_test`, `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each

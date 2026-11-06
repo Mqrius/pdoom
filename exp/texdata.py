@@ -63,7 +63,8 @@ FLASH_ROWS = [[], ['PISTOLFLASH'], ['SGUNFLASH1', 'SGUNFLASH2'], []]
 DROPS = {3004: 2007, 9: 2001}                     # what a monster leaves (P_KillMobj): a clip, a shotgun
 # dropped pickups give half (MF_DROPPED): a clip 5 bullets, a shotgun 4 shells
 PICKUPS_DROP = {2007: ('am', 200, dict(am=5)), 2001: ('wsg', 1, dict(wsg=1, sh=4), ('sh', 50))}
-SWITCH_SPECIALS, SWITCH_REPEAT = {11, 23, 62}, {62}       # E1M1's switch lines (exit, floor, lift); SR: back after 35 tics
+SWITCH_SPECIALS = {11, 51, 23, 62, 102, 71, 103, 61, 63, 114, 123, 133}   # switch lines (attn_full.LINE_KINDS)
+SWITCH_REPEAT = {62, 61, 63, 114, 123}             # SR: the switch goes back after 35 tics
 MONSTERS = {3004: 'POSSA1', 9: 'SPOSA1', 3001: 'TROOA1', 3002: 'SARGA1', 58: 'SARGA1', 3006: 'SKULA1',
             3005: 'HEADA1', 3003: 'BOSSA1'}
 # Monsters as state tokens (exp/attn_full.py picks the rotation image and walk frame in the network). Imps only for

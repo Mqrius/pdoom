@@ -14,6 +14,7 @@ from compiler import lit, E
 
 SC = 4096.0
 R, HT_, STEP, FRIC, STOP = 16.0, 56.0, 24.0, 0.90625, 1 / 16
+SH = 16                                                     # sector ids' high digit's values (attn_full sets it per level)
 FWD, SIDE = 25 * 2048 / 65536, 24 * 2048 / 65536
 TURN = 640 / 65536 * 2 * np.pi
 FUDGE = 1 / 32
@@ -36,9 +37,9 @@ RANGES = dict(px=(-1.0, 1.0), py=(-1.0, 1.0), e=(-0.25, 0.26), ca=(-1.0, 1.0), s
               lax=MAP, lay=MAP, lbx=MAP, lby=MAP, ldx=(-1.0, 1.0), ldy=(-1.0, 1.0), lr=(16.0, 22.7), llen=(0.0, 4096.0), lx0=MAP, lx1=MAP,
               ly0=MAP, ly1=MAP, lcx0=MAP, lcx1=MAP, lcy0=MAP, lcy1=MAP, ltop=HGT, lbot=HGT, lff=HGT, lfc=HGT, lbf=HGT,
               lbc=HGT, ltb=(0.0, 7.0), ltr=(16.0, 64.0), bmc=(-1.0, 1.0), bms=(-1.0, 1.0),
-              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 255.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
+              mhp=(-200.0, 200.0), mz=HGT, mcf=HGT, psid=(0.0, 1023.0), mcnt=(0.0, 15.0), msb=(0.0, 1024.0), mdir=(0.0, 8.0),
               am=(0.0, 200.0), hp=(0.0, 200.0), ap=(0.0, 200.0), pcap=(0.0, 300.0),
-              slc=(0.0, 66.0), llt=(0.0, 2.0), lmx=(0.0, 15.0), lmn=(0.0, 15.0), ldk=(0.0, 35.0), lro=(0.0, 256.0),   # lights
+              shigh=HGT, sdest=HGT, slc=(0.0, 66.0), llt=(0.0, 2.0), lmx=(0.0, 15.0), lmn=(0.0, 15.0), ldk=(0.0, 35.0), lro=(0.0, 256.0),   # lights
               fxr=(0.0, 1024.0), fz=HGT, fvz=(-64.0, 2.0), ffl=HGT, fxkd=(0.0, 2.0), fxfr=(0.0, 4.0), fxt=(0.0, 8.0),   # effects
               **{"pg_" + b: (0.0, 200.0) for b in ("h100", "h200", "a100", "a200", "am", "sh", "rk", "ce")})   # every other input is a flag (ranges.py)
 
@@ -92,7 +93,7 @@ def control_stage(c):
     SECT = 'zh0' in c.inputs
     if SECT:
         st['psid'] = I('psid')
-        sid_of = lambda pf: sum((float(16 * i) * I('%sh%d' % (pf, i)) for i in range(1, 16)), lit(0.0)) +                             sum((float(i) * I('%sl%d' % (pf, i)) for i in range(1, 16)), lit(0.0))
+        sid_of = lambda pf: sum((float(16 * i) * I('%sh%d' % (pf, i)) for i in range(1, SH)), lit(0.0)) +                             sum((float(i) * I('%sl%d' % (pf, i)) for i in range(1, 16)), lit(0.0))
     L = {k: I(k) for k in LINE}
     qa = [I('qa%d' % i) for i in range(NA)]; qb = [I('qb%d' % i) for i in range(NB)]; qcs = I('qcs')
     pz = st['pz']
@@ -232,11 +233,11 @@ def control_stage(c):
     for o in oA + oB: ans.append(got[k:k + len(o)]); k += len(o)
     hit_ = ans[6]
     if SECT:                                                            # the player's sector now: its live heights
-        hd = [lit(1.0)] + [c.cstep(st['psid'] - 16 * k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-        hi_d = sum(hd[1:16], lit(0.0)); lo_v = st['psid'] - hi_d * 16.0
+        hd = [lit(1.0)] + [c.cstep(st['psid'] - 16 * k + 0.5, S=100) for k in range(1, SH)] + [lit(0.0)]
+        hi_d = sum(hd[1:SH], lit(0.0)); lo_v = st['psid'] - hi_d * 16.0
         ld = [lit(1.0)] + [c.cstep(lo_v - k + 0.5, S=100) for k in range(1, 16)] + [lit(0.0)]
-        dq = [hd[k] - hd[k + 1] for k in range(16)] + [ld[k] - ld[k + 1] for k in range(16)]
-        zk = [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)]
+        dq = [hd[k] - hd[k + 1] for k in range(SH)] + [ld[k] - ld[k + 1] for k in range(16)]
+        zk = [I('zh%d' % i) for i in range(SH)] + [I('zl%d' % i) for i in range(16)]
         st['psf'], st['psc'] = c.attend(dq, zk, [I('sf'), I('sc')], qcs * 50.0 - 25.0, beta=1e3)
 
     def outcome(F, X_):

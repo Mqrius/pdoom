@@ -43,6 +43,9 @@ LAM = 20.0
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
 MAP = os.environ.get('MAP', 'E1M1')                            # the level (MAP=E1M2 ...: not yet playable, see NOTES)
 mp = Wad(wad).map(MAP); lv = Level(wad, MAP); ml = MapLines(mp); NL = ml.NL
+# sector ids are two digits, id // 16 (SH values: 16, more on a level with over 256 sectors: E1M2 380, E1M7 699) and
+# id % 16, each a one-hot (the sector tokens' keys zh/zl; walls' qrh/qrl, qlh/qll; the sector decisions' dzh/dzl)
+SH = max(16, -(-len(mp['S']) // 16)); ct.SH = SH
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
 
 
@@ -71,10 +74,10 @@ def _compile_vis(tex=False, control=False):
         # and ceiling flats. Walls, sprites and movement's line copies read their two sectors by id (two base-16 digits)
         # and compute every height-, light- and flat-dependent field from them, so editing a sector token changes the
         # world: renderer and collision alike.
-        zkey = [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)]
+        zkey = [I('zh%d' % i) for i in range(SH)] + [I('zl%d' % i) for i in range(16)]
         svals = [I('sf'), I('sc'), I('slev'), I('sft'), I('sct')]
         issq = I('issq')
-        rdsec = lambda pf: c.attend([I('%sh%d' % (pf, i)) for i in range(16)] + [I('%sl%d' % (pf, i)) for i in range(16)],
+        rdsec = lambda pf: c.attend([I('%sh%d' % (pf, i)) for i in range(SH)] + [I('%sl%d' % (pf, i)) for i in range(16)],
                                     zkey, svals, issq * 50.0 - 25.0, beta=1e3)
         SR, SL = rdsec('qr'), rdsec('ql')                      # right (front) and left sector, map units
         mf = SR[0] + c.relu(SL[0] - SR[0]); mc = SR[1] - c.relu(SR[1] - SL[1])   # the opening: max floor, min ceiling
@@ -1432,14 +1435,16 @@ def world_stage(c):
     walked = AND(XOR(ge(sO), ge(sP)), ends(OX, OY, PX - OX, PY - OY), lw, I('lwalk'))
     keyW = c.on(lcopy, walked) * 2.0 + issd
     # ---- on every decision token: the events (nothing happened: its own key wins, its values are 0)
-    ev = c.attend([lit(1.0)], [keyU], [c.on(lcopy, I(k)) for k in ('lcopy', 'ldr', 'lfast', 'lsw', 'lfl', 'lbid', 'ltag')],
+    ev = c.attend([lit(1.0)], [keyU], [c.on(lcopy, I(k)) for k in ('lcopy', 'ldr', 'lfast', 'lsw', 'lfl', 'lbid', 'ltag', 'lsd',
+                                                                     'ldstay', 'lfh', 'lf8')],
                   issd * 50.0 - 25.0, beta=1e3)
-    wv = c.attend([lit(1.0)], [keyW], [c.on(lcopy, I(k)) for k in ('lcopy', 'lwl', 'lwd', 'ltag')], issd * 50.0 - 25.0, beta=1e3)
+    wv = c.attend([lit(1.0)], [keyW], [c.on(lcopy, I(k)) for k in ('lcopy', 'lwl', 'lwd', 'ltag', 'lwf', 'lfast', 'ldstay', 'lfh', 'lf8')],
+                  issd * 50.0 - 25.0, beta=1e3)
     # its own sector's state, by id
-    own = c.attend([I('dzh%d' % i) for i in range(16)] + [I('dzl%d' % i) for i in range(16)],
-                   [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)],
-                   [I(k) for k in ('sf', 'sc', 'smode', 'stimer', 'sspd', 'sfound', 'slev', 'slc')], issd * 50.0 - 25.0, beta=1e3)
-    sf, sc, mode, timer, spd, sfound, lev0, lc0 = own
+    own = c.attend([I('dzh%d' % i) for i in range(SH)] + [I('dzl%d' % i) for i in range(16)],
+                   [I('zh%d' % i) for i in range(SH)] + [I('zl%d' % i) for i in range(16)],
+                   [I(k) for k in ('sf', 'sc', 'smode', 'stimer', 'sspd', 'sfound', 'slev', 'slc', 'sdest')], issd * 50.0 - 25.0, beta=1e3)
+    sf, sc, mode, timer, spd, sfound, lev0, lc0, dest = own
     # ---- lights (T_LightFlash, T_StrobeFlash): the count runs down; when it runs out the level toggles and a new count
     # starts: a flash goes dark for (P_Random() & 7) + 1 tics, bright for (P_Random() & 64) + 1; a strobe bright for 5,
     # dark for its dark time. Only while the level runs (not in the tally).
@@ -1472,12 +1477,16 @@ def world_stage(c):
     eu, ew = c.cstep(ev[0] - 0.5, S=100), c.cstep(wv[0] - 0.5, S=100)
     mine_id = is_(ev[5], sdid); mine_tagU = AND(hastag, is_(ev[6], stag)); mine_tagW = AND(hastag, is_(wv[3], stag))
     m = [is_(mode, float(k)) for k in range(WMODES)]
-    tdoor = AND(eu, ev[1], mine_id)
-    start_open = AND(tdoor, OR(m[0], m[3]))                    # a manual door: open (a closing one reverses)
-    close_now = AND(tdoor, m[2])                               # ... and used while open: it closes
-    wdoor = AND(ew, wv[2], mine_tagW, OR(m[0], m[3]))          # walked: open for good
+    tman = AND(eu, ev[1], mine_id)                             # a manual door (its back sector)
+    tdoor = OR(tman, AND(eu, ev[7], mine_tagU))                # ... or a switch's (the tagged sectors)
+    start_open = AND(tdoor, OR(m[0], m[3]))                    # open (a closing one reverses)
+    close_now = AND(tman, 1.0 - ev[8], m[2])                   # a manual one used again while open: it closes
+    wdoor = AND(ew, wv[2], mine_tagW, OR(m[0], m[3]))          # walked over
     lift = AND(OR(AND(eu, ev[3], mine_tagU), AND(ew, wv[1], mine_tagW)), m[0])
-    flo = AND(eu, ev[4], mine_tagU, m[0])
+    floU = AND(eu, ev[4], mine_tagU, m[0]); floW = AND(ew, wv[4], mine_tagW, m[0]); flo = OR(floU, floW)
+    stay = c.sel(start_open, ev[8]) + c.sel(wdoor, wv[6])      # (it stays open: mode 4, else 1)
+    ffh = c.sel(floU, ev[9]) + c.sel(floW, wv[7]); ff8 = c.sel(floU, ev[10]) + c.sel(floW, wv[8])
+    lfast_ = c.sel(AND(eu, ev[3]), ev[2]) + c.sel(AND(ew, wv[1]), wv[5])
     trig = start_open + close_now + wdoor + lift + flo
     # ---- one tic of motion in the mode it had (not on the tic it is triggered)
     top, low, home = I('sdtop'), I('slow'), I('shome')
@@ -1491,20 +1500,22 @@ def world_stage(c):
     nsc_dn = sc - spd + c.relu(sf - (sc - spd))
     tdone = c.cstep(1.5 - timer, S=100)                        # the countdown ends this tic
     w2 = AND(m[2], 1.0 - trig); w7 = m[7]
-    ldn = m[6]; l_hit = ge(low - (sf - LIFTSPEED)); nsf_ldn = sf - LIFTSPEED + c.relu(low - (sf - LIFTSPEED))
-    lup = m[8]; u_hit = ge(sf + LIFTSPEED - home); nsf_lup = sf + LIFTSPEED - c.relu(sf + LIFTSPEED - home)
-    fdn = m[9]; f_hit = ge(low - (sf - FLOORSPEED)); nsf_fdn = sf - FLOORSPEED + c.relu(low - (sf - FLOORSPEED))
+    ldn = m[6]; l_hit = ge(low - (sf - spd)); nsf_ldn = sf - spd + c.relu(low - (sf - spd))   # (spd: set when it starts)
+    lup = m[8]; u_hit = ge(sf + spd - home); nsf_lup = sf + spd - c.relu(sf + spd - home)
+    fdn = m[9]; f_hit = ge(dest - (sf - spd)); nsf_fdn = sf - spd + c.relu(dest - (sf - spd))   # (to dest; above: at once)
     nsc = sc + c.sel(upm, nsc_up - sc) + c.sel(AND(downm, 1.0 - reopen), nsc_dn - sc)
     nsf = sf + c.sel(ldn, nsf_ldn - sf) + c.sel(lup, nsf_lup - sf) + c.sel(fdn, nsf_fdn - sf)
-    nmode = mode + c.sel(start_open, 1.0 - mode) + c.sel(close_now, 3.0 - mode) + c.sel(wdoor, 4.0 - mode) + \
+    nmode = mode + c.sel(start_open, 1.0 - mode) + c.sel(close_now, 3.0 - mode) + c.sel(wdoor, 1.0 - mode) + 3.0 * stay + \
         c.sel(lift, 6.0 - mode) + c.sel(flo, 9.0 - mode) + \
         c.sel(AND(upm, up_hit), lit(1.0)) + c.sel(AND(w2, tdone), lit(1.0)) + \
         c.sel(AND(downm, 1.0 - reopen, down_hit), lit(-3.0)) + c.sel(reopen, lit(-2.0)) + \
         c.sel(AND(ldn, l_hit), lit(1.0)) + c.sel(AND(w7, tdone), lit(1.0)) + c.sel(AND(lup, u_hit), lit(-8.0)) + \
         c.sel(AND(fdn, f_hit), lit(-9.0))
     ntimer = c.sel(OR(w2, w7), timer - 1.0) + c.sel(AND(upm, m[1], up_hit), lit(DOORWAIT)) + c.sel(AND(ldn, l_hit), lit(LIFTWAIT))
-    nspd = spd + c.sel(start_open, ev[2] * (BLAZE - DOORSPEED) + DOORSPEED - spd) + c.sel(wdoor, DOORSPEED - spd)
-    for k, v in (('nsf', nsf), ('nsc', nsc), ('nsmode', nmode), ('nstimer', ntimer), ('nsspd', nspd)):
+    nspd = spd + c.sel(start_open, ev[2] * (BLAZE - DOORSPEED) + DOORSPEED - spd) + c.sel(wdoor, wv[5] * (BLAZE - DOORSPEED) + DOORSPEED - spd) + \
+        c.sel(lift, LIFTSPEED + lfast_ * LIFTSPEED - spd) + c.sel(flo, FLOORSPEED + ff8 * (4.0 * FLOORSPEED - FLOORSPEED) - spd)
+    ndest = dest + c.sel(flo, low + c.sel(ffh, I('shigh') - low) + 8.0 * ff8 - dest)
+    for k, v in (('nsf', nsf), ('nsc', nsc), ('nsmode', nmode), ('nstimer', ntimer), ('nsspd', nspd), ('nsdest', ndest)):
         c.output(k, c.on(issd, v))
     # their sounds (EV_DoDoor, T_VerticalDoor, T_PlatRaise, T_MoveFloor): a door opening or closing (a blazing one its
     # own), a lift starting or stopping, a floor moving (every 8th tic)
@@ -1688,9 +1699,9 @@ def player_stage(c):
     raw = d                                                     # (the damage before armour: dbg_pdmg)
     # ---- the player's sector, by id (psid's two digits): secret, damaging floor (nukage: 5 every 32 tics on its floor)
     is_ = lambda a, k: c.cstep(a - k + 0.5, S=100) - c.cstep(a - k - 0.5, S=100)
-    psid = I('psid'); hi_ = sum((c.cstep(psid - 16.0 * k + 0.5, S=100) for k in range(1, 16)), lit(0.0)); lo_ = psid - 16.0 * hi_
-    qd = [is_(hi_, float(k)) for k in range(16)] + [is_(lo_, float(k)) for k in range(16)]
-    ssec, sfnd, sdmg, sfl = c.attend(qd, [I('zh%d' % i) for i in range(16)] + [I('zl%d' % i) for i in range(16)],
+    psid = I('psid'); hi_ = sum((c.cstep(psid - 16.0 * k + 0.5, S=100) for k in range(1, SH)), lit(0.0)); lo_ = psid - 16.0 * hi_
+    qd = [is_(hi_, float(k)) for k in range(SH)] + [is_(lo_, float(k)) for k in range(16)]
+    ssec, sfnd, sdmg, sfl = c.attend(qd, [I('zh%d' % i) for i in range(SH)] + [I('zl%d' % i) for i in range(16)],
                                      [I('ssec'), I('sfound'), I('sdmg'), I('sf')], ispend * 50.0 - 25.0, beta=1e3)
     inter0 = c.cstep(I('wis') - 0.5, S=100)
     live0 = c.cstep(alive0 - inter0 - 0.5, S=100)
@@ -1854,13 +1865,13 @@ FEED = [('final', 'player', dict(px='npx', py='npy', e='ne', ca='nca', sa='nsa',
         ('swc', 'switches', dict(swon='nswon')), ('swc', 'swcopies', dict(swon='nswon', swt='nswt')),
         ('mdec', 'movers', dict(mst='nmst', mtics='nmtics', mhp='nmhp', mcnt='nmcnt', mz='nmz', mcf='nmcf', msee='nmsee', mdir='nmdir', ax='nmx', bx='nmx',
                                 ay='nmy', by='nmy', cwx='-nmx', cwy='-nmy', mca='nmca', msa='nmsa')),
-        ('sdec', 'sectors', dict(sf='nsf', sc='nsc', smode='nsmode', stimer='nstimer', sspd='nsspd', sfound='nsfound', slev='nslev', slc='nslc')),
+        ('sdec', 'sectors', dict(sf='nsf', sc='nsc', smode='nsmode', stimer='nstimer', sspd='nsspd', sfound='nsfound', slev='nslev', slc='nslc', sdest='nsdest')),
         ('shot', 'player', dict(fxset='nfxset')),
         ('fxd', 'fxs', dict(ax='nfxx', bx='nfxx', ay='nfxy', by='nfxy', cwx='-nfxx', cwy='-nfxy', fz='nfxz', fvz='nfxvz', ffl='nfxfl',
                             fxkd='nfxkd', fxfr='nfxfr', fxt='nfxt', fxr='nfxr'))]
 WHOLE = {'pth', 'wst', 'wtics', 'am', 'prnd', 'fst', 'ftics', 'wtid', 'xlight', 'hp', 'flook', 'fcnt', 'frage', 'ftid',
          'fu0', 'fv0', 'mst', 'mtics', 'mhp', 'mcnt', 'mz', 'mcf', 'msee', 'mdir', 'psid', 'sf', 'sc', 'smode', 'stimer',
-         'sspd', 'slev', 'slc', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
+         'sspd', 'sdest', 'slev', 'slc', 'xsec', 'fxset', 'fvz', 'fxkd', 'fxfr', 'fxt', 'fxr', 'sh', 'rk', 'ce', 'ap', 'at', 'kb', 'ky', 'kr', 'wcs', 'dcnt', 'bcnt', 'gone', 'pvh', 'wdy', 'sfound', 'kcnt', 'icnt', 'scnt', 'ltic', 'lsec', 'lmod',
          'wis', 'wip', 'wck', 'wci', 'wcx', 'wct', 'wcp', 'pbu', 'pbf', 'swon', 'swt', 'wpn', 'wpend', 'wsg', 'pstr', 'refire', 'wam'} | {'wn%d' % i for i in range(7)}
 
 
@@ -1932,7 +1943,7 @@ def writable(c):
         if to[dst] in I: out.append(([I[to[dst]]], sorted({I[i] for i in mp_ if i in I})))
     btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire', 'buse', 'bw1', 'bw2', 'bw3'] if k in I]
     if btn: out.append(([I['isply']], btn))
-    zh = [I['zh%d' % i] for i in range(16) if 'zh%d' % i in I]
+    zh = [I['zh%d' % i] for i in range(SH) if 'zh%d' % i in I]
     sec = [I[k] for k in ('sf', 'sc', 'slev', 'slc', 'sft', 'sct') if k in I]
     if zh and sec: out.append((zh, sec))
     return [(f, ch) for f, ch in out if ch]
@@ -1961,6 +1972,23 @@ def af_special(j):
     return ml.LD[j][3]
 
 
+# Doom's line specials by what they do (p_spec.c's P_UseSpecialLine / P_CrossSpecialLine; doors p_doors.c, lifts
+# p_plats.c, floors p_floor.c). Doors: manual ones act on the line's back sector, the rest on the tagged sectors;
+# 'door_stay' opens for good, else it closes after VDOORWAIT; 'fast' blazes (doors 8 a tic, lifts 8). Lifts lower to
+# the lowest neighbouring floor, wait, come back. Floors lower to the lowest neighbouring floor (1 a tic), or with
+# 'floor_high' to the highest neighbouring floor, 'floor_turbo' that + 8 at 4 a tic.
+LINE_KINDS = dict(
+    door_manual={1, 117, 26, 27, 28, 31, 32, 33, 34}, door_switch={103, 61, 63, 114, 133}, door_walk={2, 109, 105},
+    door_stay={31, 32, 33, 34, 103, 61, 109, 2, 133}, fast={117, 114, 105, 109, 133, 120, 123},
+    key_blue={26, 32, 133}, key_yellow={27, 34}, key_red={28, 33},
+    lift_switch={62, 123}, lift_walk={88, 120}, floor_switch={23, 102, 71}, floor_walk={19, 36, 38},
+    floor_high={19, 102, 36, 71}, floor_turbo={36, 71},
+    exit_sw={11, 51}, exit_walk={52, 124}, secret={51, 124})
+LINE_KINDS['use'] = LINE_KINDS['door_manual'] | LINE_KINDS['door_switch'] | LINE_KINDS['lift_switch'] | \
+    LINE_KINDS['floor_switch'] | LINE_KINDS['exit_sw']
+LINE_KINDS['walk'] = LINE_KINDS['door_walk'] | LINE_KINDS['lift_walk'] | LINE_KINDS['floor_walk'] | LINE_KINDS['exit_walk']
+
+
 def world_data():
     """Static inputs for world_stage, from the map: per line its special (usable: a manual door (1; 117 fast; 26 is the
     blue-key door: it needs the blue key; 27, 28: yellow, red), a lift switch (62), a floor-lower switch (23); walk-over: a lift (88), a door
@@ -1971,12 +1999,12 @@ def world_data():
     LD, S_, D_ = ml.LD, mp['S'], mp['D']; NS_ = len(S_)
     sp = np.array([L[3] for L in LD]); tag = np.array([float(L[4]) for L in LD])
     back = np.array([float(D_[L[6]]['sec']) if L[6] != -1 else -1.0 for L in LD])
-    line = dict(luse=np.isin(sp, [1, 117, 62, 23, 26, 27, 28, 11, 51]) * 1.0, lexit=np.isin(sp, [11, 51]) * 1.0,
-                lwexit=np.isin(sp, [52, 124]) * 1.0, lsx=np.isin(sp, [51, 124]) * 1.0,   # (exits: walk-over 52, 124; secret 51, 124)
-                ldr=np.isin(sp, [1, 117, 26, 27, 28]) * 1.0,
-                lkb=(sp == 26) * 1.0, lky=(sp == 27) * 1.0, lkr=(sp == 28) * 1.0, lfast=(sp == 117) * 1.0,
-                lsw=(sp == 62) * 1.0, lfl=(sp == 23) * 1.0, lwalk=np.isin(sp, [2, 88, 52, 124]) * 1.0, lwl=(sp == 88) * 1.0,
-                lwd=(sp == 2) * 1.0, ltag=tag, lbid=np.maximum(back, 0.0))
+    K = LINE_KINDS; inn = lambda k: np.isin(sp, sorted(K[k])) * 1.0
+    line = dict(luse=inn('use'), lexit=inn('exit_sw'), lwexit=inn('exit_walk'), lsx=inn('secret'), ldr=inn('door_manual'),
+                lsd=inn('door_switch'), lwd=inn('door_walk'), ldstay=inn('door_stay'), lfast=inn('fast'),
+                lkb=inn('key_blue'), lky=inn('key_yellow'), lkr=inn('key_red'), lsw=inn('lift_switch'), lwl=inn('lift_walk'),
+                lfl=inn('floor_switch'), lwf=inn('floor_walk'), lfh=inn('floor_high'), lf8=inn('floor_turbo'),
+                lwalk=inn('walk'), ltag=tag, lbid=np.maximum(back, 0.0))
     nb = [set() for _ in range(NS_)]; box = np.array([[1e9, 1e9, -1e9, -1e9]] * NS_)
     for j, L in enumerate(LD):
         ss_ = [D_[L[k]]['sec'] for k in (5, 6) if L[k] != -1]
@@ -1988,9 +2016,10 @@ def world_data():
     f = np.array([float(x['f']) for x in S_]); cc = np.array([float(x['c']) for x in S_])
     top = np.array([min([cc[b_] for b_ in nb[i]] or [cc[i]]) - 4.0 for i in range(NS_)])
     low = np.array([min([f[b_] for b_ in nb[i]] + [f[i]]) for i in range(NS_)])
+    high = np.array([max([f[b_] for b_ in nb[i]] or [-500.0]) for i in range(NS_)])
     R_ = ct.R
     spc = [x.get('special', 0) for x in S_]
-    sec = dict(stag=np.array([float(x['tag']) for x in S_]), sdtop=top, slow=low, shome=f,
+    sec = dict(stag=np.array([float(x['tag']) for x in S_]), sdtop=top, slow=low, shigh=high, shome=f,
                ssec=np.array([float(k == 9) for k in spc]), sdmg=np.array([{5: 10.0, 7: 5.0, 16: 20.0, 4: 20.0}.get(k, 0.0) for k in spc]),
                sbx0=box[:, 0] - R_, sby0=box[:, 1] - R_, sbx1=box[:, 2] + R_, sby1=box[:, 3] + R_)
     # lights (P_SpawnSpecials): 1 LightFlash; 2, 3 StrobeFlash (fast, slow); 12, 13 the same in sync. The level (light
@@ -2507,7 +2536,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             for k, a_ in side['dep'][s_i].items(): vals[pf + k][w] = a_
         # sectors: the world state the walls read
         S_ = mp['S']; ss = slice(lay['sec'], lay['sec'] + len(S_)); sid = np.arange(len(S_)); secflat = tex_data()[5]
-        for i in range(16): vals['zh%d' % i][ss] = sid // 16 == i; vals['zl%d' % i][ss] = sid % 16 == i
+        for i in range(SH): vals['zh%d' % i][ss] = sid // 16 == i
+        for i in range(16): vals['zl%d' % i][ss] = sid % 16 == i
         vals['sf'][ss] = [S['f'] for S in S_]; vals['sc'][ss] = [S['c'] for S in S_]
         vals['slev'][ss] = [S['light'] >> 4 for S in S_]; vals['sft'][ss], vals['sct'][ss] = secflat[:, 0], secflat[:, 1]
         D_ = mp['D']
@@ -2572,9 +2602,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             for k in (spr[0]['dep'] if spr else []): vals[pf + k][sp] = [o['dep'][k] for o in spr]
         secs = np.array(secR + [o['sec'] for o in spr]); secs2 = np.array(secL + [o['sec'] for o in spr])   # sprites: one sector
         def put_sec(rows, a_, b_):
-            for i in range(16):
-                vals['qrh%d' % i][rows] = a_ // 16 == i; vals['qrl%d' % i][rows] = a_ % 16 == i
-                vals['qlh%d' % i][rows] = b_ // 16 == i; vals['qll%d' % i][rows] = b_ % 16 == i
+            for i in range(SH): vals['qrh%d' % i][rows] = a_ // 16 == i; vals['qlh%d' % i][rows] = b_ // 16 == i
+            for i in range(16): vals['qrl%d' % i][rows] = a_ % 16 == i; vals['qll%d' % i][rows] = b_ % 16 == i
             vals['issq'][rows] = 1.0
         put_sec(slice(w0, w0 + NW), secs, secs2)
         vals['tb'][sp] = (np.arange(NL, NW) + 1) / NW
@@ -2727,7 +2756,8 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             vals['issec'][ss] = 1.0
             sd_ = slice(lay['sdec'], lay['sdec'] + len(S_)); sid_ = np.arange(len(S_))
             vals['issd'][sd_] = 1.0; vals['sdid'][sd_] = sid_
-            for i in range(16): vals['dzh%d' % i][sd_] = sid_ // 16 == i; vals['dzl%d' % i][sd_] = sid_ % 16 == i
+            for i in range(SH): vals['dzh%d' % i][sd_] = sid_ // 16 == i
+            for i in range(16): vals['dzl%d' % i][sd_] = sid_ % 16 == i
             for k, a_ in W_['sec'].items():
                 if k != 'slc0' and k in vals: vals[k][sd_] = a_      # (a level without e.g. damaging floors: no such input)
             if 'slc' in vals: vals['slc'][ss] = W_['sec']['slc0']             # (the lights' counts: on the sector tokens)
