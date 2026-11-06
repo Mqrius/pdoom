@@ -8,7 +8,7 @@ note, Enter saves a snapshot (exp/snaps/: the picture with the marks, the note, 
 exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
 shows its pixels, and copies the final token's next-state outputs back into the player token (it computes no game
-logic; it plays Doom's sounds for what changed in that state: exp/sound.py).
+logic; it plays the sound ids the network outputs: exp/sound.py).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
 import os, sys, time, numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
@@ -61,14 +61,15 @@ def next_level(secret):
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
+import sound
+snd = sound.Sound(c, lay, x) if not MUTE else None          # Doom's sounds: the ids the network outputs, played
+SC0 = len(OC); OC = OC + (snd.OC if snd else [])
 # each planned row computes only what is read from it: pixels their colour, the game's tokens their state
-eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs())
+eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4])] + fb.plan_outs() + (snd.plan_outs() if snd else []))
 mch = {k: c.inputs[k] for k in ('ax', 'bx', 'ay', 'by', 'cwx', 'cwy', 'mca', 'msa')}
 import thinker as th
 if IMP: x[mrows[0], mst], x[mrows[0], mtics] = th.SID['TROO_RUN1'], 0.0   # the demo imp starts awake (enters its walk)
 eng.capture(x)                                              # replay each frame as GPU graphs (one per layer)
-import sound
-snd = sound.Sound(c, lay, x) if not MUTE else None          # Doom's sound effects, from the state the network hands back
 dirty = torch.unique(torch.cat([torch.tensor([pl], device='cuda'), mrows, fb.dirty.cuda()]))   # (+ sectors, pickups: doors, lifts, items taken)
 bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k] for k in bnames], device='cuda')
 bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
@@ -155,7 +156,6 @@ while running:
     shown = (x[pl].clone(), x[mrows].clone())                  # this frame's inputs (for a snapshot of it)
     if rec is not None: rec.tic(x)
     sync = torch.cuda.synchronize; sync(); tp = [time.perf_counter()]
-    s0 = snd.snap(x) if snd else None
     o = eng(x, OC, dirty=dirty)                               # only the rows the host writes change
     sync(); tp.append(time.perf_counter())
     sc = BALL / o[:, 0]
@@ -163,9 +163,9 @@ while running:
     oc = o * sc[:, None]
     if fb.rb is not None and float(oc[fb.rb, fb.col['nreborn']]) > 0.5 and float(x[pl, c.inputs['wis']]) > 0.5:
         next_level(float(x[pl, c.inputs['xsec']]) > 0.5)     # (the tally's end: the next level)
+    if snd: snd.tic(oc, SC0, x)
     if fb.apply(x, oc):                                       # the next state (player, gun, face, movers), copied back
         for k, v in FRESH.items(): x[pl, c.inputs[k]] = v      # (died: the level again from a pistol start, as Doom)
-    if snd: snd.tic(s0, snd.snap(x))
     sync(); tp.append(time.perf_counter())
     a = (torch.nan_to_num(img).clamp(0, 1) * 255).byte().cpu().numpy()
     tp.append(time.perf_counter())

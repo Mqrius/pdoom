@@ -142,7 +142,8 @@ def _compile_vis(tex=False, control=False):
                               c.cstep(rr['v'] - dd + 1e-3, S=100) - 4.5, S=100)
                 A_['att'] = c.cstep(mel + mis - 0.5, S=100)
                 arow = c.sel(mel, per(sid('melee'))) + c.sel(c.cstep(mis - mel - 0.5, S=100), per(sid('missile')))
-                return [(c.cstep(thk.action(c, T['act'], 'look') + wakes + isimp + palive - 3.5, S=100), per(sid('see'))),
+                A_['wake'] = c.cstep(thk.action(c, T['act'], 'look') + wakes + isimp + palive - 3.5, S=100)
+                return [(A_['wake'], per(sid('see'))),
                         (A_['att'], arow),
                         (c.cstep(ch_ + isimp - palive - 1.5, S=100), per(sid('spawn')))]
             T = thk.step(c, ismon, mst, mtics, jumps)
@@ -159,7 +160,7 @@ def _compile_vis(tex=False, control=False):
             c.mon = dict(chase=chase, st=T['st'], tics=T['tics'], troop=ac_['troopattack'], pos=ac_['posattack'],
                          spos=ac_['sposattack'], sarg=ac_['sargattack'], atk=sum(ac_.values(), lit(0.0)),
                          face=c.cstep(thk.action(c, T['act'], 'facetarget') + sum(ac_.values(), lit(0.0)) - 0.5, S=100),
-                         melee=melee, ux=ux, uy=uy, fly=fly, isball=isball, mone=mone)
+                         melee=melee, ux=ux, uy=uy, fly=fly, isball=isball, mone=mone, wake=A_['wake'])
             dx, dy = ax - px, ay - py                          # camera -> monster (a sprite's position is its ax, ay)
             wx = c.mul(dx, mca) + c.mul(dy, msa); wy = c.mul(dy, mca) - c.mul(dx, msa)   # in the monster's frame
             # Doom: rotation = (angle - facing + 202.5 deg) / 45, rounded down, mod 8 (0: facing the camera). Turn by
@@ -1161,9 +1162,9 @@ def monster_stage(c, mfloor):
     isdec = sum(mdq[1:], mdq[0]); isbd = I('isbdec')
     own = c.attend(mdq, mone, [MX, MY, mca, msa, bvx, bvy, M['chase'], I('mdir'), M['st'], M['tics'], I('mhp'), I('mcnt'),
                                M['troop'], M['face'], M['melee'], M['ux'], M['uy'], M['fly'], mz, M['pos'], M['spos'],
-                               M['sarg'], M['atk']], isdec * 50.0 - 25.0, beta=1e3)
+                               M['sarg'], M['atk'], M['wake']], isdec * 50.0 - 25.0, beta=1e3)
     (oX, oY, omca, omsa, obvx, obvy, ochase, odir, ost, otics, ohp, omcnt, otroop, oface, omelee, oux, ouy, ofly, oz,
-     opos, ospos, osarg, oatk) = own
+     opos, ospos, osarg, oatk, owake) = own
     # floorz (see above): the highest touched opening bottom (keys 2 + bot / 256: the max wins; my own key 1: nothing
     # touched), and the nearest touched line's centre-side floor (keys 2 - distance / 32)
     imq = mdq[:NI]; isid = sum(imq[1:], imq[0])
@@ -1306,6 +1307,16 @@ def monster_stage(c, mfloor):
     # ======== the decision, by kind (isbdec: a fireball's decision token)
     pick = lambda b_, i_: c.on(isbd, b_) + c.on(1.0 - isbd, i_)
     c.output('nmst', pick(bst, ist)); c.output('nmtics', pick(btics, itics))
+    # its sound (thinker.SOUNDS): death, pain, the attack (zombie pistol, sergeant shotgun, imp claw or fireball
+    # launch, demon bite), waking (sight), else now and then while chasing (A_Chase: P_Random() < 3); a fireball's
+    # burst (P_ExplodeMissile)
+    S_ = thk.SND; isnd, left = lit(0.0), lit(1.0)
+    for f_, v_ in ((dies, dq(lambda i: i['sdeath'])), (AND(pain, 1.0 - dies), dq(lambda i: i['spain'])),
+                   (AND(opos, alive), lit(S_['pistol'])), (AND(ospos, alive), lit(S_['shotgn'])), (scratch, lit(S_['claw'])),
+                   (throw, lit(S_['firsht'])), (AND(osarg, alive), lit(S_['sgtatk'])), (AND(owake, alive), dq(lambda i: i['ssee'])),
+                   (AND(ochase, alive, c.cstep(2.5 - roll(100, 'v'), S=100)), dq(lambda i: i['sact']))):
+        hit_ = AND(f_, left); isnd = isnd + c.sel(hit_, v_); left = left - hit_
+    c.output('nmsnd', pick(c.sel(boom, lit(S_['firxpl'])), isnd))
     c.output('nmx', pick(bxx, nx) / SC); c.output('nmy', pick(byy, ny) / SC)
     c.output('nmca', pick(bca, ica)); c.output('nmsa', pick(bsa, isa))
     c.output('nmhp', pick(ohp, nhp)); c.output('nmcnt', pick(lit(0.0), nmcnt)); c.output('nmz', pick(bz, nfz))
@@ -1454,6 +1465,7 @@ def world_stage(c):
     press = c.on(isswc, AND(used, 1.0 - swon))
     back = c.on(isswc, is_(swt, 1.0))
     c.output('nswon', c.on(isswc, swon + press - back))
+    c.output('nswsnd', c.on(isswc, c.sel(press, lit(thk.SND['swtchn']) + c.sel(I('lexit'), lit(thk.SND['swtchx'] - thk.SND['swtchn'])))))
     c.output('nswt', c.on(isswc, c.sel(press, I('lsrep') * 35.0) + c.relu(swt - 1.0)))
     sdid, stag = I('sdid'), I('stag')
     hastag = c.cstep(stag - 0.5, S=100)
@@ -1494,6 +1506,15 @@ def world_stage(c):
     nspd = spd + c.sel(start_open, ev[2] * (BLAZE - DOORSPEED) + DOORSPEED - spd) + c.sel(wdoor, DOORSPEED - spd)
     for k, v in (('nsf', nsf), ('nsc', nsc), ('nsmode', nmode), ('nstimer', ntimer), ('nsspd', nspd)):
         c.output(k, c.on(issd, v))
+    # their sounds (EV_DoDoor, T_VerticalDoor, T_PlatRaise, T_MoveFloor): a door opening or closing (a blazing one its
+    # own), a lift starting or stopping, a floor moving (every 8th tic)
+    S_ = thk.SND; isop = lambda m_: is_(m_, 1.0) + is_(m_, 4.0); blz = c.cstep(nspd - 4.0, S=100)
+    sd_ = c.sel(AND(c.cstep(isop(nmode) - 0.5, S=100), 1.0 - isop(mode)), lit(S_['doropn']) + c.sel(blz, lit(S_['bdopn'] - S_['doropn']))) + \
+          c.sel(AND(is_(nmode, 3.0), 1.0 - is_(mode, 3.0)), lit(S_['dorcls']) + c.sel(blz, lit(S_['bdcls'] - S_['dorcls']))) + \
+          c.sel(AND(c.cstep(is_(nmode, 6.0) + is_(nmode, 8.0) - 0.5, S=100), 1.0 - is_(nmode - mode, 0.0)), lit(S_['pstart'])) + \
+          c.sel(AND(c.cstep(is_(mode, 6.0) + is_(mode, 8.0) - 0.5, S=100), c.cstep(is_(nmode, 7.0) + is_(nmode, 0.0) - 0.5, S=100)), lit(S_['pstop'])) + \
+          c.sel(AND(is_(nmode, 9.0), sum((is_(I('lmod'), float(k_)) for k_ in (0, 8, 16, 24)), lit(0.0))), lit(S_['stnmov']))
+    c.output('nssnd', c.on(issd, sd_))
     c.output('nopx', I('px')); c.output('nopy', I('py'))      # the step's start, next tic (walk-over lines)
 
 
@@ -1594,6 +1615,11 @@ def shot_stage(c):
     h = [c.on(isshot, OR(*hm)) for hm in hs]
     dm = [c.on(isshot, sum((c.sel(hm[j], dmgs[j]) for j in range(7)), lit(0.0))) for hm in hs]
     c.shot = dict(h=h, dmg=dm, who=isshot, fx=fxrec)
+    hitm = OR(*h) if h else lit(0.0); S_ = thk.SND
+    wsnd = c.sel(fpi, lit(S_['pistol'])) + c.sel(fsg, lit(S_['shotgn'])) + c.sel(AND(fpu, hitm), lit(S_['punch'])) + \
+           c.sel(fsa, lit(S_['sawful']) + c.sel(hitm, lit(S_['sawhit'] - S_['sawful']))) + \
+           c.sel(AND(act('weaponready'), is_(wpn, 3.0)), lit(S_['sawidl'])) + c.sel(AND(A_['swap'], is_(wpend, 3.0)), lit(S_['sawup']))
+    c.output('nwsnd', c.on(isshot, wsnd))
     # the effects' set (two sets of 7 sprites): the next shot that spawns any uses the other set
     anyfx = OR(*[r_['a'] for r_ in fxrec]); fset = I('fxset')
     c.output('nfxset', c.on(isshot, fset + c.sel(anyfx, 1.0 - 2.0 * fset)))
@@ -1641,6 +1667,7 @@ def pickup_stage(c, sfloor):
     dal = c.on(isdrop, c.cstep(I('dhp') - 0.5, S=100))            # a drop whose monster still lives: not there
     take = c.on(ispick, AND(gt(RR - ab(dx)), gt(RR - ab(dy)), zok, moved, c.cstep(S_['hp'] - 0.5, S=100), want, 1.0 - gone, 1.0 - dal))
     c.output('ngone', c.on(ispick, gone + take))
+    c.output('npsnd', c.on(ispick, c.sel(take, I('psnd'))))      # (its sound: itemup, wpnup, getpow; the host sets psnd)
     c.pick = dict(take=take, src=ispick, gain=[c.on(ispick, c.sel(take, I('pg_' + b))) for b in td.PGAIN])
     c.output('dbg_take', take)
 
@@ -1713,6 +1740,10 @@ def player_stage(c):
     c.output('nap', c.on(ispend, ap1 - saved)); c.output('nat', c.on(ispend, at2))
     d = d - saved
     hp = c.relu(hp1 - d)
+    # the player's pain (its pain row: A_Pain) or death (A_PlayerScream)
+    AND3 = lambda *f: c.cstep(sum(f[1:], f[0]) - (len(f) - 0.5), S=100)
+    dead_now = AND3(alive0, c.cstep(0.5 - hp, S=100))
+    c.output('nplsnd', c.on(ispend, c.sel(dead_now, lit(thk.SND['pldeth'])) + c.sel(AND3(c.cstep(d - 0.5, S=100), 1.0 - dead_now, alive0), lit(thk.SND['plpain']))))
     # ---- the palette (ST_doPaletteStuff): damagecount (+ damage, at most 100) red, else bonuscount (+6 a pickup) gold;
     # both count down a tic first (P_PlayerThink runs before the touches and the monsters)
     looks = c.attend([lit(1.0)], [I('qcs')], [c.outputs['dbg_kface']], ispend * 50.0 - 25.0, beta=1e3)[0]   # (final token)
@@ -2523,6 +2554,9 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             import texdata as td
             for j, o in enumerate(spr):
                 if 'pick' not in o: continue
+                if 'psnd' in vals:
+                    vals['psnd'][w0 + NL + j] = thk.SND['wpnup' if o['pick'] in (2001, 2002, 2003, 2004, 2005, 2006) else
+                                                       'getpow' if o['pick'] in (2013, 2022, 2023, 2024, 2025, 2026, 2045) else 'itemup']
                 r_ = w0 + NL + j; need, cap, gain = (td.PICKUPS_DROP if o.get('dropper') is not None else td.PICKUPS)[o['pick']][:3]
                 alt = (td.PICKUPS_DROP if o.get('dropper') is not None else td.PICKUPS)[o['pick']][3:]
                 vals['ispick'][r_] = 1.0

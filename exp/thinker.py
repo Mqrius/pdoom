@@ -105,6 +105,16 @@ MOBJ = {3001: dict(spawn='TROO_STND', see='TROO_RUN1', pain='TROO_PAIN', death='
         3002: dict(spawn='SARG_STND', see='SARG_RUN1', pain='SARG_PAIN', death='SARG_DIE1', melee='SARG_ATK1',
                    missile=None, health=150, painchance=180, radius=30.0, height=56.0, speed=10.0),
         BALL: dict(spawn='BALNULL', fly='BAL1', death='BAL1X1', radius=6.0, height=8.0, speed=10.0)}
+# Doom's sound effects (sounds.c; lumps DS<name>): the network outputs id = index + 1 (0: none) on the token that
+# decides the event; the host plays it (exp/sound.py; a name of a group, e.g. posit, picks one of posit1-3)
+SOUNDS = ['pistol', 'shotgn', 'punch', 'sawup', 'sawidl', 'sawful', 'sawhit', 'posit', 'bgsit', 'sgtsit', 'popain',
+          'dmpain', 'podth', 'bgdth', 'sgtdth', 'slop', 'claw', 'firsht', 'firxpl', 'sgtatk', 'posact', 'bgact', 'dmact',
+          'doropn', 'dorcls', 'bdopn', 'bdcls', 'pstart', 'pstop', 'stnmov', 'swtchn', 'swtchx', 'plpain', 'pldeth',
+          'itemup', 'wpnup', 'getpow']
+SND = {n: float(i + 1) for i, n in enumerate(SOUNDS)}
+for _t, (_se, _pa, _de, _ac) in {3001: ('bgsit', 'popain', 'bgdth', 'bgact'), 3004: ('posit', 'popain', 'podth', 'posact'),
+                                 9: ('posit', 'popain', 'podth', 'posact'), 3002: ('sgtsit', 'dmpain', 'sgtdth', 'dmact')}.items():
+    MOBJ[_t].update(ssee=SND[_se], spain=SND[_pa], sdeath=SND[_de], sact=SND[_ac])
 # the weapons (weaponinfo): 0 fist, 1 pistol, 2 shotgun, 3 chainsaw (our numbering); sprite, ammo, rows, flash row
 WEAPONS = [dict(sprite='PUNG', ammo=None, ready='PUNCH', down='PUNCHDOWN', up='PUNCHUP', atk='PUNCH1', flash=None),
            dict(sprite='PISG', ammo='am', ready='PISTOL', down='PISTOLDOWN', up='PISTOLUP', atk='PISTOL1', flash='PISTOLFLASH'),
@@ -147,7 +157,7 @@ def _rnd_rows():
 
 # the decision tokens' draws (attn_full.monster_stage): (offset, field) pairs, read in one go from 'rnds', whose row i
 # holds every draw at i + offset (one head instead of one per draw; offsets past 255 wrap exactly)
-ROLLS = [(1, 'v'), (30, 'v10'), (40, 'v8'), (50, 'v'), (60, 'v'), (70, 'v'), (80, 'v2'), (90, 'v5'), (120, 'v15'),
+ROLLS = [(1, 'v'), (100, 'v'), (30, 'v10'), (40, 'v8'), (50, 'v'), (60, 'v'), (70, 'v'), (80, 'v2'), (90, 'v5'), (120, 'v15'),
          (140, 'v15'), (160, 'v'), (180, 'v'), (200, 'v5'), (210, 'v'), (230, 'v'), (250, 'v5')]
 
 
