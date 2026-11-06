@@ -168,11 +168,11 @@ if QWEN:                                                    # Qwen, in its own t
     def draw_panel():
         r = pygame.Rect(size[0], 0, PANEL, size[1]); screen.fill((12, 12, 12), r)
         rows = []
-        for ln in panel_lines:                              # wrapped to the panel
+        for ln in (r_ for l_ in panel_lines for r_ in l_.split('\n')):   # wrapped to the panel (a newline: a row, not a
             col = (120, 200, 255) if ln.startswith('> ') else (130, 130, 130) if ln.startswith('(') else (255, 190, 90)
             cur = ''
             for w_ in ln.split(' '):
-                if cur and pfont.size(cur + ' ' + w_)[0] > PANEL - 16: rows.append((cur, col)); cur = w_
+                if cur and pfont.size(cur + ' ' + w_)[0] > PANEL - 16: rows.append((cur, col)); cur = w_   # taller one)
                 else: cur = (cur + ' ' + w_) if cur else w_
             rows.append((cur, col))
         foot = [(f'> {typing}_', (120, 200, 255))] if typing is not None else \

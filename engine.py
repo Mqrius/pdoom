@@ -691,7 +691,7 @@ class Engine:
         cfg = model.config; s.eps = cfg.rms_norm_eps; s.H = cfg.hidden_size; s.dt = dtype
         SP = lambda w, n=None: Sparse(w, n, dtype)
         s.final = model.norm.weight.detach().to(dtype)
-        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._sc = None
+        s.layers = []; s.groups = None; s._rec = None; s.roles = None; s._invc = {}; s._causal = {}; s._maskq = {}; s._sc = None
         s._bucket = {}; s.P = 0; s._pre = {}; s.bank = {}; s._full = False; s._N = None; s._fmlp = None; s._fhead = {}; s._rst = None; s._buf = None; s._hard = set()
         with torch.no_grad():
             fill = getattr(model, '_fill', None)                  # stock.build_attn(lazy=...): one layer at a time
@@ -1029,7 +1029,11 @@ class Engine:
         for i in range(0, len(open_) if bk is None else 0, CQ):
             oq = open_[i:i + CQ]
             sco = (q[i:i + CQ][:, qi] @ kq) * D ** -0.5
-            if (not planned_big or s._causal[key]) and bool(vpos.max() > oq.min()):   # (prefix keys: none after a query)
+            if s.roles is not None:                                    # planned: positions are fixed, so is the answer
+                mk = s._maskq.get((key, i))                            # (kept from the warm-up: no sync while a GPU
+                if mk is None: mk = s._maskq[(key, i)] = (not planned_big or s._causal[key]) and bool(vpos.max() > oq.min())
+            else: mk = bool(vpos.max() > oq.min())                     # graph records: E1M2 crashed on it)
+            if mk:                                                     # (prefix keys: none after a query)
                 sco = sco.masked_fill(vpos[None, :] > oq[:, None], float('-inf'))
             if planned_big:                                            # planned: a fixed size (no sync), and only the
                 tv, ti = sco.topk(TOPK, 1)                             # TOPK best keys per query get exp and sum (the
@@ -1400,7 +1404,7 @@ class Engine:
             s.lookups[key] = info
             if bk is not None: s._bucket[key] = bk
             for k_ in ('qq', 'kq', 'vv', 'num', 'den', 'mm'): r.pop(k_)
-        s._graph = None; s._invc = {}; s._causal = {}
+        s._graph = None; s._invc = {}; s._causal = {}; s._maskq = {}
         s.groups = []
         for gi in range(G):
             mem = members[gi]

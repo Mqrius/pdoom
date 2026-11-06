@@ -133,6 +133,10 @@ Every freedoom E1 map compiles and embeds. At 160x100:
 | E1M5 | 1215 | 140 | 16,384 | 4.5 GB | **plays**: a 150-tic scripted walk, floor and sector right every tic, a monster's hit |
 | E1M6 | 2818 | 227 | **32,768** | 16.0 GB | lost souls |
 | E1M7 | 4337 | 268 | **32,768** | 21.1 GB | over the card even at 160x100 |
+
+(2026-11-06, playtest: E1M2 runs at 142 ms a frame against E1M1's 29: not looked into yet. With Qwen beside it
+(+8.5 GB) E1M2-E1M4 are over the owner's 18 GB limit. Loading E1M2 crashed in capture: a host read of "can a key
+come after this query" inside graph recording, which E1M1's plan never needed; now kept from the warm-up.)
 | E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |
 | E1M9 | 1935 | 143 | **32,768** | 10.4 GB | |
 
@@ -197,6 +201,21 @@ temperature live in a small file play_live re-reads when it changes (edit it mid
 is outside the plan), plus hotkeys for chattier / quieter; each change is logged beside the play recording. Its
 tokens show the moment they come (a panel beside the game, or the terminal): a pass is a line break, runs of passes
 collapse into one.
+
+## Qwen phase 0: built (2026-11-06; `play_live ... qwen`, `exp/commentator.py`, knobs `exp/qwen.toml`)
+- Qwen3.5-4B fp16 in its own thread and CUDA stream beside the network (the game loop syncs only its own stream).
+  The host writes the facts as text (commentator.Facts: diffs of the player's and movers' state, sound ids). Named
+  Qvetch (owner's pick of a name is open). Panel beside the game (a pass: a line break), Enter to talk, [ ] bias.
+- Measured (7900 XT): load 9 s, 8.5 GB; a look (~200 new tokens on the cached prompt) ~200 ms alone, ~475 ms beside
+  the game; a token 46 ms alone (kernel-launch bound: the DeltaNet layers fall back to PyTorch's reference code),
+  93 ms beside the game; the network's frame 29 ms -> 50-60 ms while Qwen works. Memory 17.7 GB together at 160x100:
+  at the owner's limit. 4-bit (or our own engine running Qwen) is needed before full res.
+- Prompting (owner: rules hurt a small model; give a vibe and a conversation shape): a history of real turns that all
+  speak teaches it to always speak, so its lines are quoted in the question, or (doc style, the Janus way) there is
+  no assistant at all: a game log it writes into, the decision being whether the next line starts with its name.
+  `exp/qwen_lab.py` runs prompt variants (`exp/qwen_prompts.toml`) over one scripted 3-minute session.
+- The pass token is a knob (owner: "@", which it never says otherwise); a line starting with it is a pass, a pass
+  or a newline later in a line ends it unseen. The turn's end token works too but needs a huge bias.
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the

@@ -41,8 +41,8 @@ class Facts:
     def _event(s, kind, text, merge=None):
         t = time.time()                                      # (wall time: the ages Qwen is told are its own seconds)
         if merge is not None and s.events and s.events[-1][1] == kind and t - s.events[-1][0] < 1.5:
-            t0, _, n, _ = s.events[-1]; n += merge; s.events[-1] = (t, kind, n, text.format(n))
-        else: s.events.append((t, kind, merge, text.format(merge) if merge is not None else text))
+            n = s.events[-1][2] + merge; s.events[-1] = (t, kind, n, text.format(n), s.tic / 35.0)
+        else: s.events.append((t, kind, merge, text.format(merge) if merge is not None else text, s.tic / 35.0))
         s.ver += 1
 
     def update(s, x, sounds=()):
@@ -80,7 +80,7 @@ class Facts:
         s.c_px = float(x[s.pl, s.c.inputs['px']]) * af.SC; s.c_py = float(x[s.pl, s.c.inputs['py']]) * af.SC
 
     def dashboard(s):
-        """-> (the state as text, the recent events [(wall time, text)])."""
+        """-> (the state as text, the recent events [(wall time, text, game time)], the game time)."""
         p, M = s.p, s.M; t = s.tic / 35.0
         w = WEAPON[int(round(p.get('wpn', 1)))]
         ammo = f"{int(p.get('am', 0))} bullets, {int(p.get('sh', 0))} shells"
@@ -99,102 +99,155 @@ class Facts:
             if hunt:
                 lines.append('After you: ' + ', '.join(f"{len(v)} {plural(n) if len(v) > 1 else n} (nearest {int(min(v))} away)" for n, v in hunt.items()) + '.')
             else: lines.append('No monster is after you right now.')
-        return '\n'.join(lines), [(e[0], e[3]) for e in s.events]
+        return '\n'.join(lines), [(e[0], e[3], e[4]) for e in s.events], t
 
 
 def plural(n): return n[:-3] + 'men' if n.endswith('man') else n + 's'
 
 
+def clock(gt): return f'{int(gt // 60)}:{int(gt % 60):02d}'
+
+
+# ---- the two prompt styles. Each gives (cached text, this look's text) and how a look decides to speak.
 def user_text(state, events, said, owner, now, last_look):
-    """One look's question: the game now; what is NEW since its last look, apart from what it already saw (so it
-    reacts to news, not to the same kill for ten seconds); what it said lately (quoted, not as past turns: a history
-    of turns that all speak teaches it to always speak); what the player says."""
+    """chat style, one look's question: the game now; what is NEW since its last look, apart from what it already saw;
+    what it said lately (quoted, not as past turns: a history of turns that all speak teaches it to always speak);
+    what the player says."""
     t = 'GAME NOW:\n' + state
     new = [e for e in events if e[0] > last_look]; old = [e for e in events if e[0] <= last_look and now - e[0] < 15.0]
     t += ('\nNEW since your last look: ' + '; '.join(e[1] for e in new) + '.') if new else \
          f'\nNothing new since your last look ({max(0, int(now - last_look))}s ago).'
     if old: t += '\nEarlier (already seen): ' + '; '.join(f'{e[1]} ({int(now - e[0])}s ago)' for e in reversed(old[-4:])) + '.'
-    if said: t += '\nYou said lately (oldest first; never repeat these): ' + '; '.join(
+    if said: t += '\nYou said lately (oldest first): ' + '; '.join(
         (f'the player said "{a}"' if who == 'you' else f'"{a}"') + f' ({int(now - t_)}s ago)' for t_, who, a in said)
     else: t += '\nYou have said nothing yet.'
     return t + ''.join(f'\nThe player says to you now: "{o}"' for o in owner)
 
 
+def chat_texts(tok, cfg, user):
+    """chat style: the chat template, cut where the user's message starts (the system prompt is the cached part)."""
+    prompt = cfg['prompt'].replace('{name}', cfg.get('name', 'Qwen'))
+    shots = [m for sh in cfg.get('shots', []) for m in (dict(role='user', content=sh['user']), dict(role='assistant', content=sh['reply']))]
+    full = tok.apply_chat_template([dict(role='system', content=prompt)] + shots + [dict(role='user', content=user)],
+                                   add_generation_prompt=True, enable_thinking=False, tokenize=False)
+    i = full.rindex('<|im_start|>user'); return full[:i], full[i:]
+
+
+class DocLog:
+    """doc style (the Janus way: no assistant, a document whose natural next line is the commentary): a running game
+    log, its lines and the player's. A look asks: does the log's next line start with NAME: ? The document's header
+    (cfg 'doc': the vibe, and a stretch of an earlier session to set the shape) is the cached part."""
+    def __init__(s, n=40): s.lines = deque(maxlen=n); s.last_status = -99.0; s.seen = 0.0
+
+    def add_game(s, state_line, events, gt, status_every):
+        new = [e for e in events if e[0] > s.seen]
+        if events: s.seen = max(s.seen, max(e[0] for e in events))
+        for e in new: s.lines.append(f'[{clock(e[2])}] {e[1][0].upper() + e[1][1:]}.')
+        if new or gt - s.last_status >= status_every:
+            s.lines.append(f'[{clock(gt)}] {state_line}'); s.last_status = gt
+        return bool(new)
+
+    def texts(s, cfg):
+        name = cfg.get('name', 'Qwen').upper()
+        head = cfg['doc'].replace('{name}', cfg.get('name', 'Qwen')).replace('{NAME}', name).rstrip('\n') + '\n'
+        return head, '\n'.join(s.lines) + '\n'
+
+
 class Brain:
-    """The model and one look: the system prompt's cache (kept until the prompt changes) plus this look's question;
-    the first token is a pass or the start of a line."""
+    """The model and one look on plain text: the cached part (kept while it stays the same) plus this look's part.
+    The first token decides: chat style, the pass token (or the turn's end) is a pass; doc style, only the speaker's
+    name starts a line. A line ends at a newline or a pass token (never shown); one that starts with it is a pass."""
     def __init__(s, cfg, log=print):
         from transformers import AutoTokenizer, AutoModelForCausalLM
         t0 = time.time(); mid = cfg.get('model', 'Qwen/Qwen3.5-4B')
         s.tok = AutoTokenizer.from_pretrained(mid)
         s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
-        s.pass_id = s.tok.encode('-', add_special_tokens=False)[0]
-        s.ims, s.user_id = s.tok.convert_tokens_to_ids('<|im_start|>'), s.tok.encode('user', add_special_tokens=False)[0]
         s.end_ids = sorted({s.tok.convert_tokens_to_ids(t) for t in ('<|im_end|>', '<|endoftext|>')} - {None})
-        s.pids = s.pcache = None; s.prompt = None
+        s.ptext = None; s.pcache = None
         log(f'qwen: {mid} loaded in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 1e9:.1f} GB on the GPU so far')
 
-    def _ids(s, msgs):
-        return s.tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False, tokenize=True,
-                                         return_tensors='pt', return_dict=True)['input_ids'].cuda()
+    def enc(s, t): return s.tok.encode(t, add_special_tokens=False)
 
     def _sample(s, lg, T):
         if T <= 0: return int(torch.argmax(lg))
         return int(torch.multinomial(torch.softmax(lg / T, -1), 1))
 
     @torch.inference_mode()
-    def look(s, cfg, user, pass_adj=0.0, answer=False, on_tok=None, avoid=()):
-        """-> (line or None, stats: new tokens, look ms, log10 p('-') and log10 p(end of turn) before the bias, line
-        tokens, ms a token). avoid: its recent lines (their tokens get cfg's repeat_penalty off their logits)."""
-        prompt = cfg['prompt'].replace('{name}', cfg.get('name', 'Qwen'))
+    def look(s, cfg, cached, fresh, pass_adj=0.0, answer=False, on_tok=None, avoid=(), speak=None):
+        """cached + fresh: the prompt as text. speak None (chat style): the pass is cfg's pass_token ('end': the
+        turn's end); else (doc style) speak is the text that starts a line of its own ('QVETCH:'): its first token
+        is the decision, the rest is fed. -> (line or None, stats: new tokens, look ms, log10 p(speaking) before the
+        bias, line tokens, ms a token). avoid: its recent lines (their tokens lose cfg's repeat_penalty)."""
         t0 = time.perf_counter()
-        full = s._ids([dict(role='system', content=prompt), dict(role='user', content=user)])
-        f = full[0].tolist(); n = max(i for i in range(len(f) - 1) if f[i] == s.ims and f[i + 1] == s.user_id)
-        if s.prompt != prompt or s.pids is None or not torch.equal(full[0, :n], s.pids[0]):
-            s.pids = full[:, :n]; s.pcache = s.model(s.pids, use_cache=True).past_key_values; s.prompt = prompt
-        cache = copy.deepcopy(s.pcache)
-        out = s.model(full[:, n:], past_key_values=cache, use_cache=True); cache = out.past_key_values
-        rp = cfg.get('repeat_penalty', 0.0)
-        av = sorted({t_ for a in avoid for t_ in s.tok.encode(a, add_special_tokens=False)} - {s.pass_id} - set(s.end_ids))
-        lg = out.logits[0, -1].float(); lp = torch.log_softmax(lg, -1) / np.log(10.0)
-        p_dash, p_end = float(lp[s.pass_id]), float(torch.logsumexp(lp[s.end_ids] * np.log(10.0), 0) / np.log(10.0))
-        if av and rp: lg[av] -= rp
-        # the pass: '-' (the prompt asks for it) or the end of the turn (an empty reply; no instruction needed)
-        if cfg.get('pass_token', '-') == 'end': lg[s.end_ids] += pass_adj
-        else: lg[s.pass_id] += pass_adj
-        if answer: lg[s.pass_id] = -1e9; lg[s.end_ids] = -1e9      # (the player spoke: it answers)
-        T = cfg.get('temperature', 0.8); tk = s._sample(lg, T)
+        if cached != s.ptext:
+            ids = torch.tensor([s.enc(cached)], device='cuda')
+            s.pcache = s.model(ids, use_cache=True).past_key_values; s.ptext = cached
+        cache = copy.deepcopy(s.pcache); fids = s.enc(fresh)
+        out = s.model(torch.tensor([fids], device='cuda'), past_key_values=cache, use_cache=True); cache = out.past_key_values
+        lg = out.logits[0, -1].float(); lp = torch.log_softmax(lg, -1)
+        rp = cfg.get('repeat_penalty', 0.0); pt = cfg.get('pass_token', '@')
+        av = sorted({t_ for a in avoid for t_ in s.enc(a)} - set(s.end_ids))
+        T = cfg.get('temperature', 0.8)
+        if speak is None:                                              # chat: a pass token
+            pids = s.end_ids if pt == 'end' else s.enc(pt)[:1]
+            p_speak = float(torch.log1p(-torch.exp(torch.logsumexp(lp[pids], 0)).clamp(max=1 - 1e-7)) / np.log(10.0))
+            if av and rp: lg[av] -= rp
+            lg[pids] += pass_adj
+            if answer: lg[pids] = -1e9; lg[s.end_ids] = -1e9      # (the player spoke: it answers)
+            tk = s._sample(lg, T); passed = tk in pids or tk in s.end_ids; toks = [tk]
+        else:                                                          # doc: does the next line start with its name?
+            sp = s.enc(speak); p_speak = float(lp[sp[0]] / np.log(10.0))
+            lg[sp[0]] -= pass_adj
+            if answer: lg[:] = -1e9; lg[sp[0]] = 0.0
+            tk = s._sample(lg, T); passed = tk != sp[0]
+            if not passed:
+                out = s.model(torch.tensor([sp], device='cuda'), past_key_values=cache, use_cache=True)   # (its name, fed)
+                cache = out.past_key_values; lg = out.logits[0, -1].float()
+                if av and rp: lg[av] -= rp
+                tk = s._sample(lg, T); toks = [tk]
         torch.cuda.current_stream().synchronize(); t1 = time.perf_counter()
-        if tk == s.pass_id or tk in s.end_ids: return None, (full.shape[1] - n, 1000 * (t1 - t0), p_dash, p_end, 0, 0.0)
-        toks, shown = [tk], ''
+        st = lambda n, ms_: (len(fids), 1000 * (t1 - t0), p_speak, n, ms_)
+        if passed: return None, st(0, 0.0)
+        stops = ['\n'] + ([pt] if speak is None and pt != 'end' else [])
+        shown, line = '', None
         for _ in range(cfg.get('max_tokens', 40)):
             txt = s.tok.decode(toks, skip_special_tokens=True)
-            if on_tok and len(txt) > len(shown) and not txt.endswith('�'): on_tok(txt[len(shown):]); shown = txt
+            if speak is None and pt != 'end' and txt.lstrip().startswith(pt): return None, st(0, 0.0)   # (a pass after all)
+            cut = min([txt.find(x) for x in stops if x in txt.lstrip()] or [-1]) if txt.strip() else -1
+            if cut > 0 and txt[:cut].strip(): line = txt[:cut]; break
+            safe = txt[:-1] if txt.endswith('�') else txt
+            if on_tok and len(safe) > len(shown) and safe.strip(): on_tok(safe[len(shown):].lstrip() if not shown else safe[len(shown):]); shown = safe
+            if tk in s.end_ids: break
             out = s.model(torch.tensor([[tk]], device='cuda'), past_key_values=cache, use_cache=True); cache = out.past_key_values
             lg = out.logits[0, -1].float()
             if av and rp: lg[av] -= rp
             tk = s._sample(lg, T)
             if tk in s.end_ids: break
             toks.append(tk)
-        t2 = time.perf_counter(); line = s.tok.decode(toks, skip_special_tokens=True).strip()
+        t2 = time.perf_counter()
+        if line is None: line = s.tok.decode(toks, skip_special_tokens=True)
+        line = line.strip()
+        if not line: return None, st(0, 0.0)
         if on_tok and len(line) > len(shown.strip()): on_tok(line[len(shown.strip()):])
-        return line, (full.shape[1] - n, 1000 * (t1 - t0), p_dash, p_end, len(toks), 1000 * (t2 - t1) / len(toks))
+        return line, st(len(toks), 1000 * (t2 - t1) / len(toks))
 
 
 class Commentator:
-    def __init__(s, cfg_path, on_text, logpath, log=print):
+    def __init__(s, cfg_path, on_text, logpath, log=print, cfg=None, brain=None):
+        """brain given (qwen_lab.py): no thread, the caller runs step(); cfg: knobs instead of the file's."""
         s.path, s.on_text, s.logf, s.plog = cfg_path, on_text, open(logpath, 'a', encoding='utf-8', buffering=1), log
-        s.mt = os.path.getmtime(cfg_path); s.cfg = load_cfg(cfg_path); s.bias_adj = 0.0
-        s.dash, s.events, s.ver, s.owner = None, [], 0, []
-        s.lock = threading.Lock(); s.said = deque(maxlen=s.cfg.get('history', 6))
-        s.last_line = time.time(); s.ready = False; s.running = True; s.stats = []
+        s.mt = os.path.getmtime(cfg_path); s.cfg = cfg or load_cfg(cfg_path); s.bias_adj = 0.0
+        s.dash, s.events, s.gt, s.ver, s.owner = None, [], 0.0, 0, []
+        s.lock = threading.Lock(); s.said = deque(maxlen=s.cfg.get('history', 6)); s.doc = DocLog(s.cfg.get('doc_lines', 40))
+        s.last_line = time.time(); s.prev_look = time.time(); s.ready = False; s.running = True; s.stats = []
+        if brain is not None: s.brain = brain; s.ready = True; return
         s.thread = threading.Thread(target=s._run, daemon=True); s.thread.start()
 
     def _w(s, msg): s.logf.write(f'{time.strftime("%H:%M:%S")} {msg}\n')
 
     # ---- called from the game's thread
-    def look_at(s, state, events, ver):
-        with s.lock: s.dash, s.events, s.ver = state, list(events), ver
+    def look_at(s, state, events, gt, ver):
+        with s.lock: s.dash, s.events, s.gt, s.ver = state, list(events), gt, ver
 
     def say(s, text):
         with s.lock: s.owner.append(text)
@@ -216,8 +269,31 @@ class Commentator:
             s.on_text('info', f'qwen.toml: {e}'); return
         ch = {k: v for k, v in s.cfg.items() if old.get(k) != v}
         s._w(f'qwen.toml changed: {ch}')
-        s.on_text('info', 'knobs: ' + ', '.join(f'{k}={v}' for k, v in ch.items() if k != 'prompt') + (' new prompt' if 'prompt' in ch else ''))
+        s.on_text('info', 'knobs: ' + ', '.join(f'{k}={v}' for k, v in ch.items() if k not in ('prompt', 'doc'))
+                  + (' new prompt' if 'prompt' in ch or 'doc' in ch else ''))
         s.said = deque(s.said, maxlen=s.cfg.get('history', 6))
+
+    def step(s, state, events, gt, owner, now):
+        """One look (also run by qwen_lab.py without the game): -> the line or None."""
+        C = s.cfg; doc = C.get('style', 'chat') == 'doc'; name = C.get('name', 'Qwen')
+        if doc:
+            news = s.doc.add_game(state.replace('\n', ' '), events, gt, C.get('status_every', 8.0))
+            for o in owner: s.doc.lines.append(f'PLAYER: {o}')
+            cached, fresh = s.doc.texts(C)
+        else:
+            news = any(e[0] > s.prev_look for e in events)
+            cached, fresh = chat_texts(s.brain.tok, C, user_text(state, events, list(s.said), owner, now, s.prev_look))
+        s.prev_look = now
+        adj = C.get('pass_bias', 0.0) + s.bias_adj - C.get('drift', 0.0) * (now - s.last_line) - C.get('news_bonus', 0.0) * news
+        line, st = s.brain.look(C, cached, fresh, adj, answer=bool(owner), on_tok=lambda t: s.on_text('tok', t),
+                                avoid=[a for _, who, a in s.said if who == 'me'], speak=(name.upper() + ':') if doc else None)
+        s.stats.append(st)
+        for o in owner: s.said.append((now, 'you', o))
+        if line is None: s.on_text('pass', ''); return None
+        s.on_text('end', line); s._w(f'LOOK {fresh!r}\n{name.upper()}: {line}')
+        if doc: s.doc.lines.append(f'{name.upper()}: {line}')
+        s.said.append((now, 'me', line)); s.last_line = now
+        return line
 
     def _run(s):
         try:
@@ -225,29 +301,21 @@ class Commentator:
         except Exception as e:
             s.plog(f'qwen: could not load ({type(e).__name__}: {e})'); s.on_text('info', f'Qwen failed to load: {e}'); return
         s.ready = True; s.on_text('info', f"{s.cfg.get('name', 'Qwen')} is watching.")
-        stream = torch.cuda.Stream(); seen, last_look = -1, time.time()
+        stream = torch.cuda.Stream(); seen, last = -1, 0.0
         with torch.cuda.stream(stream):
             while s.running:
                 if len(s.stats) >= 20: s._report()
                 s._knobs()
-                with s.lock: dash, events, ver, owner = s.dash, s.events, s.ver, list(s.owner); s.owner.clear()
+                with s.lock: dash, events, gt, ver, owner = s.dash, s.events, s.gt, s.ver, list(s.owner); s.owner.clear()
                 now = time.time(); C = s.cfg
-                if dash is None or (not owner and ver == seen and now - last_look < C.get('look_every', 0.7)) or \
+                if dash is None or (not owner and ver == seen and now - last < C.get('look_every', 0.7)) or \
                    (not owner and now - s.last_line < C.get('min_gap', 3.0)):
                     time.sleep(0.01); continue
-                user = user_text(dash, events, list(s.said), owner, now, last_look); s.prev_look = last_look; seen, last_look = ver, now
-                news = any(e[0] > s.prev_look for e in events)
-                adj = C.get('pass_bias', 0.0) + s.bias_adj - C.get('drift', 0.0) * (now - s.last_line) - C.get('news_bonus', 0.0) * news
-                line, st = s.brain.look(C, user, adj, answer=bool(owner), on_tok=lambda t: s.on_text('tok', t),
-                                        avoid=[a for _, who, a in s.said if who == 'me'])
-                s.stats.append(st)
-                for o in owner: s.said.append((now, 'you', o))
-                if line is None: s.on_text('pass', ''); continue
-                s.on_text('end', line); s._w(f'LOOK {user!r}\n{C.get("name", "QWEN").upper()}: {line}')
-                s.said.append((time.time(), 'me', line)); s.last_line = time.time()
+                seen, last = ver, now
+                s.step(dash, events, gt, owner, now)
 
     def _report(s):
-        a = np.array(s.stats); sp = a[a[:, 4] > 0]
-        msg = (f'qwen: a look ({a[:, 0].mean():.0f} new tokens) {a[:, 1].mean():.0f} ms, log p(-) {a[:, 2].mean():.1f} log p(end) {a[:, 3].mean():.1f}'
-               + (f', speaking {sp[:, 5].mean():.0f} ms a token' if len(sp) else '') + f'; {len(sp)} lines in {len(a)} looks')
+        a = np.array(s.stats); sp = a[a[:, 3] > 0]
+        msg = (f'qwen: a look ({a[:, 0].mean():.0f} new tokens) {a[:, 1].mean():.0f} ms, log p(speak) {a[:, 2].mean():.1f}'
+               + (f', speaking {sp[:, 4].mean():.0f} ms a token' if len(sp) else '') + f'; {len(sp)} lines in {len(a)} looks')
         s.plog(msg); s._w(msg); s.stats = []
