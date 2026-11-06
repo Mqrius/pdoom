@@ -260,6 +260,14 @@ collapse into one.
   Traps met: Qwen copied the literal "id:" label (ask for "Area N: name"); two rooms got one name (deduped); F.conv1d
   on ROCm goes to MIOpen, which compiles per new length: a long prompt hung 20 min, and it was also most of a token's
   time (fp16 graph 39 -> 18.4 ms a token, a 200-token prefill 292 -> 99 ms once replaced by shifted multiply-adds).
+- **Is it coherent at all? (`exp/qwen_chat.py`, plain multi-turn chats, no game):** fp16 is fully coherent: facts,
+  arithmetic, memory across turns, an exact log summary (55 damage, added right), and as Qvetch a vivid, in-character
+  persona that remembers what you said ("You told me... you died to an Imp for the third time"). Its natural register
+  is long theatrical replies with stage directions. Our 4-bit (round-to-nearest, groups of 64) costs: plain chat
+  still fine, but it added 8+10+20+17 = 45, the persona turned shouty, and it lost the thread when asked to recall.
+  So the game was starving it (a pass-or-one-line job, no real turns, its own lines only quoted), and 4-bit RTN also
+  hurts. Options: better weights (8-bit, or 4-bit with smaller groups / sensitive layers kept), real dialogue turns
+  when the player talks.
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.
