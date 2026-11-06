@@ -41,7 +41,8 @@ RB = int(__import__("os").environ.get("RB", 8))                    # texel rows 
 NBLK = TS // RB
 LAM = 20.0
 wad = 'wad_in/freedoom-0.13.0/freedoom1.wad'
-mp = Wad(wad).map('E1M1'); lv = Level(wad); ml = MapLines(mp); NL = ml.NL
+MAP = os.environ.get('MAP', 'E1M1')                            # the level (MAP=E1M2 ...: not yet playable, see NOTES)
+mp = Wad(wad).map(MAP); lv = Level(wad, MAP); ml = MapLines(mp); NL = ml.NL
 ucol = [float(z) for z in camera_inputs(0, 0, 0, 0.0, W, 1)['u']]
 
 
@@ -1015,7 +1016,10 @@ def monster_stage(c, mfloor):
     I = lambda n: ct.inp(c, n)
     NM, NI = nmovers(), nmovers('imp')
     MT = mover_types()                                         # per mover its type (MOBJ key; BALL)
-    if NM == 0: return
+    if NM == 0:                                                # (a level without monsters, E1M8: nothing hits the player,
+        z_ = lit(0.0)                                          # nobody dies; the player's last token still runs)
+        c.pdmg = dict(hit=z_, dmg=z_, dx=z_, dy=z_, src=z_); c.kill = dict(take=z_, src=z_)
+        return
     EPS, EH = ct.EPS, ct.EH
     gt = lambda a, eps=EPS: c.step(c.clamp1((a - eps) * 100.0), S=1e3)   # a > 0
     ge = lambda a, eps=EPS: c.step(c.clamp1((a + eps) * 100.0), S=1e3)   # a >= 0
@@ -2301,7 +2305,7 @@ def prefix_inputs(c):
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.cache')
 DBGCOL = os.environ.get('DBGCOL', '0') != '0'
 ADOPT = os.environ.get('ADOPT', '1') != '0'                # planned engines run frames in place in their x (Engine.adopt)
-ENVS = ('DBGCOL', 'MSLOT', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
+ENVS = ('MAP', 'DBGCOL', 'MSLOT', 'KS', 'KG', 'WG', 'RB', 'TOPK', 'CHUNK', 'FUSE', 'TS', 'REUSE', 'STRUCT')        # (the imp: its position is part of the key)
 
 
 def _key(*extra):
@@ -2647,7 +2651,7 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
     if 'qcs' in c.inputs:
         if 'v' not in _lines:                                 # lines, then the sprite tokens (solid things collide)
             import move_ref as mr
-            ld = ct.line_data(mp, ml, Wad(wad)); spr = tex_data()[3] if tex else []
+            ld = ct.line_data(mp, ml, Wad(wad), MAP); spr = tex_data()[3] if tex else []
             sol = [(o['x'], o['y'], mr.SOLID.get(o['t'], 0)) for o in spr]
             td = ct.thing_data(sol); td['lthing'] = np.array([float(r > 0) for _, _, r in sol])
             _lines['v'] = {k: np.concatenate([ld.get(k, np.zeros(NL)), td.get(k, np.zeros(len(sol)))]) for k in set(ld) | set(td)}
@@ -2682,9 +2686,10 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
             vals['issd'][sd_] = 1.0; vals['sdid'][sd_] = sid_
             for i in range(16): vals['dzh%d' % i][sd_] = sid_ // 16 == i; vals['dzl%d' % i][sd_] = sid_ % 16 == i
             for k, a_ in W_['sec'].items():
-                if k != 'slc0': vals[k][sd_] = a_
+                if k != 'slc0' and k in vals: vals[k][sd_] = a_      # (a level without e.g. damaging floors: no such input)
             if 'slc' in vals: vals['slc'][ss] = W_['sec']['slc0']             # (the lights' counts: on the sector tokens)
-            vals['ssec'][ss], vals['sdmg'][ss] = W_['sec']['ssec'], W_['sec']['sdmg']   # (also on the sector tokens: read by id)
+            for k in ('ssec', 'sdmg'):                         # (also on the sector tokens: read by id)
+                if k in vals: vals[k][ss] = W_['sec'][k]
             import texdata as td
             for j, (flds, dlt) in tex_data()[7]['switch'].items():   # switches: the wall token and the line's copy
                 vals['isswitch'][w0 + j] = 1.0; vals['isswc'][lay['copies'] + j] = 1.0

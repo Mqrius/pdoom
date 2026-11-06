@@ -114,6 +114,35 @@ exploding barrels; the FPS budget; the MoE-streaming ideas (item 9 below).
   pointing empty sprite/grate entries at a fixed texture column (the 3 texture heads at 25-27 still miss the
   bucketed lookup: 2-5 of 320 columns without a unique match; they scan 150k keys, ~0.9 ms each; cause not found).
 
+## Other levels (2026-11-06: `MAP=E1Mn`, `exp/map_probe.py` on the CPU, `exp/map_frame.py` on the GPU)
+Every freedoom E1 map compiles and embeds. At 160x100:
+
+| map | lines | movers | residual | x | notes |
+|---|---|---|---|---|---|
+| E1M1 | 1175 | 39 | 16,384 | 3.4 GB | the one everything is tuned on |
+| E1M2 | 2290 | 116 | **32,768** | 10.3 GB | 13 unhandled line specials, spectres, glow/fire lights |
+| E1M3 | 2169 | 132 | **32,768** | 10.4 GB | |
+| E1M4 | 2283 | 157 | **32,768** | 11.3 GB | |
+| E1M5 | 1215 | 140 | 16,384 | 4.5 GB | **plays**: a 150-tic scripted walk, floor and sector right every tic, a monster's hit |
+| E1M6 | 2818 | 227 | **32,768** | 16.0 GB | lost souls |
+| E1M7 | 4337 | 268 | **32,768** | 21.1 GB | over the card even at 160x100 |
+| E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |
+| E1M9 | 1935 | 143 | **32,768** | 10.4 GB | |
+
+- **Channels are the wall**: four families have one channel per wall or line: the walls' one-hot ids (`w#`, NW), the
+  columns' and sprites' 'taken' lists (`chk#` NL, `chks#`), the ray tokens' (`chkr#`, NW). E1M2: 4 x ~2,600 of
+  18,222 channels before reuse. Plan: (1) the 'taken' channels can be the same channel numbers as the wall ids (a
+  column's taken mark for wall j and wall j's id live on different tokens; never one head's keys or queries on both):
+  a compiler alias for inputs; saves ~NW, enough for E1M2-4 and E1M9. (2) E1M6-7 need the routed visible walls
+  (post-release item 9: a fixed number of wall slots per frame, filled from a visibility table): every NW-sized
+  family becomes slot-sized, and render work stops growing with the map.
+- **Gameplay not there yet** (per map in `exp/map_probe.py`'s survey): line specials: teleporters (39, 97, 125, 126),
+  more doors (31-34 D1 + keyed, 103, 105, 109, 114, 117), lifts and floors (19, 36, 38, 71, 102, 120, 123), stairs (7),
+  crushers (6, 77), scrolling walls (48), switches (61, 63, 133, 138), exit W1 (52); sector lights 8 (glow) and 17
+  (fire flicker), 2/3 strobes (built, untested); monsters: spectres (58: the demon, drawn fuzzy), lost souls (3006),
+  barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
+- Every unknown special is ignored (the level plays, that line does nothing). Player 1's start comes from the map.
+
 ## Plan (agreed 2026-11-05; reordered by the measurements above)
 In order; each with the usual per-tic tests and a full-res graph_prof before and after.
 - **Done: blockmap pairs for the monsters' moves** (`bmap`, `monster_stage`): one token per (monster, slot) reads
