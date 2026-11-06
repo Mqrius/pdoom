@@ -2279,6 +2279,27 @@ def row_v(bar):
     return v + 0.1 * dv
 
 
+_sightl = {}
+def sight_lines():
+    """The lines that can ever block a monster's sight (the monsters' line copies hold only these): Doom's
+    P_CrossSubsector skips a two-sided line whose sides' floors and ceilings are equal, so a line can only block if it
+    is one-sided, its sides' heights differ, or a sector on either side can move (tagged by a special, or a manual
+    door's back). Things (the sprite tokens after the lines) never block sight. E1M2: 1,990 of 2,640 wall tokens."""
+    if 'v' not in _sightl:
+        S_, D_, LD = mp['S'], mp['D'], ml.LD; mov = set()
+        for L in LD:
+            if int(L[3]) == 0: continue
+            if int(L[4]): mov |= {i for i, s_ in enumerate(S_) if s_['tag'] == int(L[4])}
+            elif L[6] != -1: mov.add(D_[L[6]]['sec'])
+        keep = []
+        for j, L in enumerate(LD):
+            if L[6] == -1: keep.append(j); continue
+            a, b = D_[L[5]]['sec'], D_[L[6]]['sec']
+            if S_[a]['f'] != S_[b]['f'] or S_[a]['c'] != S_[b]['c'] or a in mov or b in mov: keep.append(j)
+        _sightl['v'] = np.array(keep, dtype=np.int64)
+    return _sightl['v']
+
+
 def nwalls(tex):
     return NL + (len(tex_data()[3]) if tex else 0)
 
@@ -2300,7 +2321,7 @@ def layout(c):
     o['n'] = o['pix'] + HT * W
     if 'qcs' in c.inputs:                                     # movement: queries, line copies, queries, final token
         o['qa'] = o['n']; o['copies'] = o['qa'] + ct.NA; o['mcop'] = o['copies'] + NW
-        o['mpair'] = o['mcop'] + (NW * -(-nmovers('imp') // MSLOT) if 'mcp' in c.inputs else 0)
+        o['mpair'] = o['mcop'] + (len(sight_lines()) * -(-nmovers('imp') // MSLOT) if 'mcp' in c.inputs else 0)
         o['qb'] = o['mpair'] + (nmovers('imp') * bmap()['C'] if 'ispair' in c.inputs else 0); o['final'] = o['qb'] + ct.NB
         o['n'] = o['final'] + 1
         if 'isshot' in c.inputs:                              # the shot (after the pixels: it reads the crosshair's)
@@ -2768,11 +2789,12 @@ def embed(c, P, eye, ang, st=None, btn=(0, 0, 0), hud=HUD0):
         vals['lcopy'][cp] = 1.0; vals['rdhit'][cp] = 1.0
         if tex: put_sec(cp, secs, secs2)
         if 'mcp' in vals:                                     # the monsters' copies of the lines (monster_stage)
-            for g in range((lay['mpair'] - lay['mcop']) // NW):
-                mc = slice(lay['mcop'] + g * NW, lay['mcop'] + (g + 1) * NW)
+            SL_ = sight_lines(); NSL = len(SL_)                 # (only the lines that can ever block sight)
+            for g in range((lay['mpair'] - lay['mcop']) // NSL):
+                mc = slice(lay['mcop'] + g * NSL, lay['mcop'] + (g + 1) * NSL)
                 for k, val in _lines["v"].items():
-                    if k in vals: vals[k][mc] = val
-                vals['mcp'][mc] = 1.0; vals['mcg%d' % g][mc] = 1.0; put_sec(mc, secs, secs2)
+                    if k in vals: vals[k][mc] = val[SL_]
+                vals['mcp'][mc] = 1.0; vals['mcg%d' % g][mc] = 1.0; put_sec(mc, secs[SL_], secs2[SL_])
         if 'ispair' in vals:                                  # the monsters' blockmap pairs: (monster, slot) (monster_stage)
             C_ = bmap()['C']; NI_ = (lay['qb'] - lay['mpair']) // C_
             for m_ in range(NI_):
