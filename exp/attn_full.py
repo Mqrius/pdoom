@@ -1885,7 +1885,7 @@ def writable(c):
     edits (all FEED inputs) and sector edits (edit_demo: world state as tokens)."""
     I = c.inputs; out = []
     to = {'player': 'isply', 'movers': 'ismon', 'sectors': 'issec', 'pickups': 'ispick', 'switches': 'isswitch',
-          'swcopies': 'isswc', 'drops': 'isdrop'}
+          'swcopies': 'isswc', 'drops': 'isdrop', 'fxs': 'isfx'}
     for _, dst, mp_ in FEED:
         if to[dst] in I: out.append(([I[to[dst]]], sorted({I[i] for i in mp_ if i in I})))
     btn = [I[k] for k in list(ct.button_inputs(0, 0, 0)) + ['bfire', 'buse', 'bw1', 'bw2', 'bw3'] if k in I]

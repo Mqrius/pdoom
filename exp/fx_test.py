@@ -6,7 +6,7 @@ behind it and spawn puffs (P_SpawnPuff). Each tic the host copies back only the 
 - Effects: pellet 0's spawn record (debug outputs) and every effect sprite's last state go through a Python copy of
   fx_stage's rules (Doom's: puff A-D 4 tics, rising 1; blood C-B-A 8 tics, falling to its floor; the first think in
   the spawn tic); its next state against the network's. And where they appear: a puff within 6 units of some line,
-  blood within 40 of the imp.
+  blood within 40 of the imp (where it is now).
 Not vacuous: at least 3 puffs, 1 blood and 10 light toggles.   fx_test.py W H K [tics]   -> exp/fx_test.png"""
 import sys, numpy as np, torch
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
@@ -14,7 +14,7 @@ import attn_full as af, thinker as th, texdata as td
 from compiler import B as BALL
 from PIL import Image
 
-n = int(sys.argv[4]) if len(sys.argv) > 4 else 90
+n = int(sys.argv[4]) if len(sys.argv) > 4 else 160
 spr = af.tex_data()[3]; S = af.lv.m['S']
 i = next(j for j, o in enumerate(spr) if o.get('mon') == 3001)   # (the first imp, moved in front of the start)
 x0, y0 = -300.0, 256.0
@@ -35,6 +35,7 @@ eng = af.planned(c, x, [(list(range(lay['pix'], lay['pix'] + npix)), OC[:4]), (f
 W_ = af.world_data()['sec']; lit_ = np.nonzero(W_['llt'])[0]; RT = th.RNDTABLE
 sec0 = lay['sec']; fxd = [lay['fxd'] + k for k in range(td.NFX)]
 fxs = torch.nonzero(x[:, ch('isfx')] > 0.5).flatten().tolist()
+mrow = int(torch.nonzero(x[:, ch('ismon')] > 0.5).flatten()[sum('mon' in o for o in spr[:i])])   # the imp's token
 base = af.spr_base(); BP, BB = base[td.PUFF], base[td.BLOOD]
 A_, B_ = af.ml.A.astype(float), af.ml.B.astype(float)
 def line_dist(q):
@@ -61,7 +62,7 @@ for t in range(n):
     prnd = float(x[pl, ch('prnd')]); wis = float(x[pl, ch('wis')])
     lev0 = {s_: float(x[sec0 + s_, ch('slev')]) for s_ in lit_}; lc0 = {s_: float(x[sec0 + s_, ch('slc')]) for s_ in lit_}
     old = {k: tuple(float(x[r_, ch(f_)]) for f_ in ('ax', 'ay', 'fz', 'fvz', 'ffl', 'fxkd', 'fxfr', 'fxt')) for k, r_ in enumerate(fxs)}
-    fset = float(x[pl, ch('fxset')])
+    fset = float(x[pl, ch('fxset')]); imp = np.array([float(x[mrow, ch('ax')]), float(x[mrow, ch('ay')])]) * af.SC
     o = eng(x, OC); o = o * (BALL / o[:, :1])
     if t % 6 == 0: imgs.append(np.nan_to_num(o[lay['pix']:lay['pix'] + npix, 1:4].cpu().numpy()).reshape(af.HT, af.W, 3).clip(0, 1))
     O = lambda r_, k: float(o[r_, col[k]])
@@ -84,7 +85,7 @@ for t in range(n):
     if act:
         q = np.array([R['x'], R['y']]) * af.SC
         if R['b'] > 0.5:
-            n_blood += 1; dd = float(np.hypot(*(q - [x0, y0])))
+            n_blood += 1; dd = float(np.hypot(*(q - imp)))
             if dd > 40: bad += 1; print(f'tic {t}: blood {dd:.1f} from the imp', flush=True)
         else:
             n_puff += 1; dd = line_dist(q)

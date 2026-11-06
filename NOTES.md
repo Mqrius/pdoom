@@ -48,8 +48,17 @@ take their light from their spawn sector.
 **Playtest wishes (owner, 2026-11-06):** blood where a shot hits a monster (Doom's P_SpawnBlood) and puffs where it
 hits a wall (P_SpawnPuff), so hits are obvious. Fixed: random damage from gunners below a ledge (the old sight test
 let any opening overlapping the two eye heights through; and closed doors, gap 0, did not block).
-**First release (owner, 2026-11-06):** autoaim, flickering lights, puffs and blood, sound (event ids out, the host
-plays them), then wiring in Qwen (babyagi-inside keeps native Qwen in dims 0-2047 and its compiled state beside it).
+**First release (owner, 2026-11-06):** done: autoaim, flickering lights (1, 12; not 8 glow, 17 fire), puffs and
+blood, berserk's red haze. Left: sound (maybe pre-release: "adds so much ambiance"), other levels than E1M1 (what
+breaks?), level transitions, and Qwen integration (the owner: maybe the most important).
+**Playtest notes (owner, 2026-11-06), open:** a twitching sprite (the body on a pole, far ahead and right of the
+start: a snap note); ViZDoom missing geometry (snap note); vertical render glitches; fireballs may not fly
+diagonally down (unsure); 160x100 plays at ~30 fps, not the ~40 the frame time allows (the host's Python?); the
+owner doesn't know where the secrets are (not a bug). Fixed: falling through the floor by the lift's corner (a step
+crossing several lines at a vertex kept an arbitrary one's sector: now the one crossed furthest along the step;
+`sector_test`, 94 of 385 wrong before, 0 after).
+**Post-release (owner):** messages for pickups and secrets; the screen melt before the tally; a difficulty choice;
+exploding barrels; the FPS budget; the MoE-streaming ideas (item 9 below).
 
 ## Token layout (in sequence order; `af.layout(c)`)
 1. **Prefix (cached by the engine, never per frame):** period tokens (wraps), texture tokens (every texture at native
@@ -291,7 +300,7 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
   real Doom), `col_check.py snap.npz | x y deg` (wrong-wall columns vs the ray cast; DBGCOL=1: the column's list,
   runs, the matched run), `col_sweep.py W H K [poses]`, `hud_snap.py W H K state=value...`, `truth25.py`, `real.py`.
 - **Tests: `exp/suite.py W H K [tests]`** runs them all in one process on one shared plan (~4.5 minutes after a code
-  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
+  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `sight_test`, `fx_test` (lights, puffs, blood), `sector_test` (the player's sector at vertices), `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each

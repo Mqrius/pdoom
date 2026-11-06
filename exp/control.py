@@ -141,7 +141,12 @@ def control_stage(c):
         sA = ge(pmul(L['lay'] - Y, ddx) - pmul(L['lax'] - X, ddy))  # line ends on either side of the path
         sB = ge(pmul(L['lby'] - Y, ddx) - pmul(L['lbx'] - X, ddy))
         crossed = AND(OR(AND(bkP, 1.0 - bkQ), AND(bkQ, 1.0 - bkP)), OR(AND(sA, 1.0 - sB), AND(sB, 1.0 - sA)), L['lw'])
-        kX = c.sel(crossed, 2.0 + L['ltb'] * 1e-3)
+        # a step can cross several lines (through a vertex where sectors meet): the centre ends in the sector beyond
+        # the last one crossed, the one crossed furthest along the step: f = |sP| / (|sP| + |sQ|) (an arbitrary pick
+        # there once left the player in a neighbouring sector, falling to its floor)
+        aP_, aQ_ = c.relu(sP) + c.relu(-sP), c.relu(sQ) + c.relu(-sQ)
+        fX = c.mul(aP_, recip_(c, aP_ + aQ_ + 1e-4, 1e-4, 64.0))
+        kX = c.sel(crossed, 2.0 + 0.5 * c.clamp1(fX) + L['ltb'] * 1e-5)
         vX = [L['lff'] + c.sel(bkQ, L['lbf'] - L['lff']), L['lfc'] + c.sel(bkQ, L['lbc'] - L['lfc']), crossed]
         if SECT: vX.append(sid_of('qr') + c.sel(bkQ, sid_of('ql') - sid_of('qr')))   # the sector it crosses into
         return kF, vF, kX, vX

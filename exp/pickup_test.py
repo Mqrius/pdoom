@@ -76,6 +76,7 @@ def give(S, t):
     elif t == 2013: S['hp'] = min(S['hp'] + 100, 200)
     elif t == 2023:                                              # berserk: P_GivePower(pw_strength) -> P_GiveBody(100)
         if S['hp'] < 100: S['hp'] = 100
+        S['pstr'] = 1
     elif t == 2015:
         S['ap'] = min(S['ap'] + 1, 200)
         if not S['at']: S['at'] = 1
@@ -123,10 +124,10 @@ for t_, init in CASES:
     for k in ST: x[pl, ch(k)] = 0.0
     for k, v in dict(hp=100.0, am=50.0).items(): x[pl, ch(k)] = v
     for k, v in init.items(): x[pl, ch(k)] = float(v)
-    x[pl, ch('dcnt')] = 0.0; x[pl, ch('pf')] = 0.0
+    x[pl, ch('dcnt')] = 0.0; x[pl, ch('pf')] = 0.0; x[pl, ch('pstr')] = 0.0   # (no berserk from an earlier case)
     for k in ('ptr', 'ptg', 'ptb'): x[pl, ch(k)] = 0.0
     place(*start)
-    S = get(); took_ref = took = False; diffs = 0; gone_ref = set(); closest = 1e9; flash = 0
+    S = get(); S['pstr'] = 0; took_ref = took = False; diffs = 0; gone_ref = set(); closest = 1e9; flash = 0
     for tic in range(28):
         b = ct.button_inputs(1 if tic < 20 else 0, 0, 0)
         for k, v in b.items(): x[pl, ch(k)] = v
@@ -137,6 +138,7 @@ for t_, init in CASES:
         fb.apply(x, o_)
         # the reference: P_PlayerThink counts bonuscount down, then the move's touch (at the position it reached)
         S['bcnt'] = max(S['bcnt'] - 1, 0)
+        if S['pstr'] > 0: S['pstr'] = min(S['pstr'] + 1, 1023)              # (pw_strength counts up)
         for j2, r2, o2 in PK:                                     # every item (Doom: one at a time)
             f2 = S_[o2['sec']]['f']
             if (j2 not in gone_ref and abs(o2['x'] - PX) < 36 and abs(o2['y'] - PY) < 36 and -8 <= f2 - PZ <= 56
@@ -145,6 +147,8 @@ for t_, init in CASES:
         G = get(); took = took or float(x[row, ch('gone')]) > 0.5
         gnet = {j2 for j2, r2, _ in PK if float(x[r2, ch('gone')]) > 0.5}
         bc = S['bcnt']; pal = 9 + min((int(bc) + 7) >> 3, 3) if bc > 0 else 0
+        rc = max(0, 12 - (S['pstr'] >> 6)) if S['pstr'] > 0 else 0      # berserk's red outranks the gold
+        if rc > 0: pal = min((rc + 7) >> 3, 7) + 1
         fref = af.pal_rows()['f'][pal]; fgot = float(x[pl, ch('pf')]); flash = max(flash, fgot)
         ok = all(abs(G[k] - S[k]) < 1e-3 for k in ST) and took == took_ref and gnet == gone_ref and abs(fgot - fref) < 1e-3
         if not ok:
