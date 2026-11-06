@@ -149,6 +149,20 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
 7. Engine, still open: the 3 texture heads at 25-27 (bucketed-lookup miss, ~2.7 ms); the player broadcast read at
    layer 0 (91 values to 72k tokens, 0.9 ms: pixels need few of them); a peel step's scoring (~0.25 ms per peel).
 8. Later: per-sector visibility for the peels; Doom's low-detail mode; 16-bit where safe; the LLM aspect.
+9. **Post-release (owner, 2026-11-06):** the 35 FPS budget (above); exploding barrels; and three ideas from MoE
+   expert streaming (Strata, Project Maya: a router picks which experts a token needs, the engine streams them from
+   RAM/NVMe and caches hot ones in VRAM), where the 20 GB limit becomes RAM + VRAM and only speed counts:
+   - **Mode graphs:** the host already knows the game's mode from the fed-back state (playing, dead, intermission,
+     menu). Plan and capture a graph per mode, each without the others' units; keep them in RAM, swap on a mode
+     change. First measure what the rare paths cost per tic now (`group_ops.py`): the engine skips only what the
+     structure analysis proves zero, so death/intermission/tally work may run every tic.
+   - **Visible walls as routed tokens:** a fixed number of wall slots filled per frame from a per-sector visibility
+     table (host or a first stage), instead of every line of the map: render work then scales with what is in view,
+     not with the level (big maps). Monsters keep their own line work (blockmap pairs) and are unaffected.
+   - **Packed residual:** x is 8.3 GB at full res (127k tokens x 16,384 channels, dense) while most tokens use a few
+     hundred channels. Per token kind, store only the channels it can touch; heads and MLPs map channel ids per kind
+     (a head's queries, keys and values can come from different kinds). Several times less memory (room for a Qwen)
+     and a cheaper start (the ~5 ms of zeroing). Invasive in the fused kernels and the in-place start.
 
 ## Design: see-through runs (2026-11-05; built, commit 08d50bf)
 **Why not "column texture slices" as first written.** The idea was: a column reads each surface's texture column
