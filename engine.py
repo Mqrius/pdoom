@@ -844,13 +844,23 @@ class Engine:
     def _zero_written(s, x, B_=4096):
         w = s._written(x.device).nonzero(as_tuple=True)[0]
         for i in range(0, x.shape[0], B_): x[i:i + B_, w] = 0.0
+        kp = getattr(s, '_keep', None)                           # (input entries in written channels: put back)
+        if kp is not None and len(kp[0]): x[kp[0], kp[1]] = kp[2]
 
     def _inplace_ok(s, x, B_=4096):
-        """Can frames run in place in x: every channel a layer may write is 0 in x (so undoing a frame is zeroing it),
-        and none is one the host may write (s.writable)? (reason or None)"""
-        w = s._written(x.device); wi = w.nonzero(as_tuple=True)[0]
+        """Can frames run in place in x: undoing a frame is zeroing every channel a layer may write, then putting back
+        the few input entries that sit in such channels (s._keep: an aliased input, e.g. the walls' ids on channels
+        the ray tokens write: compiler.input alias), and no channel is one the host may write (s.writable)?
+        (reason or None)"""
+        w = s._written(x.device); wi = w.nonzero(as_tuple=True)[0]; kr, kc = [], []
         for i in range(0, x.shape[0], B_):
-            if bool((x[i:i + B_, wi] != 0).any()): return 'a channel some layer writes is non-zero in the input'
+            r_, c_ = (x[i:i + B_, wi] != 0).nonzero(as_tuple=True)
+            if len(r_): kr.append(r_ + i); kc.append(wi[c_])
+        if kr:
+            kr, kc = torch.cat(kr), torch.cat(kc)
+            if len(kr) > 1_000_000: return 'a channel some layer writes is non-zero in the input (too many entries to keep)'
+            s._keep = (kr, kc, x[kr, kc].clone())
+        else: s._keep = None
         for _, ch in (getattr(s, 'writable', None) or []):
             if bool(w[torch.as_tensor(ch, device=x.device, dtype=torch.long)].any()): return 'the host may write a channel some layer writes'
         return None

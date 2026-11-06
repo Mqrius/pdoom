@@ -371,7 +371,9 @@ def _compile_vis(tex=False, control=False):
             isray = I('isray'); rq = [I('rq%d' % r) for r in range(NR)]
             # their own 'taken' channels (NW of them): with the columns' (other tokens, the same channels) the compiler
             # orders every write to them, and the renderer's peels wait for the rays' (160x100: 74 -> 86 layers)
-            chkR = [I('chkr%d' % j) for j in range(NW)]
+            # (on the walls' id channels: a ray's 'taken' mark for wall j lives on the ray tokens, wall j's id on the
+            # walls; only the ray peels see both kinds. Saves NW channels: other levels have 2-4x the walls)
+            chkR = [I('chkr%d' % j, alias='w%d' % j) for j in range(NW)]
             ents = []
             for k in range(KR):
                 out = c.attend(rq + chkR, keyR, list(wone) + payR, isray * 50.0 - 25.0, beta=3e6 * np.sqrt(2.0),

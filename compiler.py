@@ -65,10 +65,17 @@ class Circuit:
         # next layer on (every head in a layer reads the residual from before the layer).
         s.MAXH = 16; s.att_at = {}; s.rd = {}           # rd: channel -> last layer whose MLP or attention reads it
 
-    def input(s, name, rng=None):
+    def input(s, name, rng=None, alias=None):
         """rng: what the host may put there, for ranges.py: (lo, hi), or a list of exact values ([0, 1] for a flag).
-        Each name once: a second call would make a new channel that the host never fills (it reads zeros)."""
+        Each name once: a second call would make a new channel that the host never fills (it reads zeros).
+        alias: another input's name: this one shares its channel (for values on other kinds of tokens than that
+        input's, where no head reads both kinds at once: the ray tokens' 'taken' marks on the walls' id channels).
+        The host's values for the two add up (embed)."""
         if name in s.inputs: raise ValueError(f'input {name!r} declared twice: keep the first one\'s expression')
+        if alias is not None:
+            s.inputs[name] = s.inputs[alias]
+            if rng is not None: s.declared[name] = rng
+            return E({s.inputs[alias]: 1.0})
         c = s.n; s.n += 1; s.level[c] = 0; s.inputs[name] = c; s.op[c] = ('input ' + name, '')
         if rng is not None: s.declared[name] = rng
         return E({c: 1.0})
@@ -329,8 +336,11 @@ class Circuit:
         n = next(np.size(v) for v in vals.values() if np.size(v) > 1) if any(np.size(v) > 1 for v in vals.values()) else 1
         x = torch.zeros(n, s.H)
         x[:, 0] = B; x[:, s.n:s.n + s.NBAL - 1] = B               # the ballast (and its extra channels)
+        done = set()
         for k, v in vals.items():
-            x[:, s.inputs[k]] = torch.as_tensor(v, dtype=torch.float32)
+            ch = s.inputs[k]; v = torch.as_tensor(v, dtype=torch.float32)
+            if ch in done: x[:, ch] += v                         # (an alias: the two names' values add up)
+            else: x[:, ch] = v; done.add(ch)
         return x
 
     # ------------------------------------------------------------------ zero-skipping forward
