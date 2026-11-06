@@ -247,6 +247,19 @@ collapse into one.
   itself 2.6 GB (was 8.6). The lab's voice survives 4 bits (`logs/qwen_lab_run3_q4.txt`). Trap met on the way: a
   check holding fp16 and its cache peaked at 16.4 GB and spilled into system memory (100 ms a token, 6.8 s prefills).
   Left: the ~1 ms a layer outside the matrices (small ops; fuse them), the small matrices' 160-180 GB/s (latency).
+- **Context as a story (2026-11-06, `use = "story1"`, the default; owner: "story style makes more sense"):** three
+  layers by rate of change. The level: sectors grouped into areas (`exp/areas.py`: joined across walkable openings
+  64+ wide; doors, lifts, secret spots apart; features: size, sky, liquid floor, light, what it holds), named once per
+  map by Qwen ("Area 59: the chainsaw yard"; cached `.cache/areas_<MAP>.json`, raw reply `logs/areas_<MAP>_raw.txt`).
+  The story so far: Qvetch's own notes on "the marine" (3 sentences, every 30 s with something new; from the game's
+  log of events and area changes, and a profile in words: kills, accuracy, deaths, secrets). Both in the cached part.
+  The scene each look (`exp/story.py` scene_words): the area (and whether it is a revisit), monsters with sight of
+  you and where (front / side / behind, distance in words), standing still, health and weapon, what just happened.
+  Lab: names fit, notes mostly factual (some confabulation: an invented death), 6 lines in 180 looks, using places
+  ("The vast hall... vast for one thing: the silence between blows."). In the game: scenes from the real state.
+  Traps met: Qwen copied the literal "id:" label (ask for "Area N: name"); two rooms got one name (deduped); F.conv1d
+  on ROCm goes to MIOpen, which compiles per new length: a long prompt hung 20 min, and it was also most of a token's
+  time (fp16 graph 39 -> 18.4 ms a token, a 200-token prefill 292 -> 99 ms once replaced by shifted multiply-adds).
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.

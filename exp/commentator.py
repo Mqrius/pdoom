@@ -43,12 +43,13 @@ class Facts:
         s.kind = kinds[:len(mrows)]
         s.real = [k != th.BALL for k in s.kind]
         s.name = lambda k: names.get(str(k), 'monster')
-        s.pk = [k for k in ('hp', 'ap', 'am', 'sh', 'wpn', 'wsg', 'wcs', 'kb', 'ky', 'kr', 'pstr', 'kcnt', 'scnt') if k in c.inputs]
+        s.pk = [k for k in ('hp', 'ap', 'am', 'sh', 'wpn', 'wsg', 'wcs', 'kb', 'ky', 'kr', 'pstr', 'kcnt', 'scnt', 'psid', 'ca', 'sa') if k in c.inputs]
+        s.tracker = None                                     # (story style: story.Tracker, set once the areas are named)
         s.pidx = torch.tensor([c.inputs[k] for k in s.pk], device=x.device)
         s.mk = [k for k in ('mhp', 'msee', 'ax', 'ay') if k in c.inputs]
         s.midx = torch.tensor([c.inputs[k] for k in s.mk], device=x.device)
         s.nsec = sum(1 for S in af.mp['S'] if S.get('special', 0) == 9)
-        s.prev = None; s.mprev = None; s.tic = 0; s.events = deque(maxlen=8); s.ver = 0
+        s.prev = None; s.mprev = None; s.tic = 0; s.events = deque(maxlen=8); s.ver = 0; s._nev = 0
 
     def _event(s, kind, text, merge=None):
         t = time.time()                                      # (wall time: the ages Qwen is told are its own seconds)
@@ -90,6 +91,24 @@ class Facts:
         s.prev, s.mprev = p, M
         s.p, s.M = p, M
         s.c_px = float(x[s.pl, s.c.inputs['px']]) * af.SC; s.c_py = float(x[s.pl, s.c.inputs['py']]) * af.SC
+        if s.tracker is not None:
+            mons = [(s.name(s.kind[j]), M['ax'][j] * af.SC, M['ay'][j] * af.SC) for j in range(len(s.kind))
+                    if s.real[j] and 'mhp' in M and M['mhp'][j] > 0 and 'msee' in M and M['msee'][j] > 0.5]
+            nev = [e[3] for e in list(s.events)[s._nev:]] if len(s.events) >= s._nev else [e[3] for e in s.events]
+            s.tracker.update(p, (s.c_px, s.c_py), float(np.arctan2(p.get('sa', 0.0), p.get('ca', 1.0))), mons, sounds, nev)
+        s._nev = len(s.events)
+
+    def scene(s, new, old):
+        """story style: the scene's words (story.Tracker), from the latest state."""
+        p = s.p; w = WEAPON[int(round(p.get('wpn', 1)))]
+        ammo = '' if w in ('fist', 'chainsaw') else f"{int(p.get('am', 0))} bullets" if w == 'pistol' else f"{int(p.get('sh', 0))} shells"
+        keys = [c_ for k_, c_ in (('kb', 'blue'), ('ky', 'yellow'), ('kr', 'red')) if p.get(k_, 0) > 0.5]
+        return s.tracker.scene(p, 'the ' + w, ammo, keys, new, old)
+
+    def profile(s):
+        import story as sty
+        tr = s.tracker; p = s.p
+        return sty.profile_words(tr.shots, tr.hits, int(p.get('kcnt', 0)), sum(s.real), tr.deaths, int(p.get('scnt', 0)), s.nsec, time.time() - tr.t0)
 
     def dashboard(s):
         """-> (the state as text, the recent events [(wall time, text, game time)], the game time)."""
@@ -136,9 +155,10 @@ def user_text(state, events, said, owner, now, last_look):
     return t + ''.join(f'\nThe player says to you now: "{o}"' for o in owner)
 
 
-def chat_texts(tok, cfg, user):
-    """chat style: the chat template, cut where the user's message starts (the system prompt is the cached part)."""
-    prompt = cfg['prompt'].replace('{name}', cfg.get('name', 'Qwen'))
+def chat_texts(tok, cfg, user, extra=''):
+    """chat style: the chat template, cut where the user's message starts (the system prompt, its example turns and
+    extra text after it, e.g. story style's level and story so far: the cached part)."""
+    prompt = cfg['prompt'].replace('{name}', cfg.get('name', 'Qwen')) + (('\n\n' + extra) if extra else '')
     shots = [m for sh in cfg.get('shots', []) for m in (dict(role='user', content=sh['user']), dict(role='assistant', content=sh['reply']))]
     full = tok.apply_chat_template([dict(role='system', content=prompt)] + shots + [dict(role='user', content=user)],
                                    add_generation_prompt=True, enable_thinking=False, tokenize=False)
@@ -202,13 +222,31 @@ class Brain:
         """The cached part (kept while unchanged) and then this look's tokens -> the last logits (fp32)."""
         if s.engine == 'hf':
             if cached != s.ptext:
-                s.pcache = s.model(torch.tensor([s.enc(cached)], device='cuda'), use_cache=True).past_key_values; s.ptext = cached
-            s._cache = copy.deepcopy(s.pcache)
+                s.pcache = s.model(torch.tensor([s.enc(cached)], device='cuda'), use_cache=True).past_key_values if cached else None
+                s.ptext = cached
+            s._cache = copy.deepcopy(s.pcache) if s.pcache is not None else None
             out = s.model(torch.tensor([fids], device='cuda'), past_key_values=s._cache, use_cache=True)
             s._cache = out.past_key_values; return out.logits[0, -1].float()
         if cached != s.ptext:
             s.fq.reset(); s.fq.prefill(s.enc(cached)); s.pcache = s.fq.snapshot(); s.ptext = cached
         s.fq.restore(s.pcache); return s.fq.prefill(fids).float()
+
+    @torch.inference_mode()
+    def write(s, msgs, max_tokens=120, temperature=0.7):
+        """Plain generation (naming areas, writing the story so far): the chat messages -> the reply's text. The cached
+        prompt is dropped (the next look builds it again)."""
+        ids = s.tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False, tokenize=True,
+                                        return_dict=True)['input_ids']
+        s.ptext = None
+        if s.engine == 'hf': lg = s._begin('', list(ids))
+        else: s.fq.reset(); lg = s.fq.prefill(list(ids)).float()
+        out = []
+        for _ in range(max_tokens):
+            tk = s._sample(lg, temperature)
+            if tk in s.end_ids: break
+            out.append(tk); lg = s._feed([tk])
+        s.ptext = None
+        return s.tok.decode(out, skip_special_tokens=True).strip()
 
     def _feed(s, ids):
         """More tokens after the last -> the last one's logits (fp32)."""
@@ -275,20 +313,26 @@ class Brain:
             toks.append(tk)
         t2 = time.perf_counter()
         if line is None: line = s.tok.decode(toks, skip_special_tokens=True)
-        line = line.strip()
+        import re
+        line = re.sub(r'\*[^*]*\*', '', line).strip()           # (stage directions: "*shakes head*")
         if not line or (old and ngrams(line, NG) & old): return drop()
         if on_tok and len(line) > len(shown.strip()): on_tok(line[len(shown.strip()):])
         return line, st(len(toks), 1000 * (t2 - t1) / len(toks))
 
 
 class Commentator:
-    def __init__(s, cfg_path, on_text, logpath, log=print, cfg=None, brain=None):
+    def __init__(s, cfg_path, on_text, logpath, log=print, cfg=None, brain=None, on_ready=None):
         """brain given (qwen_lab.py): no thread, the caller runs step(); cfg: knobs instead of the file's."""
         s.path, s.on_text, s.logf, s.plog = cfg_path, on_text, open(logpath, 'a', encoding='utf-8', buffering=1), log
+        s.on_ready = on_ready
         s.mt = cfg_mtime(cfg_path); s.cfg = cfg or load_cfg(cfg_path); s.bias_adj = 0.0
         s.dash, s.events, s.gt, s.ver, s.owner = None, [], 0.0, 0, []
         s.lock = threading.Lock(); s.said = deque(maxlen=s.cfg.get('history', 6)); s.doc = DocLog(s.cfg.get('doc_lines', 40))
         s.last_line = time.time(); s.prev_look = time.time(); s.ready = False; s.running = True; s.stats = []
+        # story style: the level brief, the story so far (Qvetch's own), where its log and numbers come from
+        s.brief, s.story, s.story_t, s.story_n = '', '', time.time(), 0
+        s.story_src = None                      # () -> (log lines, profile words); the game's Tracker, or the lab
+        s.scene_src = None                      # (new event texts, old ones) -> the scene's words
         if brain is not None: s.brain = brain; s.ready = True; return
         s.thread = threading.Thread(target=s._run, daemon=True); s.thread.start()
 
@@ -325,7 +369,18 @@ class Commentator:
     def step(s, state, events, gt, owner, now):
         """One look (also run by qwen_lab.py without the game): -> the line or None."""
         C = s.cfg; doc = C.get('style', 'chat') == 'doc'; name = C.get('name', 'Qwen')
-        if doc:
+        if C.get('style') == 'story' and s.scene_src is not None:
+            s.maybe_story(now)
+            news = any(e[0] > s.prev_look for e in events)
+            new = [e[1] for e in events if e[0] > s.prev_look]
+            old = [e[1] for e in events if e[0] <= s.prev_look and now - e[0] < 12.0][-3:]
+            u = s.scene_src(new, old)
+            if s.said: u += '\nYou said lately (oldest first): ' + '; '.join(
+                (f'the player said "{a}"' if who == 'you' else f'"{a}"') + f' ({int(now - t_)}s ago)' for t_, who, a in s.said)
+            u += ''.join(f'\nThe player says to you now: "{o}"' for o in owner)
+            extra = s.brief + ('\n\nYour notes on the marine so far: ' + s.story if s.story else '')
+            cached, fresh = chat_texts(s.brain.tok, C, u, extra)
+        elif doc:
             news = s.doc.add_game(state.replace('\n', ' '), events, gt, C.get('status_every', 8.0))
             if not news and not owner: return None
             for o in owner: s.doc.lines.append(f'PLAYER: {o}')
@@ -345,11 +400,30 @@ class Commentator:
         s.said.append((now, 'me', line)); s.last_line = now
         return line
 
+    def maybe_story(s, now, force=False):
+        """Every story_every seconds (if something happened since), Qvetch rewrites its story so far."""
+        if s.story_src is None or not s.brief: return
+        lines, prof = s.story_src()
+        if not force and (now - s.story_t < s.cfg.get('story_every', 30.0) or len(lines) == s.story_n): return
+        import story as sty
+        t0 = time.time()
+        txt = s.brain.write(sty.story_messages(s.cfg, s.brief, s.story, lines, prof), max_tokens=120, temperature=0.5)
+        txt = txt.replace(s.cfg.get('pass_token', '@'), '').strip()
+        e = sentence_end(txt + ' X', 3)                       # (three sentences at most; a cut-off one is dropped)
+        if e is None:
+            ends = [i + 1 for i, ch in enumerate(txt) if ch in '.!?']; e = ends[-1] if ends else len(txt)
+        s.story = txt[:e].strip()
+        s.story_t, s.story_n = now, len(lines)
+        s._w(f'STORY ({time.time() - t0:.1f} s): {s.story}'); s.on_text('info', 'story: ' + s.story)
+
     def _run(s):
         try:
             s.brain = Brain(s.cfg, s.plog)
         except Exception as e:
             s.plog(f'qwen: could not load ({type(e).__name__}: {e})'); s.on_text('info', f'Qwen failed to load: {e}'); return
+        if s.cfg.get('style') == 'story' and s.on_ready is not None:
+            try: s.on_ready(s)                   # (the game's: name the areas, set the brief and the sources)
+            except Exception as e: s.plog(f'story: setup failed ({type(e).__name__}: {e})')
         s.ready = True; s.on_text('info', f"{s.cfg.get('name', 'Qwen')} is watching.")
         stream = torch.cuda.Stream(); seen, last = -1, 0.0
         with torch.cuda.stream(stream):

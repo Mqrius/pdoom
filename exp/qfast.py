@@ -83,8 +83,12 @@ class FastQwen:
         qkv = D.in_proj_qkv(x)                                   # (T, cdim)
         zz = D.in_proj_z(x).view(T, s.nvh, s.dv); b = D.in_proj_b(x); a = D.in_proj_a(x)
         seq = torch.cat([s.conv[i], qkv.transpose(0, 1)], 1)     # (cdim, K - 1 + T): a causal depthwise conv, SiLU
-        w = D.conv1d.weight                                      # (cdim, 1, K)
-        y = F.silu(F.conv1d(seq[None], w, groups=s.cdim)[0])     # (cdim, T)
+        w = D.conv1d.weight[:, 0]                                # (cdim, K)
+        # (K shifted multiply-adds, not F.conv1d: on ROCm that goes to MIOpen, which compiles and tunes a kernel for
+        # every new length; a long prompt hung there for 20 minutes, 2026-11-06)
+        y = seq[:, 0:T] * w[:, 0:1]
+        for j in range(1, s.K): y = y + seq[:, j:j + T] * w[:, j:j + 1]
+        y = F.silu(y)                                            # (cdim, T)
         s.conv[i].copy_(seq[:, -(s.K - 1):])
         y = y.transpose(0, 1)
         q, k, v = torch.split(y, [s.kd, s.kd, s.vd], -1)

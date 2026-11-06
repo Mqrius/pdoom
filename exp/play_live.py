@@ -142,7 +142,14 @@ if QWEN:                                                    # Qwen, in its own t
         elif kind in ('you', 'info'): print(f'[{"you" if kind == "you" else "qwen"}] {t}', flush=True)
     facts = cm.Facts(c, x, pl, mrows, cm.load_cfg(QCFG).get('names', {}))
     qlog = (rec.logpath.replace('play_', 'qwen_') if rec is not None else os.path.join('logs', time.strftime('qwen_%Y%m%d_%H%M%S.log')))
-    com = cm.Commentator(QCFG, on_text, qlog, log=log)
+    def story_ready(com_):                                  # (story style, once Qwen is loaded: the level in words)
+        import areas as ar, story as sty
+        R = ar.areas(af.mp, af.ml, af.lv); names = sty.area_names(com_.brain, R['areas'], af.MAP, log)
+        facts.tracker = sty.Tracker(R['sector_area'], names)
+        com_.brief = sty.level_brief(R['areas'], names, af.MAP)
+        com_.story_src = lambda: (facts.tracker.log, facts.profile())
+        com_.scene_src = lambda new, old: facts.scene(new, old)
+    com = cm.Commentator(QCFG, on_text, qlog, log=log, on_ready=story_ready)
     def stdin_lines():                                      # (a line typed in the terminal goes to it too)
         try:
             for ln in sys.stdin:
