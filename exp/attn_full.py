@@ -1972,7 +1972,8 @@ def world_data():
     sp = np.array([L[3] for L in LD]); tag = np.array([float(L[4]) for L in LD])
     back = np.array([float(D_[L[6]]['sec']) if L[6] != -1 else -1.0 for L in LD])
     line = dict(luse=np.isin(sp, [1, 117, 62, 23, 26, 27, 28, 11, 51]) * 1.0, lexit=np.isin(sp, [11, 51]) * 1.0,
-                lwexit=np.isin(sp, [52, 124]) * 1.0, lsx=np.isin(sp, [51, 124]) * 1.0,   # (exits: walk-over 52, 124; secret 51, 124) ldr=np.isin(sp, [1, 117, 26, 27, 28]) * 1.0,
+                lwexit=np.isin(sp, [52, 124]) * 1.0, lsx=np.isin(sp, [51, 124]) * 1.0,   # (exits: walk-over 52, 124; secret 51, 124)
+                ldr=np.isin(sp, [1, 117, 26, 27, 28]) * 1.0,
                 lkb=(sp == 26) * 1.0, lky=(sp == 27) * 1.0, lkr=(sp == 28) * 1.0, lfast=(sp == 117) * 1.0,
                 lsw=(sp == 62) * 1.0, lfl=(sp == 23) * 1.0, lwalk=np.isin(sp, [2, 88, 52, 124]) * 1.0, lwl=(sp == 88) * 1.0,
                 lwd=(sp == 2) * 1.0, ltag=tag, lbid=np.maximum(back, 0.0))
