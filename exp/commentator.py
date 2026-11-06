@@ -16,8 +16,20 @@ af = th = None                                                # (the game's modu
 WEAPON = ['fist', 'pistol', 'shotgun', 'chainsaw']
 
 
+def prompts_path(path): return os.path.join(os.path.dirname(path), 'qwen_prompts.toml')
+
+
 def load_cfg(path):
-    with open(path, 'rb') as f: return tomllib.load(f)
+    """qwen.toml; its 'use' names a variant of qwen_prompts.toml (and that one's 'base'), under qwen.toml's own keys."""
+    with open(path, 'rb') as f: cfg = tomllib.load(f)
+    if cfg.get('use'):
+        with open(prompts_path(path), 'rb') as f: V = tomllib.load(f)
+        v = V[cfg['use']]; out = dict(V.get(v.get('base', ''), {})); out.update(v); out.update(cfg); return out
+    return cfg
+
+
+def cfg_mtime(path):
+    return max(os.path.getmtime(p) for p in (path, prompts_path(path)) if os.path.isfile(p))
 
 
 class Facts:
@@ -255,7 +267,7 @@ class Commentator:
     def __init__(s, cfg_path, on_text, logpath, log=print, cfg=None, brain=None):
         """brain given (qwen_lab.py): no thread, the caller runs step(); cfg: knobs instead of the file's."""
         s.path, s.on_text, s.logf, s.plog = cfg_path, on_text, open(logpath, 'a', encoding='utf-8', buffering=1), log
-        s.mt = os.path.getmtime(cfg_path); s.cfg = cfg or load_cfg(cfg_path); s.bias_adj = 0.0
+        s.mt = cfg_mtime(cfg_path); s.cfg = cfg or load_cfg(cfg_path); s.bias_adj = 0.0
         s.dash, s.events, s.gt, s.ver, s.owner = None, [], 0.0, 0, []
         s.lock = threading.Lock(); s.said = deque(maxlen=s.cfg.get('history', 6)); s.doc = DocLog(s.cfg.get('doc_lines', 40))
         s.last_line = time.time(); s.prev_look = time.time(); s.ready = False; s.running = True; s.stats = []
@@ -281,10 +293,10 @@ class Commentator:
     # ---- its own thread
     def _knobs(s):
         try:
-            mt = os.path.getmtime(s.path)
+            mt = cfg_mtime(s.path)
             if mt == s.mt: return
             s.mt = mt; old = s.cfg; s.cfg = load_cfg(s.path)
-        except (OSError, tomllib.TOMLDecodeError) as e:
+        except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
             s.on_text('info', f'qwen.toml: {e}'); return
         ch = {k: v for k, v in s.cfg.items() if old.get(k) != v}
         s._w(f'qwen.toml changed: {ch}')

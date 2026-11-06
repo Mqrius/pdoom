@@ -216,6 +216,19 @@ collapse into one.
   `exp/qwen_lab.py` runs prompt variants (`exp/qwen_prompts.toml`) over one scripted 3-minute session.
 - The pass token is a knob (owner: "@", which it never says otherwise); a line starting with it is a pass, a pass
   or a newline later in a line ends it unseen. The turn's end token works too but needs a huge bias.
+- Lab results (`logs/qwen_lab_run1.txt`, `run2.txt`; 180 looks of the scripted session):
+  rules-first prompt: 4 lines, answered the player with "..."; vibe + a preloaded conversation that is mostly @
+  (`chat_shape`): by far the most alive voice, but 81 rambling lines with verbatim repeats; the game's log as a
+  document (`doc_log`, Janus-style): tender and odd, but it copies its own lines into loops, and looks cost 0.5 s
+  (the whole log is prefilled); a commentary-track document: trivia-bot, loops. Round 2 with two output filters
+  (not rules): `sentences` (a line ends after one or two) and `repeat_words` (a line sharing four words in a row
+  with a recent line is dropped, already-shown words taken back): `chat_shape2` 13 lines, no repeats, every player
+  line answered in character -> the default (`use = "chat_shape2"` in qwen.toml). `doc_log2`: 8 lines, the most
+  unhinged ("The imp was my boyfriend."), slow. Lesson: a vibe plus a conversation shape, then filter the output;
+  repetition and length are fixed outside the prompt, not with more rules.
+- Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
+  floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
+  the player's last token); `exp/monster_lift_test.py`.
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the

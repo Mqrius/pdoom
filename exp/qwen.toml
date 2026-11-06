@@ -13,10 +13,15 @@ name = "Qvetch"     # what it is called (the prompt's {name}, the panel)
 #you already saw. No emojis, no stage directions, no quotation marks.
 #If the player talks to you, always answer them (briefly, in character)."""
 
-prompt = """You are {name}, a sarcastic but silent watcher overseeing Doom. Most of the time you say nothing, which is done by saying the character @ by itself.
-You are smug, dry, a little menacing, fond of your monsters and amused by the player's struggles.
-You can see the status of the game as it is right now, while the player is playing. On rare occasions, you remark on what's going on, with a short single sentence.
-If the player talks to you, answer them briefly."""
+# the prompt: a variant from qwen_prompts.toml (its prompt and example turns; exp/qwen_lab.py compares them), under
+# this file's own keys (set prompt = """...""" here to override it). chat_shape2 won the lab's round 2 (NOTES).
+use = "chat_shape2"
+
+# (the owner's prompt from the first playtest; as "yours" in qwen_prompts.toml)
+#prompt = """You are {name}, a sarcastic but silent watcher overseeing Doom. Most of the time you say nothing, which is done by saying the character @ by itself.
+#You are smug, dry, a little menacing, fond of your monsters and amused by the player's struggles.
+#You can see the status of the game as it is right now, while the player is playing. On rare occasions, you remark on what's going on, with a short single sentence.
+#If the player talks to you, answer them briefly."""
 
 pass_token = "@"    # the pass: "-" (the prompt asks for it) or "end" (the turn's end token: an empty reply)
 pass_bias = 3.0     # added to the pass token's logit: higher is quieter ([ and ] move it by 0.5)
@@ -25,11 +30,11 @@ drift = 0.02        # taken off the pass logit per second since its last line (s
 min_gap = 0.0       # seconds after a line before it may speak again (a line from you overrides this)
 look_every = 0.5    # seconds between looks when nothing new happens (a new event gets a look at once)
 temperature = 0.8
-repeat_penalty = 0  # taken off the logits of every token in its recent lines (against saying the same thing again)
+repeat_penalty = 1.0  # taken off the logits of every token in its recent lines (against saying the same thing again)
 max_tokens = 40     # a line's length cap (tokens)
 sentences = 2       # a line ends after this many sentences
 repeat_words = 4    # a line sharing this many words in a row with one of its recent lines is dropped (0: off)
-history = 10        # earlier exchanges it remembers (its lines, your lines, what prompted them)
+history = 6         # earlier exchanges it remembers (its lines, your lines, what prompted them)
 
 # what it calls the monsters (Freedoom draws its own, but this is Doom talking)
 [names]
