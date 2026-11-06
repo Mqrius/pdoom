@@ -11,7 +11,7 @@ import attn_full as af
 from progress import log
 
 TESTS = ['pickup_test', 'exit_test', 'hazard_test', 'door_test', 'lift_test', 'ride_test', 'switch_test', 'drop_test',
-         'hitscan_test', 'sight_test', 'fx_test', 'sector_test', 'imp_phase', 'death_test', 'monster_test', 'weapon_test', 'shoot_test', 'armour_test', 'imp_test']
+         'hitscan_test', 'sight_test', 'fx_test', 'sector_test', 'sound_test', 'imp_phase', 'death_test', 'monster_test', 'weapon_test', 'shoot_test', 'armour_test', 'imp_test']
 W, H, K = sys.argv[1:4]; todo = sys.argv[4:] or TESTS
 c = af.compile_vis(tex=True, control=True); lay = af.layout(c); npix = af.HT * af.W
 P = np.array([-416., 256.]); x, _, _ = af.embed(c, P, af.lv.floor_under(*P) + 41, 0.0); x = x.cuda()

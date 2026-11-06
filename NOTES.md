@@ -150,6 +150,26 @@ Every freedoom E1 map compiles and embeds. At 160x100:
   barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
 - Every unknown special is ignored (the level plays, that line does nothing). Player 1's start comes from the map.
 
+## Qwen integration: options (draft for the owner, 2026-11-06)
+The shape every option shares (babyagi-inside's, adapted): one checkpoint, one forward pass. Qwen's own dimensions
+carry its text tokens; the game keeps its channels; the weights are block-diagonal where the two meet nothing. The
+engine skips zero work, so Qwen's dense layers cost only on its few text tokens (the game's 127k never run them),
+and the game never runs on text tokens. Memory: Qwen's weights (0.6B bf16 ~1.2 GB; 1.7B ~3.4 GB; 8-bit halves it)
+plus a few hundred text rows. Depth: Qwen's layers sit in our layer indices (we have 86 at 160x100, 74 at full
+res); text tokens come after the game's, so attention lets them read the game (causal order).
+The open question is the interface, i.e. what the text can know and do:
+1. **Narrator / Q&A** (simplest): compiled stages write *real Qwen token embeddings* into reserved text slots (e.g.
+   'health', the digits of 45, 'imp', 'left') each tic, the host appends a question; Qwen reads them as words. No
+   learned adapter: the circuit emits embedding rows of Qwen's own vocabulary. Qwen generates text tokens (one
+   forward pass per token, but only the text rows: the game rows are cached like a prompt).
+2. **Dungeon master** (Qwen edits the game): its generated tokens are read by the host (or by compiled readers on
+   the next tic) as game edits: spawn an imp at a place, open a door, change a light. The sector tokens and the
+   movers are already host-editable state (edit_demo.py), so this is mostly a vocabulary of commands.
+3. **Player** (Qwen plays): its tokens become button inputs; slow (a few tokens a tic) and the least tweetable
+   unless it plays well.
+Questions for the owner: which role (1 and 2 combine well: it sees and acts); which model (a small dense Qwen, 8-bit
+if memory is tight); whether the text runs every tic or every N tics (a narrator needs ~1 token per few tics).
+
 ## Plan (agreed 2026-11-05; reordered by the measurements above)
 In order; each with the usual per-tic tests and a full-res graph_prof before and after.
 - **Done: blockmap pairs for the monsters' moves** (`bmap`, `monster_stage`): one token per (monster, slot) reads
