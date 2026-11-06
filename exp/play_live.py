@@ -149,6 +149,9 @@ if QWEN:                                                    # Qwen, in its own t
         except (OSError, ValueError): pass
     threading.Thread(target=stdin_lines, daemon=True).start()
     pfont = pygame.font.SysFont('consolas', 15); typing = None
+    class _NoKeys:                                          # (any key, by keycode: not pressed)
+        def __getitem__(s, i): return False
+    NOKEYS = _NoKeys()
     panel_lines = ['']                                      # the panel's text: a pass is a line break (runs: one)
 
     def panel_feed():
@@ -207,7 +210,7 @@ while running:
     if paused:                                                 # back: from the centre, so the mouse does not jump the view
         paused = False; pygame.mouse.set_pos(centre); pygame.event.clear(); t_last = time.time(); continue
     k = pygame.key.get_pressed()
-    if com is not None and typing is not None: k = [False] * len(k)   # (typing: no keys for the game)
+    if com is not None and typing is not None: k = NOKEYS               # (typing: no keys for the game)
     fwd = int(k[pygame.K_w] or k[pygame.K_UP]) - int(k[pygame.K_s] or k[pygame.K_DOWN])
     side = int(k[pygame.K_d]) - int(k[pygame.K_a])
     turn = int(k[pygame.K_LEFT]) - int(k[pygame.K_RIGHT])
