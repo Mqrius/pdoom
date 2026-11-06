@@ -2,7 +2,7 @@
 # Hotkeys in the game: [ quieter, ] chattier (they move pass_bias), Enter: talk to it (Enter sends, Esc cancels).
 
 model = "Qwen/Qwen3.5-4B"
-engine = "q4"       # q4: 4-bit weights, our kernel, a GPU graph a token (2.9 GB, ~18 ms a token alone); fp16: the
+engine = "q8"       # q8: 8-bit (4.3 GB; as coherent as fp16 in plain chats, owner 2026-11-07); q4: 4-bit weights, our kernel, a GPU graph a token (2.9 GB, ~18 ms a token alone); fp16: the
                     # same decoder in fp16 (8.5 GB); hf: transformers as it is (8.5 GB, ~46 ms). (Read at load only.)
 name = "Qvetch"     # what it is called (the prompt's {name}, the panel)
 

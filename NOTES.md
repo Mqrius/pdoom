@@ -268,6 +268,13 @@ collapse into one.
   So the game was starving it (a pass-or-one-line job, no real turns, its own lines only quoted), and 4-bit RTN also
   hurts. Options: better weights (8-bit, or 4-bit with smaller groups / sensitive layers kept), real dialogue turns
   when the player talks.
+- **Thinking mode and 8-bit (2026-11-07):** with thinking on (`Brain.write(think=N)`), 4-bit adds right and keeps the
+  thread, but it thinks to the 800-token cap nearly every reply: 9-18 s (fp16 11-41 s); only for background work.
+  8-bit (`engine = "q8"`, the default now; `q4.py` Q8Linear: symmetric int8, groups of 64, our kernel): weight error
+  16x below 4-bit; the layer matrices as fast as 4-bit (latency-bound), the output matrix 0.92 vs 0.53 ms; 4.34 GB.
+  Plain chats without thinking: 55 right, recall right ("Tom, Doom"; "you died to an imp for the third time").
+  Beside the game (600 frames): frames 30-31 ms (as with 4-bit; 36-38 while it writes its notes), a token 52 ms
+  speaking, ~15 GB together.
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.

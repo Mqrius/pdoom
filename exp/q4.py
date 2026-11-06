@@ -144,18 +144,142 @@ class Q4Embedding(nn.Module):
         return e.to(s.q.dt).view(*sh, s.q.k)
 
 
+# ---- 8 bits (owner, 2026-11-07: 4-bit round-to-nearest slipped on arithmetic and recall in plain chats): symmetric
+# int8 in groups of G = 64, w = q * scale, q in -127..127, one fp16 scale a group; twice 4-bit's bytes.
+SRC8 = r'''
+typedef _Float16 h16;
+typedef unsigned int u32;
+#define RW 4
+// y[r] = sum_k x[k] * q[r,k] * s[r,k/G]: a wave per RW rows, a lane 32 weights (two 16-byte loads a row) a step
+extern "C" __global__ void q8gemv(const uint4* __restrict__ W, const h16* __restrict__ S, const h16* __restrict__ X,
+                                  h16* __restrict__ Y, int n, int k) {
+    const int lane = threadIdx.x & 31, row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RW;
+    if (row0 >= n) return;
+    const int nc = k >> 5, ng = k >> 6, nu = k >> 4;       // 32-weight chunks, groups, 16-byte words per row
+    float acc[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) acc[r] = 0.f;
+    for (int c = lane; c < nc; c += 32) {
+        float x[32];
+        const uint4* xv = (const uint4*)(X + (c << 5));
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint4 u = xv[t]; u32 w4[4] = {u.x, u.y, u.z, u.w};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                x[t * 8 + e * 2] = (float)__builtin_bit_cast(h16, (unsigned short)(w4[e] & 0xffffu));
+                x[t * 8 + e * 2 + 1] = (float)__builtin_bit_cast(h16, (unsigned short)(w4[e] >> 16));
+            }
+        }
+        const int g = c >> 1;
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = row0 + r;
+            if (row < n) {
+                const uint4* wr = W + (size_t)row * nu + 2 * c;
+                uint4 a = wr[0], b = wr[1]; u32 q8[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                float dq = 0.f;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) dq += x[t * 4 + e] * (float)(signed char)((q8[t] >> (8 * e)) & 255u);
+                }
+                acc[r] += dq * (float)S[(size_t)row * ng + g];
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        float a = acc[r];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0 && row0 + r < n) Y[row0 + r] = (h16)a;
+    }
+}
+// the fp16 weights back, for a prefill's matmul: a thread a 16-byte word (16 weights; a group is 4 words)
+extern "C" __global__ void q8deq(const uint4* __restrict__ W, const h16* __restrict__ S, h16* __restrict__ O, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    uint4 v = W[i]; u32 q[4] = {v.x, v.y, v.z, v.w}; float sc = (float)S[i >> 2];
+    h16* o = O + (size_t)i * 16;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) o[t * 4 + e] = (h16)((float)(signed char)((q[t] >> (8 * e)) & 255u) * sc);
+    }
+}
+'''
+
+
+def kernel8(name):
+    if name not in _K: _K[name] = hipk.Kernel(SRC8, name)
+    return _K[name]
+
+
+def pack8(W, dev='cuda', rows=8192):
+    """W (n, k) -> on dev: (int8 (n, k), scale (n, k / G) fp16), in blocks of rows."""
+    if W.shape[0] > rows:
+        parts = [pack8(W[i:i + rows], dev, rows) for i in range(0, W.shape[0], rows)]
+        return tuple(torch.cat([p_[j] for p_ in parts]) for j in range(2))
+    W = W.to(dev); n, k = W.shape; assert k % G == 0
+    Wg = W.float().view(n, k // G, G); sc = (Wg.abs().amax(-1) / 127.0).clamp(min=1e-10)
+    q = (Wg / sc[..., None]).round().clamp(-127, 127).to(torch.int8).view(n, k)
+    return q.contiguous(), sc.half()
+
+
+def unpack8(P, sc, rows=None):
+    if rows is not None: P, sc = P[rows], sc[rows]
+    n, k = P.shape
+    return (P.view(n, k // G, G).half() * sc[..., None]).view(n, k)
+
+
+class Q8Linear(Q4Linear):
+    def __init__(s, lin, scratch):
+        nn.Module.__init__(s)
+        W = lin.weight.data; s.n, s.k = W.shape; s.dt = torch.float16
+        P, sc = pack8(W)
+        s.register_buffer('P', P); s.register_buffer('sc', sc); s.lo = None
+        s.bias = None if lin.bias is None else nn.Parameter(lin.bias.data.cuda().half())
+        s.scratch = scratch
+
+    def weight16(s):
+        buf = s.scratch.get('w')
+        if buf is None or buf.numel() < s.n * s.k:
+            buf = s.scratch['w'] = torch.empty(s.n * s.k, device=s.P.device, dtype=torch.float16)
+        w = buf[:s.n * s.k].view(s.n, s.k); tot = s.n * s.k // 16
+        kernel8('q8deq')(((tot + 255) // 256, 1, 1), (256, 1, 1), s.P, s.sc, w, tot); return w
+
+    def forward(s, x):
+        sh = x.shape; x2 = x.reshape(-1, s.k)
+        if x2.shape[0] == 1:
+            xh = x2.half().contiguous(); y = torch.empty(1, s.n, device=x.device, dtype=torch.float16)
+            kernel8('q8gemv')(((s.n + 31) // 32, 1, 1), (256, 1, 1), s.P, s.sc, xh, y, s.n, s.k)
+        else:
+            y = torch.nn.functional.linear(x2.half(), s.weight16())
+        if s.bias is not None: y = y + s.bias
+        return y.to(x.dtype).view(*sh[:-1], s.n)
+
+
+class Q8Embedding(nn.Module):
+    def __init__(s, q8lin):
+        super().__init__(); s.q = q8lin
+
+    def forward(s, ids):
+        sh = ids.shape; e = unpack8(s.q.P, s.q.sc, ids.reshape(-1))
+        return e.to(s.q.dt).view(*sh, s.q.k)
+
+
 @torch.no_grad()
-def quantize_model(model, log=print):
-    """Every nn.Linear (but the vision tower's, if any) -> Q4Linear on the GPU; the tied input embedding reads the
-    output matrix's rows; the rest moves to the GPU. Load the model on the CPU first: the GPU never holds fp16
-    weights (beside the game, a full fp16 copy would pass the owner's 18 GB)."""
-    scratch = {}; n = 0
+def quantize_model(model, log=print, bits=4):
+    """Every nn.Linear (but the vision tower's, if any) -> Q4Linear (or Q8Linear) on the GPU; the tied input
+    embedding reads the output matrix's rows; the rest moves to the GPU. Load the model on the CPU first: the GPU
+    never holds fp16 weights (beside the game, a full fp16 copy would pass the owner's 18 GB)."""
+    scratch = {}; n = 0; QL, QE = (Q8Linear, Q8Embedding) if bits == 8 else (Q4Linear, Q4Embedding)
     tied = model.lm_head.weight is model.model.embed_tokens.weight
     for name, mod in list(model.named_modules()):
         for cn, ch in list(mod.named_children()):
             if isinstance(ch, nn.Linear) and 'visual' not in name:
-                setattr(mod, cn, Q4Linear(ch, scratch)); n += 1
-    if tied: model.model.embed_tokens = Q4Embedding(model.lm_head)
+                setattr(mod, cn, QL(ch, scratch)); n += 1
+    if tied: model.model.embed_tokens = QE(model.lm_head)
     model.cuda(); torch.cuda.empty_cache()                       # (the rest: norms, convs, gates; small)
-    log(f'q4: {n} matrices at 4 bits, {torch.cuda.memory_allocated() / 1e9:.2f} GB on the GPU now')
+    log(f'q{bits}: {n} matrices at {bits} bits, {torch.cuda.memory_allocated() / 1e9:.2f} GB on the GPU now')
     return model

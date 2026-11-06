@@ -205,9 +205,10 @@ class Brain:
         from transformers import AutoTokenizer, AutoModelForCausalLM
         t0 = time.time(); mid = cfg.get('model', 'Qwen/Qwen3.5-4B')
         s.tok = AutoTokenizer.from_pretrained(mid); s.engine = cfg.get('engine', 'q4')
-        if s.engine == 'q4':                                     # 4-bit, our kernel, one GPU graph a token (q4.py,
+        if s.engine in ('q4', 'q8'):                             # 4 or 8 bits, our kernel, one GPU graph a token (q4.py,
             import q4, qfast                                     # qfast.py): loaded on the CPU, quantized onto the GPU
-            s.model = q4.quantize_model(AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).eval(), log)
+            s.model = q4.quantize_model(AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).eval(), log,
+                                        bits=8 if s.engine == 'q8' else 4)
             s.fq = qfast.FastQwen(s.model)
         else:
             s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
