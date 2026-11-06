@@ -157,25 +157,50 @@ Every freedoom E1 map compiles and embeds. At 160x100:
   barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
 - Every unknown special is ignored (the level plays, that line does nothing). Player 1's start comes from the map.
 
-## Qwen integration: options (draft for the owner, 2026-11-06)
-The shape every option shares (babyagi-inside's, adapted): one checkpoint, one forward pass. Qwen's own dimensions
-carry its text tokens; the game keeps its channels; the weights are block-diagonal where the two meet nothing. The
-engine skips zero work, so Qwen's dense layers cost only on its few text tokens (the game's 127k never run them),
-and the game never runs on text tokens. Memory: Qwen's weights (0.6B bf16 ~1.2 GB; 1.7B ~3.4 GB; 8-bit halves it)
-plus a few hundred text rows. Depth: Qwen's layers sit in our layer indices (we have 86 at 160x100, 74 at full
-res); text tokens come after the game's, so attention lets them read the game (causal order).
-The open question is the interface, i.e. what the text can know and do:
-1. **Narrator / Q&A** (simplest): compiled stages write *real Qwen token embeddings* into reserved text slots (e.g.
-   'health', the digits of 45, 'imp', 'left') each tic, the host appends a question; Qwen reads them as words. No
-   learned adapter: the circuit emits embedding rows of Qwen's own vocabulary. Qwen generates text tokens (one
-   forward pass per token, but only the text rows: the game rows are cached like a prompt).
-2. **Dungeon master** (Qwen edits the game): its generated tokens are read by the host (or by compiled readers on
-   the next tic) as game edits: spawn an imp at a place, open a door, change a light. The sector tokens and the
-   movers are already host-editable state (edit_demo.py), so this is mostly a vocabulary of commands.
-3. **Player** (Qwen plays): its tokens become button inputs; slow (a few tokens a tic) and the least tweetable
-   unless it plays well.
-Questions for the owner: which role (1 and 2 combine well: it sees and acts); which model (a small dense Qwen, 8-bit
-if memory is tight); whether the text runs every tic or every N tics (a narrator needs ~1 token per few tics).
+## Qwen integration: the plan (agreed with the owner 2026-11-06: options 1 + 2)
+**What:** live commentary you can talk back to ("Doom itself backseat-driving your Doom"), plus a dungeon master that
+now and then edits the game. Not a player.
+**Model:** bigger and quantized beats small and 16-bit. At batch size 1 a token costs one read of the weights:
+0.6B 16-bit ~1.2 GB (~3-6 ms a token), 4B 4-bit ~2.2 GB (~5-8 ms), 8B 4-bit ~4.5 GB (~10-14 ms). One token a tic
+at 160x100 keeps ~25-30 fps. Memory: 160x100 fits either; at full res planning peaks ~16 GB, so 4B is the safe size.
+Context stays small (a few dozen words of game state plus the owner's lines).
+**Phases:**
+0. *Prototype beside the network* (one session): the real Qwen in play_live's process (fp16 first; measure tokens/s
+   on ROCm Windows), fed the game's facts (temporarily as host-formatted text); the owner types replies. Answers:
+   is it fun, how fast really. Also test 4-bit there (whatever runs on ROCm Windows; else our own GEMV kernel).
+1. *Words from the network*: the compiled stages write Qwen's own token embeddings into a few text-slot tokens each
+   tic (health, ammo, the nearest monster's kind, kills, this tic's events: the sound ids already say what happened),
+   by a table read of embedding rows (thinker-style tables: a vocabulary of numbers 0-200, monster and weapon names,
+   event words). Qwen reads the game as words; no trained adapter.
+2. *Qwen in the checkpoint*: its layers block-diagonal with ours (its dims on text tokens only; the engine skips the
+   zeros, so the game's tokens never run Qwen and Qwen's never run the game). Engine work: a dense (and 4-bit GEMV)
+   path for the text tokens, RoPE and Qwen's QK-norm on their heads, real RMSNorm on them (our tokens fake it with the
+   ballast). Placement: Qwen reads last tic's word slots (host feedback), so it adds no depth to the frame.
+3. *Talk back and the dungeon master*: the owner's typed words are appended as text tokens (prefilled over a frame or
+   two); Qwen's commands come from a small allowed vocabulary (constrained sampling: spawn, lights, open, ...), the host
+   turns them into state edits (the sector and mover tokens are already host-editable: edit_demo.py).
+**Open:** which Qwen (the family our checkpoint's architecture comes from; the owner mentions newer ones), 4-bit
+format and kernel, how often it speaks (every few tics, or on events).
+
+## What this session taught (2026-11-06)
+- **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
+  sequence, and the only way backwards is the host's copy-back (one tic). Autoaim needed its own ray tokens after
+  the walls; the teleport is found from last tic's step. Design new stages by where their tokens go first.
+- **Channels belong to tokens, not to the model.** Two inputs can share a channel when no head reads both kinds of
+  token (the rays' checklist on the walls' ids: 25% less frame memory). The same idea is the packed residual, and the
+  room for Qwen. But writes are ordered per channel by the compiler: two stages writing one channel serialize.
+- **Every fixed width is a level-size assumption:** 256 sector ids, 16-wide one-hots, 'a level has monsters', the
+  E1M1 special list. map_probe / map_frame walk / special_test found them in minutes without a playtest.
+- **A test that checks only its endpoint can pass while the rest breaks:** hitscan matched while the renderer read
+  ray values (shadowed names in the giant compile function: stages go in their own functions now), and a commented-out
+  door flag slipped through until door_test ran. Run the tests a change touches, the suite at a batch's end.
+- **The network as the source of every output stream:** pixels, sound ids, soon words. The host is an I/O device
+  (shows, plays, types in); the deciding token emits what happened. Qwen's commentary is the same pattern.
+- **Depth grows with features** (160x100: 74 -> 86 layers today); sequential choices become one-step forms
+  (the sound pick), and reads split so slow values don't hold up fast ones (the shot's hit vs its effects' point).
+- **Unexplained, watch for it:** reading a teleport line's values through the movement's crossing read came out 0
+  (the inputs were there; the same values read like the world stage's walk-over reads came through). An engine or
+  planner behaviour not understood yet; it may bite elsewhere.
 
 ## Plan (agreed 2026-11-05; reordered by the measurements above)
 In order; each with the usual per-tic tests and a full-res graph_prof before and after.
