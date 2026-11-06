@@ -135,7 +135,7 @@ Every freedoom E1 map compiles and embeds. At 160x100:
 | E1M7 | 4337 | 268 | **32,768** | 21.1 GB | over the card even at 160x100 |
 
 (2026-11-06, playtest: E1M2 runs at 142 ms a frame against E1M1's 29: not looked into yet. With Qwen beside it
-(+8.5 GB) E1M2-E1M4 are over the owner's 18 GB limit. Loading E1M2 crashed in capture: a host read of "can a key
+(+8.5 GB in fp16) E1M2-E1M4 were over the owner's 18 GB limit; with the 4-bit engine (+2.6 GB) they fit. Loading E1M2 crashed in capture: a host read of "can a key
 come after this query" inside graph recording, which E1M1's plan never needed; now kept from the warm-up.)
 | E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |
 | E1M9 | 1935 | 143 | **32,768** | 10.4 GB | |
@@ -226,6 +226,18 @@ collapse into one.
   line answered in character -> the default (`use = "chat_shape2"` in qwen.toml). `doc_log2`: 8 lines, the most
   unhinged ("The imp was my boyfriend."), slow. Lesson: a vibe plus a conversation shape, then filter the output;
   repetition and length are fixed outside the prompt, not with more rules.
+- **Made cheap (2026-11-06, `engine = "q4"`, the default):** the profile said "CPU-bound" (40.6 of 45.8 ms
+  issuing) but a GPU graph of our own decoder (`exp/qfast.py`: fixed-size state, the DeltaNet recurrence and the
+  attention's key buffers; matches transformers, 20/20 greedy picks) only gave 39 ms: the CPU was waiting on a full
+  queue. The real cost: rocBLAS's batch-1 matrix-vector runs at 180-300 GB/s on these shapes (the card: ~620;
+  `exp/gemv_bench.py`). So `exp/q4.py`: 4-bit weights (groups of 64, scale + offset, round-to-nearest) and our own
+  hiprtc kernel (a wave per 4 rows, 32 weights a lane a step; 660 GB/s on the output matrix), prefills dequantize
+  per matrix (a kernel, 0.1 ms) into a scratch buffer for torch's matmul; loaded on the CPU and quantized onto the
+  GPU (fp16 never on the GPU). Alone: 17.6 ms a token. Beside the game (700 frames, imp): the frame 31-35 ms (was
+  50-60; 29 alone), a token 33 ms (was 93), a look 133-201 ms (was 475), both together 13.4 GB (was 17.7); Qwen
+  itself 2.6 GB (was 8.6). The lab's voice survives 4 bits (`logs/qwen_lab_run3_q4.txt`). Trap met on the way: a
+  check holding fp16 and its cache peaked at 16.4 GB and spilled into system memory (100 ms a token, 6.8 s prefills).
+  Left: the ~1 ms a layer outside the matrices (small ops; fuse them), the small matrices' 160-180 GB/s (latency).
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.

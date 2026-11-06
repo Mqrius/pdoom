@@ -184,13 +184,38 @@ class Brain:
     def __init__(s, cfg, log=print):
         from transformers import AutoTokenizer, AutoModelForCausalLM
         t0 = time.time(); mid = cfg.get('model', 'Qwen/Qwen3.5-4B')
-        s.tok = AutoTokenizer.from_pretrained(mid)
-        s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
+        s.tok = AutoTokenizer.from_pretrained(mid); s.engine = cfg.get('engine', 'q4')
+        if s.engine == 'q4':                                     # 4-bit, our kernel, one GPU graph a token (q4.py,
+            import q4, qfast                                     # qfast.py): loaded on the CPU, quantized onto the GPU
+            s.model = q4.quantize_model(AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).eval(), log)
+            s.fq = qfast.FastQwen(s.model)
+        else:
+            s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
+            if s.engine == 'fp16': import qfast; s.fq = qfast.FastQwen(s.model)
         s.end_ids = sorted({s.tok.convert_tokens_to_ids(t) for t in ('<|im_end|>', '<|endoftext|>')} - {None})
         s.ptext = None; s.pcache = None
         log(f'qwen: {mid} loaded in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 1e9:.1f} GB on the GPU so far')
 
     def enc(s, t): return s.tok.encode(t, add_special_tokens=False)
+
+    def _begin(s, cached, fids):
+        """The cached part (kept while unchanged) and then this look's tokens -> the last logits (fp32)."""
+        if s.engine == 'hf':
+            if cached != s.ptext:
+                s.pcache = s.model(torch.tensor([s.enc(cached)], device='cuda'), use_cache=True).past_key_values; s.ptext = cached
+            s._cache = copy.deepcopy(s.pcache)
+            out = s.model(torch.tensor([fids], device='cuda'), past_key_values=s._cache, use_cache=True)
+            s._cache = out.past_key_values; return out.logits[0, -1].float()
+        if cached != s.ptext:
+            s.fq.reset(); s.fq.prefill(s.enc(cached)); s.pcache = s.fq.snapshot(); s.ptext = cached
+        s.fq.restore(s.pcache); return s.fq.prefill(fids).float()
+
+    def _feed(s, ids):
+        """More tokens after the last -> the last one's logits (fp32)."""
+        if s.engine == 'hf':
+            out = s.model(torch.tensor([ids], device='cuda'), past_key_values=s._cache, use_cache=True)
+            s._cache = out.past_key_values; return out.logits[0, -1].float()
+        return (s.fq.step(ids[0]) if len(ids) == 1 else s.fq.prefill(ids)).float()
 
     def _sample(s, lg, T):
         if T <= 0: return int(torch.argmax(lg))
@@ -203,12 +228,7 @@ class Brain:
         is the decision, the rest is fed. -> (line or None, stats: new tokens, look ms, log10 p(speaking) before the
         bias, line tokens, ms a token). avoid: its recent lines (their tokens lose cfg's repeat_penalty)."""
         t0 = time.perf_counter()
-        if cached != s.ptext:
-            ids = torch.tensor([s.enc(cached)], device='cuda')
-            s.pcache = s.model(ids, use_cache=True).past_key_values; s.ptext = cached
-        cache = copy.deepcopy(s.pcache); fids = s.enc(fresh)
-        out = s.model(torch.tensor([fids], device='cuda'), past_key_values=cache, use_cache=True); cache = out.past_key_values
-        lg = out.logits[0, -1].float(); lp = torch.log_softmax(lg, -1)
+        fids = s.enc(fresh); lg = s._begin(cached, fids); lp = torch.log_softmax(lg, -1)
         rp = cfg.get('repeat_penalty', 0.0); pt = cfg.get('pass_token', '@')
         av = sorted({t_ for a in avoid for t_ in s.enc(a)} - set(s.end_ids))
         T = cfg.get('temperature', 0.8)
@@ -225,8 +245,7 @@ class Brain:
             if answer: lg[:] = -1e9; lg[sp[0]] = 0.0
             tk = s._sample(lg, T); passed = tk != sp[0]
             if not passed:
-                out = s.model(torch.tensor([sp], device='cuda'), past_key_values=cache, use_cache=True)   # (its name, fed)
-                cache = out.past_key_values; lg = out.logits[0, -1].float()
+                lg = s._feed(sp)                                       # (its name, fed)
                 if av and rp: lg[av] -= rp
                 tk = s._sample(lg, T); toks = [tk]
         torch.cuda.current_stream().synchronize(); t1 = time.perf_counter()
@@ -249,8 +268,7 @@ class Brain:
             safe = txt[:-1] if txt.endswith('�') else txt
             if on_tok and len(safe) > len(shown) and safe.strip(): on_tok(safe[len(shown):].lstrip() if not shown else safe[len(shown):]); shown = safe
             if tk in s.end_ids: break
-            out = s.model(torch.tensor([[tk]], device='cuda'), past_key_values=cache, use_cache=True); cache = out.past_key_values
-            lg = out.logits[0, -1].float()
+            lg = s._feed([tk])
             if av and rp: lg[av] -= rp
             tk = s._sample(lg, T)
             if tk in s.end_ids: break
