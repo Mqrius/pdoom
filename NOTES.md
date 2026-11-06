@@ -67,7 +67,7 @@ are obvious; more playtest notes to come.
    tokens** `sdec` (door and lift thinkers, secrets).
 
 ## Numbers (RX 7900 XT, fp32, Windows ROCm; `exp/graph_prof.py W H K`)
-- Full res 320x200, K=24: **45 ms of layers** (74 layers), whole frame ~53 ms (2026-11-06). 66 before two exact
+- Full res 320x200, K=24: **41 ms of layers** (73 layers), whole frame ~48 ms (2026-11-06). 66 before two exact
   engine fixes, the blockmap pairs and the see-through runs (below). GPU memory 11.4 GB steady, 17.5 GB peak while
   planning (the owner's limit: ~18 GB of the 20; frames run in place in x, Engine.adopt).
 - Where the 55 ms go (2026-11-05): layers 0-12 ~17 ms (movement and monster line tests: copies 7,040 and mcop 4,224
@@ -114,10 +114,10 @@ In order; each with the usual per-tic tests and a full-res graph_prof before and
 1. **The fetch by numbers** (the owner's "apply the whole texture at once", squinted; see the design's last item):
    an engine that buckets table-trick pairs (2k, -k^2) by round(query) would let fetches take tid, block and row as
    plain numbers: texture-id one-hots (~170 units per pixel left) and block / row picking (~210) go.
-2. **Shot off the renderer + autoaim**: the shot token traces its own ray (nearest blocking line and nearest
-   shootable sprite in front of it: argmin attentions over line and sprite tokens, early layers) instead of reading
-   the crosshair column at 61; then gameplay runs beside the renderer. Autoaim (P_AimLineAttack's slope window
-   narrowed by the openings in front) fits the same place.
+2. **Autoaim** (P_AimLineAttack: the slope toward the nearest shootable thing, within the window the openings in
+   front leave; and +-5.6 degrees). Done 2026-11-06: **the shot off the renderer** (8 rays on the wall tokens, Doom's
+   box hits; `hitscan_test`). Then a logic-only pass (no renderer) could run extra tics between frames for real-time
+   35 tics a second (now one tic per frame: ~20 a second, mild slow motion).
 3. **Infighting**: target id per monster (read the target's position like `ipos`), pairwise hit tests on the decision
    tokens, damage through `sum_read`, Doom's retarget rules. (The pairs make per-monster line work cheap.)
 4. **Column texture slices** (the big renderer rewrite): a column token reads each surface's texture column once and
@@ -218,6 +218,11 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
 - **Debug taps:** `c.dbg_post` / `c.dbg_pix` dicts of expressions survive channel reuse (compiler maps them);
   `exp/post_dbg.py` reads them at their own layer (attention outputs: one layer later than MLP outputs).
 - **Row geometry:** with the status bar the view is 168 rows centred on row 84 (`row_v`), not HT / 2.
+- **Test scripts end with `os._exit(0)`** (GPU teardown can hang on exit): inside the suite that hung the whole
+  process; the suite turns it into the end of the test.
+- **Lookups and fp32:** ids stay one-hot digits (as plain numbers a 600-id score needs weights ~1e5 and scores ~1e10:
+  fp32 rounding swamps the column term). Within a bucket, scores near the peak are equal up to rounding: search
+  positions from the key structure, never scores.
 - **Tests must not pass vacuously:** require a minimum of cases (attacks, hits, taken items); the reference must be
   written from Doom's code, not from our tables. Exact ties (a killer exactly 180 or exactly 5 degrees off) can go
   either way: accept both explicitly.
@@ -241,7 +246,8 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
 - Rendering checks: `snap.py W H K save|cmp`, `snap_trace.py` (play_live snapshots: rebuild, trace pixels, REAL=1
   real Doom), `col_check.py snap.npz | x y deg` (wrong-wall columns vs the ray cast; DBGCOL=1: the column's list,
   runs, the matched run), `col_sweep.py W H K [poses]`, `hud_snap.py W H K state=value...`, `truth25.py`, `real.py`.
-- Gameplay tests (per tic vs Doom): `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
+- **Tests: `exp/suite.py W H K [tests]`** runs them all in one process on one shared plan (~4.5 minutes after a code
+  change at 160x100; the old way re-planned per test, ~30). Gameplay tests (per tic vs Doom): `hitscan_test`, `imp_test`, `imp_phase` (every monster move vs Doom's rules), `shoot_test`,
   `monster_test`, `weapon_test`, `drop_test`, `pickup_test`, `armour_test`, `death_test`, `exit_test`, `hazard_test`,
   `door_test`, `lift_test`, `ride_test`, `switch_test`, `attack_test` (log only), `control_test` (movement).
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each
