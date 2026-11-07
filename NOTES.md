@@ -275,6 +275,12 @@ collapse into one.
   Plain chats without thinking: 55 right, recall right ("Tom, Doom"; "you died to an imp for the third time").
   Beside the game (600 frames): frames 30-31 ms (as with 4-bit; 36-38 while it writes its notes), a token 52 ms
   speaking, ~15 GB together.
+- **9B at 4 bits (2026-11-07, the default now: `model = "Qwen/Qwen3.5-9B"`, `engine = "q4"`):** in the plain chats
+  it is as right as 4B at 8 bits (55, both recalls) and a better Qvetch: calmer, literary, uses its own prompt ("It's
+  just a cat to me, really. A fluffy, horned cat that wants to play."). Our simple 4-bit is fine at this size. 6.25
+  GB alone (the shared ASCII vocabulary); beside E1M1 at 160x100 16.7 GB together (the owner's limit ~18), frames
+  32-35 ms (4B at 8 bits: 30-31; copy-back and read-back a little slower too), a token 35 ms speaking, a look ~130-190
+  ms. No room left for bigger maps or full res beside it: there 4B at 8 bits (~15 GB) or a better 3-bit 9B (GPTQ).
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.
