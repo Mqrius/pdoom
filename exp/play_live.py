@@ -193,8 +193,21 @@ if QWEN:                                                    # Qwen, in its own t
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
 paused = False; prof = []
+# a watchdog: no frame for 10 s while not paused -> every thread's Python stack to logs/hang_<time>.txt (once). A run
+# with Qwen beside the game stalled mid-game once (2026-11-07) and did not repeat: this catches the next one.
+import threading as _th, faulthandler as _fh
+_wd = dict(t=time.time(), done=False)
+def _watch():
+    while True:
+        time.sleep(1.0)
+        if not _wd['done'] and not paused and time.time() - _wd['t'] > 10.0:
+            path = os.path.join('logs', time.strftime('hang_%Y%m%d_%H%M%S.txt'))
+            with open(path, 'w') as f_: _fh.dump_traceback(file=f_, all_threads=True)
+            log(f'watchdog: no frame for 10 s, the threads\' stacks -> {path}'); _wd['done'] = True
+_th.Thread(target=_watch, daemon=True).start()
 while running:
     nf += 1; running = not MAXF or nf < MAXF
+    if com is not None and nf == 10: com.start()               # (Qwen loads once the game's memory has settled)
     for ev in pygame.event.get():
         if com is not None and typing is not None:             # talking to Qwen: the keys are text, the game goes on
             if ev.type == pygame.TEXTINPUT: typing += ev.text
@@ -255,7 +268,7 @@ while running:
     screen.blit(pygame.transform.scale(surf, size), (0, 0))
     if com is not None: panel_feed(); draw_panel()
     pygame.display.flip()
-    tp.append(time.perf_counter()); prof.append(np.diff(tp))
+    tp.append(time.perf_counter()); prof.append(np.diff(tp)); _wd['t'] = time.time()
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')

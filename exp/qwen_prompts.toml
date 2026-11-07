@@ -221,3 +221,12 @@ shots = [
   {user = "You are in the nukage yard. No monster has sight of you. Health 92%, the pistol (41 bullets).\nYou said lately (oldest first): \"That was Gary. He guarded those crates since 1993.\" (9s ago)\nThe player says to you now: \"who are you?\"", reply = "The yard you're standing in. Mind the green stuff."},
   {user = "You are in the nukage yard. No monster has sight of you. Health 92%, the pistol (41 bullets). Just now: you picked up ammo.\nYou said lately (oldest first): the player said \"who are you?\" (3s ago); \"The yard you're standing in. Mind the green stuff.\" (3s ago)", reply = "@"},
 ]
+
+# ---- round 4 (owner: in a user message "you" means the assistant: tell the scene about the user)
+[story2]
+base = "story1"
+who = "the user"
+
+[story3]
+base = "story1"
+who = "the player"

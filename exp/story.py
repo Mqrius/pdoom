@@ -37,6 +37,23 @@ def scene_words(area, been, secs_here, still, seen, hp, ap, weapon, ammo, keys, 
     return ' '.join(w)
 
 
+def third_person(text, who):
+    """A scene told about someone else (owner, 2026-11-07: in a user message "you" means the assistant, so "You are in
+    the healing chamber, health 118%" told Qwen that it was there): "you" -> who ("the user", "the player"). Only
+    the scene's line; the lines that address Qwen ("You said lately", "... says to you now") stay."""
+    import re
+    if not who or who == 'you': return text
+    W = who[0].upper() + who[1:]
+    first, nl, rest = text.partition('\n')
+    for a, b in ((r'\bYou are\b', f'{W} is'), (r'\byou are\b', f'{who} is'), (r'\bYou have\b', f'{W} has'),
+                 (r'\byou have\b', f'{who} has'), (r'\bYour\b', f"{W}'s"), (r'\byour\b', f"{who}'s"),
+                 (r'\bYou\b', W), (r'\byou\b', who)):
+        first = re.sub(a, b, first)
+    first = re.sub(r'(^|\. )Health ', lambda m: f"{m.group(1)}{W}'s health: ", first)
+    rest = rest.replace('The player says to you now', f'{W} says to you now')
+    return first + nl + rest
+
+
 def profile_words(shots, hits, kills, total, deaths, secrets, nsec, secs):
     acc = f'{int(round(100 * hits / shots))}% of {shots} shots hit' if shots >= 5 else 'barely a shot fired yet'
     return (f"{int(secs // 60)} minutes in. {kills} of {total} monsters dead, {acc}, "
@@ -133,7 +150,8 @@ class Tracker:
         s.last_xy = xy
         s.shots += sum(1 for n in sounds if n in ('pistol', 'shotgn'))
         for e in events_new:
-            if e.startswith('you hit') or e.startswith('you killed'): s.hits += 1
+            gun = int(round(p.get('wpn', 1))) in (1, 2)          # (accuracy is about the guns: shots are their sounds)
+            if gun and (e.startswith('you hit') or e.startswith('you killed')): s.hits += 1
             if e == 'you died': s.deaths += 1
             s.log.append(f'[{s.clock()}] {e}')
         del s.log[:-80]
