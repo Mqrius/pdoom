@@ -281,6 +281,12 @@ collapse into one.
   GB alone (the shared ASCII vocabulary); beside E1M1 at 160x100 16.7 GB together (the owner's limit ~18), frames
   32-35 ms (4B at 8 bits: 30-31; copy-back and read-back a little slower too), a token 35 ms speaking, a look ~130-190
   ms. No room left for bigger maps or full res beside it: there 4B at 8 bits (~15 GB) or a better 3-bit 9B (GPTQ).
+- **Told about "the user" (2026-11-07, owner's idea; `who`, `use = "story2"` the default):** in a user message "you"
+  is the assistant, so "You are in the healing chamber, health 118%" told Qwen it was there ("the chamber you're
+  bleeding out in" at 118%). Lab, the 9B, one session each: "you" 10 lines, mostly mood; "the user" 14, reacting to
+  the events (the shotgun, the imp, the blue key) and quoting the profile ("Sixty percent. In this place, that's
+  better than hope."); "the player" 12, between. Also found by the readout (`exp/qwen_readout.py`): its own six
+  recent lines were most of each look (it reads itself), the brief is 800 tokens of "the passage between...".
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.
