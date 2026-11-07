@@ -9,6 +9,7 @@ import commentator as cm
 which = sys.argv[1] if len(sys.argv) > 1 else 'both'
 THINK = int(sys.argv[2]) if len(sys.argv) > 2 else 0          # thinking mode: at most this many thinking tokens (0: off)
 base = cm.load_cfg('exp/qwen.toml')
+if len(sys.argv) > 3: base['model'] = sys.argv[3]               # (another model: qwen_chat.py q4 0 Qwen/Qwen3.5-9B)
 PERSONA = base['prompt'].replace('{name}', base.get('name', 'Qvetch')).replace(
     ' You watch quietly and speak only when something is worth it; when you have nothing to say you write @.', '')
 LOG = """[0:03] went into the start hall

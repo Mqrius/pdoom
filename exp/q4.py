@@ -293,8 +293,22 @@ class SubsetHead(nn.Module):
         return out
 
 
+class SubsetEmbedding(nn.Module):
+    """The input side of the same kept rows (tied, as Qwen's are): a token id -> its row among the kept ones; an id
+    outside them (not in our ASCII prompts: the owner's typed text is transliterated first) reads the fallback's."""
+    def __init__(s, q, keep, V, fallback):
+        super().__init__(); s.q = q
+        m = torch.full((V,), keep.index(fallback), dtype=torch.long)
+        m[torch.as_tensor(keep)] = torch.arange(len(keep)); s.register_buffer('map', m.cuda())
+
+    def forward(s, ids):
+        sh = ids.shape; r = s.map[ids.reshape(-1)]
+        e = unpack8(s.q.P, s.q.sc, r) if s.q.lo is None else unpack(s.q.P, s.q.sc, s.q.lo, r)
+        return e.to(s.q.dt).view(*sh, s.q.k)
+
+
 @torch.no_grad()
-def quantize_model(model, log=print, bits=4, keep=None):
+def quantize_model(model, log=print, bits=4, keep=None, fallback=None):
     """Every nn.Linear (but the vision tower's, if any) -> Q4Linear (or Q8Linear) on the GPU; the tied input
     embedding reads the output matrix's rows; the rest moves to the GPU. Load the model on the CPU first: the GPU
     never holds fp16 weights (beside the game, a full fp16 copy would pass the owner's 18 GB)."""
@@ -304,10 +318,9 @@ def quantize_model(model, log=print, bits=4, keep=None):
     if keep is not None:                                       # (the output head: the kept tokens' rows only; the
         sub = nn.Linear(model.lm_head.in_features, len(keep), bias=False)   # input embedding keeps every row)
         sub.weight.data = model.lm_head.weight.data[torch.as_tensor(keep)]
-        full = QL(model.lm_head, scratch) if tied else None
-        model.lm_head = SubsetHead(QL(sub, scratch), keep, V); n += 1
-        if tied: model.model.embed_tokens = QE(full)
-        tied = False
+        qs = QL(sub, scratch); model.lm_head = SubsetHead(qs, keep, V); n += 1
+        if tied: model.model.embed_tokens = SubsetEmbedding(qs, keep, V, fallback if fallback in keep else keep[0])
+        tied = False                                         # (one matrix of the kept rows, both ways)
     for name, mod in list(model.named_modules()):
         for cn, ch in list(mod.named_children()):
             if isinstance(ch, nn.Linear) and 'visual' not in name:

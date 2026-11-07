@@ -209,7 +209,7 @@ class Brain:
             import q4, qfast                                     # qfast.py): loaded on the CPU, quantized onto the GPU
             keep = q4.prose_tokens(s.tok) if cfg.get('english', True) else None   # (output: English prose only)
             s.model = q4.quantize_model(AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).eval(), log,
-                                        bits=8 if s.engine == 'q8' else 4, keep=keep)
+                                        bits=8 if s.engine == 'q8' else 4, keep=keep, fallback=s.tok.encode('?')[0])
             s.fq = qfast.FastQwen(s.model)
         else:
             s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
@@ -356,6 +356,8 @@ class Commentator:
         with s.lock: s.dash, s.events, s.gt, s.ver = state, list(events), gt, ver
 
     def say(s, text):
+        import unicodedata                                   # (the vocabulary is plain ASCII: é -> e, the rest dropped)
+        text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode().strip() or '...'
         with s.lock: s.owner.append(text)
         s._w(f'YOU: {text}'); s.on_text('you', text)
 
