@@ -205,9 +205,22 @@ def _watch():
             with open(path, 'w') as f_: _fh.dump_traceback(file=f_, all_threads=True)
             log(f'watchdog: no frame for 10 s, the threads\' stacks -> {path}'); _wd['done'] = True
 _th.Thread(target=_watch, daemon=True).start()
+def qwen_load():
+    """Qwen loads with the game paused: its loading (transformers' reader threads, 19 GB from disk) starved the
+    game's thread for 10+ s mid-game. At frame 10 of real play (10 bare frames left the game at 6.8 GB of its 10.2:
+    the loop's own buffers come later), so its size is chosen by what the game really holds; the window stays live."""
+    global running, t_last
+    log('pausing the game while Qwen loads'); torch.cuda.synchronize(); com.start(); t_w = time.time()
+    pygame.display.set_caption('p(Doom)  (Qvetch is loading...)')
+    while not com.ready and com.thread.is_alive() and time.time() - t_w < 300:
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT: running = False
+        panel_feed(); draw_panel(); pygame.display.flip(); time.sleep(0.05); _wd['t'] = time.time()
+    log(f'Qwen ready after {time.time() - t_w:.0f} s'); t_last = time.time(); _wd['t'] = time.time()
+    pygame.event.clear(); pygame.mouse.set_pos(centre)
 while running:
     nf += 1; running = not MAXF or nf < MAXF
-    if com is not None and nf == 10: com.start()               # (Qwen loads once the game's memory has settled)
+    if com is not None and nf == 10: qwen_load()
     for ev in pygame.event.get():
         if com is not None and typing is not None:             # talking to Qwen: the keys are text, the game goes on
             if ev.type == pygame.TEXTINPUT: typing += ev.text
