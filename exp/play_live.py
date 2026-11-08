@@ -49,6 +49,17 @@ if os.environ.get('PDOOM_CARRY') == '1' and os.path.isfile(CARRY_FILE):
     x[pl, c.inputs['wst']], x[pl, c.inputs['wtics']], x[pl, c.inputs['wdy']] = th_.SID[th_.WEAPONS[w_]['up']], 1.0, 96.0
     log(f'{af.MAP}: carried over {cr}')
 
+def hard_exit(code=0):
+    """End this process now, with TerminateProcess: os._exit runs the DLLs' detach code, where the HIP runtime hangs
+    (a level change left the old game stuck exiting, its ~16 GB of GPU memory still held, and the next level crawled
+    at 1 fps beside it: 2026-11-08). The OS and the driver reclaim everything anyway."""
+    import ctypes
+    from ctypes import wintypes
+    sys.stdout.flush(); sys.stderr.flush()
+    ctypes.windll.kernel32.TerminateProcess(wintypes.HANDLE(-1), code)   # (-1: this process)
+    os._exit(code)                                                       # (not reached)
+
+
 def next_level(secret):
     import json
     nxt = 'E1M9' if (secret and af.MAP == 'E1M3') else NEXT.get(af.MAP, 'E1M1')
@@ -60,7 +71,7 @@ def next_level(secret):
     pygame.quit()
     if rec is not None: rec.close()
     env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1')
-    import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); os._exit(0)
+    import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); hard_exit()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC
@@ -150,6 +161,9 @@ if QWEN:                                                    # Qwen, in its own t
         com_.story_src = lambda: (facts.tracker.log, facts.profile())
         com_.scene_src = lambda new, old: facts.scene(new, old)
     com = cm.Commentator(QCFG, on_text, qlog, log=log, on_ready=story_ready)
+    if os.environ.get('PROMPTVIEW', '0' if os.environ.get('FRAMES') else '1') == '1':   # (the whole prompt, live: a window)
+        import subprocess as _sp
+        _sp.Popen([sys.executable, os.path.join('exp', 'prompt_view.py'), com.promptf.name, str(os.getpid())])
     def stdin_lines():                                      # (a line typed in the terminal goes to it too)
         try:
             for ln in sys.stdin:
@@ -192,7 +206,7 @@ if QWEN:                                                    # Qwen, in its own t
             screen.blit(pfont.render(t, True, col), (size[0] + 8, 4 + 18 * i))
 a = None
 running, t_last, nf, MAXF = True, time.time(), 0, int(os.environ.get('FRAMES', 0))   # FRAMES=n: quit after n (tests)
-paused = False; prof = []
+paused = False; prof = []; nreal = 0
 # a watchdog: no frame for 10 s while not paused -> every thread's Python stack to logs/hang_<time>.txt (once). A run
 # with Qwen beside the game stalled mid-game once (2026-11-07) and did not repeat: this catches the next one.
 import threading as _th, faulthandler as _fh
@@ -220,7 +234,6 @@ def qwen_load():
     pygame.event.clear(); pygame.mouse.set_pos(centre)
 while running:
     nf += 1; running = not MAXF or nf < MAXF
-    if com is not None and nf == 10: qwen_load()
     for ev in pygame.event.get():
         if com is not None and typing is not None:             # talking to Qwen: the keys are text, the game goes on
             if ev.type == pygame.TEXTINPUT: typing += ev.text
@@ -282,6 +295,8 @@ while running:
     if com is not None: panel_feed(); draw_panel()
     pygame.display.flip()
     tp.append(time.perf_counter()); prof.append(np.diff(tp)); _wd['t'] = time.time()
+    nreal += 1                                                # (real frames: loop steps also pass while unfocused,
+    if com is not None and nreal == 10: qwen_load()           # paused, and E1M2 measured 9.6 GB of its 14 that way)
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
@@ -290,3 +305,5 @@ if com is not None: com.stop()
 pygame.quit()
 if rec is not None: rec.close()
 if MAXF: print('DONE'); print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
+
+hard_exit()

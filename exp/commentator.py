@@ -212,6 +212,8 @@ class Brain:
         t0 = time.time(); mid = cfg.get('model', 'Qwen/Qwen3.5-4B'); s.engine = cfg.get('engine', 'q4')
         if cfg.get('auto', False) and torch.cuda.is_available():   # (the biggest that fits beside what the game holds)
             used = torch.cuda.memory_allocated() / 1e9; room = cfg.get('gpu_limit', 18.0) - used - 0.8
+            try: room = min(room, torch.cuda.mem_get_info()[0] / 1e9 - 0.8)   # (the card's free memory: other processes too)
+            except Exception: pass
             sizes = [tuple(z) for z in cfg.get('sizes', [['Qwen/Qwen3.5-9B', 'q4', 6.3], ['Qwen/Qwen3.5-4B', 'q8', 4.1],
                                                           ['Qwen/Qwen3.5-4B', 'q4', 2.5]])]
             mid, s.engine, _ = next((z for z in sizes if z[2] <= room), sizes[-1])
