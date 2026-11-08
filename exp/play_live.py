@@ -86,7 +86,7 @@ def next_level(secret):
     exit_deadline()
     if com is not None: com.stop()
     if rec is not None: rec.close()
-    env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1')
+    env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1'); env.pop('NEXT_AT', None)
     import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); hard_exit()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
@@ -317,7 +317,7 @@ while running:
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
-    t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
+    t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / max(t - t_last, 1e-3):.1f} fps'); t_last = t
 exit_deadline()                                                 # (no pygame.quit: ending the process closes the window)
 if com is not None: com.stop()
 if rec is not None: rec.close()
