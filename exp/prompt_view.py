@@ -1,7 +1,8 @@
 """What Qvetch sees, live: a window beside the game (play_live opens it with qwen; PROMPTVIEW=0: not). It follows
-logs/qwen_<stamp>_prompts.txt, which the commentator writes: at the top the latest look (the fresh part: the scene, its
-recent lines, what you said; p(speak) and what it answered, or @), below the cached part (the system prompt, the level,
-its notes, the example turns), replaced whenever it changes. Tick "freeze" to hold it still and read.
+logs/qwen_<stamp>_prompts.txt, which the commentator writes, in the order Qwen reads it: at the top the cached part (the
+system prompt, the level, its notes, the example turns), replaced whenever it changes; below it the latest look (the
+fresh part: the scene, its recent lines, what you said), then what it answered, or @. p(speak) is in the title line.
+Tick "freeze" to hold it still and read.
 prompt_view.py <prompts file> [pid of the game: the window closes with it]"""
 import os, sys, re, ctypes, tkinter as tk
 
@@ -23,7 +24,7 @@ def box(h):
     pane.add(f); return t
 
 
-fresh, cached = box(20), box(36)
+cached, fresh = box(32), box(24)                               # (top to bottom: the order Qwen reads them in)
 pos, buf, last, cach = 0, '', None, None
 
 
@@ -55,7 +56,7 @@ def poll():
         parts = re.split(r'(?m)^(?========= \d\d:\d\d:\d\d THE CACHED PART|---- \d\d:\d\d:\d\d LOOK)', buf)
         looks = [p for p in parts if p.startswith('---- ')]; cs = [p for p in parts if p.startswith('======== ')]
         if cs and cs[-1] != cach:
-            cach = cs[-1]; show(cached, cach, SP)
+            cach = cs[-1]; show(cached, cach, SP); cached.see('end')   # (its end joins the look below)
         complete = [p for p in looks if '\n>> ' in p]
         if complete and complete[-1] != last:
             last = complete[-1]; head, _, body = last.partition('\n')
