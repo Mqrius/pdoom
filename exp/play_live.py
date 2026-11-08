@@ -12,7 +12,33 @@ Each frame is one Doom tic: the host writes the keys and the mouse's turn into t
 shows its pixels, and copies the final token's next-state outputs back into the player token (it computes no game
 logic; it plays the sound ids the network outputs: exp/sound.py).
 At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
-import os, sys, time, numpy as np, torch, pygame
+import os, sys, time, threading, traceback
+
+
+def hard_exit(code=0):
+    """End this process now, with TerminateProcess: os._exit runs the DLLs' detach code, where the process can hang (a
+    level change left the old game stuck exiting, 19 GB of GPU allocations still held, and the next level crawled at
+    1 fps beside it: 2026-11-08). The OS and the driver reclaim everything anyway."""
+    import ctypes
+    from ctypes import wintypes
+    try: sys.stdout.flush(); sys.stderr.flush()
+    except (OSError, ValueError): pass
+    ctypes.windll.kernel32.TerminateProcess(wintypes.HANDLE(-1), code)   # (-1: this process)
+    os._exit(code)                                                       # (not reached)
+
+
+def _die(tp, v, tb):                                            # (a crash, even while compiling: report it and go)
+    traceback.print_exception(tp, v, tb); hard_exit(1)
+
+
+sys.excepthook = _die
+
+
+def exit_deadline(secs=30.0):                                   # (whatever hangs while leaving: out after this long)
+    t_ = threading.Timer(secs, hard_exit); t_.daemon = True; t_.start()
+
+
+import numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 IMP = 'imp' in sys.argv[1:]; MUTE = 'mute' in sys.argv[1:]; QWEN = 'qwen' in sys.argv[1:]
 ARGV = list(sys.argv); nums = [a for a in sys.argv[1:] if a not in ('imp', 'mute', 'qwen')]
@@ -49,17 +75,6 @@ if os.environ.get('PDOOM_CARRY') == '1' and os.path.isfile(CARRY_FILE):
     x[pl, c.inputs['wst']], x[pl, c.inputs['wtics']], x[pl, c.inputs['wdy']] = th_.SID[th_.WEAPONS[w_]['up']], 1.0, 96.0
     log(f'{af.MAP}: carried over {cr}')
 
-def hard_exit(code=0):
-    """End this process now, with TerminateProcess: os._exit runs the DLLs' detach code, where the HIP runtime hangs
-    (a level change left the old game stuck exiting, its ~16 GB of GPU memory still held, and the next level crawled
-    at 1 fps beside it: 2026-11-08). The OS and the driver reclaim everything anyway."""
-    import ctypes
-    from ctypes import wintypes
-    sys.stdout.flush(); sys.stderr.flush()
-    ctypes.windll.kernel32.TerminateProcess(wintypes.HANDLE(-1), code)   # (-1: this process)
-    os._exit(code)                                                       # (not reached)
-
-
 def next_level(secret):
     import json
     nxt = 'E1M9' if (secret and af.MAP == 'E1M3') else NEXT.get(af.MAP, 'E1M1')
@@ -68,7 +83,8 @@ def next_level(secret):
     fresh = af.MAP == 'E1M8'                                # (the episode's end: a new game)
     os.makedirs('.cache', exist_ok=True); json.dump({} if fresh else carry, open(CARRY_FILE, 'w'))
     log(f'{af.MAP} done: next {nxt} (compiling and planning it the first time takes minutes; then seconds)')
-    pygame.quit()
+    exit_deadline()
+    if com is not None: com.stop()
     if rec is not None: rec.close()
     env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1')
     import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); hard_exit()
@@ -297,12 +313,13 @@ while running:
     tp.append(time.perf_counter()); prof.append(np.diff(tp)); _wd['t'] = time.time()
     nreal += 1                                                # (real frames: loop steps also pass while unfocused,
     if com is not None and nreal == 10: qwen_load()           # paused, and E1M2 measured 9.6 GB of its 14 that way)
+    if nreal == int(os.environ.get('NEXT_AT', 0)): next_level(False)   # (a test: leave for the next level at this frame)
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
     t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / (t - t_last):.1f} fps'); t_last = t
+exit_deadline()                                                 # (no pygame.quit: ending the process closes the window)
 if com is not None: com.stop()
-pygame.quit()
 if rec is not None: rec.close()
 if MAXF: print('DONE'); print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
 
