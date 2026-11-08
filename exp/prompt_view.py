@@ -2,8 +2,9 @@
 logs/qwen_<stamp>_trace.jsonl, which the model code writes from the token ids it really used, decoded with nothing
 hidden. The big pane is one continuous stream, in the order Qwen reads it, with no text of ours in it: the cached part
 (white), this look's part (yellow), then what it generated (green), including anything the filters then threw away.
-Everything of ours is in the status line above it. The pane below shows its other calls (rewriting its notes, naming
-the areas), which are prompts it gets too. "freeze" holds it still; "follow" keeps the view at the end.
+Everything of ours is in the status line above it. Each look is read from scratch: this is the whole of what the model
+has, nothing carries over but what is in the text. "notes call" swaps in the separate prompt that rewrites its notes
+(a model call of its own, every 30 s). "freeze" holds it still; "follow" keeps the view at the end.
 prompt_view.py <trace file> [pid of the game: the window closes with it]; PV_DUMP=file: write the big pane once and exit."""
 import os, sys, re, json, ctypes, tkinter as tk
 
@@ -13,9 +14,10 @@ root = tk.Tk(); root.title('Exactly what Qvetch gets'); root.geometry('820x1000+
 top = tk.Frame(root, bg=BG); top.pack(fill='x')
 status = tk.StringVar(value='waiting for the first look...')
 tk.Label(top, textvariable=status, bg=BG, fg=ME, font=('Consolas', 10, 'bold'), anchor='w', justify='left', wraplength=660).pack(side='left', fill='x', expand=True, padx=6)
-freeze, follow = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
-for t_, v_ in (('freeze', freeze), ('follow', follow)):
-    tk.Checkbutton(top, text=t_, variable=v_, bg=BG, fg=FG, selectcolor=BG, activebackground=BG, activeforeground=FG).pack(side='right')
+freeze, follow, notes = tk.BooleanVar(value=False), tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+for t_, v_ in (('freeze', freeze), ('follow', follow), ('notes call', notes)):
+    tk.Checkbutton(top, text=t_, variable=v_, bg=BG, fg=FG, selectcolor=BG, activebackground=BG, activeforeground=FG,
+                   command=lambda: show()).pack(side='right')
 pane = tk.PanedWindow(root, orient='vertical', bg=BG, sashwidth=6); pane.pack(fill='both', expand=True)
 
 
@@ -26,7 +28,7 @@ def box(h):
     t.tag_configure('special', foreground=DIM); t.tag_raise('special'); pane.add(f); return t
 
 
-main, other = box(46), box(12)
+main = box(58)
 pos, partial, cached, look, write = 0, '', None, None, None
 SPECIAL = r'<\|[a-z_]+\|>|</?think>'
 
@@ -40,6 +42,11 @@ def render(t, parts):
 
 
 def show():
+    if notes.get():                                            # (the separate call, instead: a prompt of its own)
+        if write is None: status.set('no notes call yet'); return
+        render(main, [(write['text'], 'cached'), (write['gen'], 'gen')]); main.see('end')
+        status.set(f"{write['ts']}  the separate call: {write['why']} ({write['n']} tokens, then it wrote {write['gen_n']}). Not part of the commentary prompt; its result appears there as the notes.")
+        return
     if cached is None or look is None: return
     y = render(main, [(cached['text'], 'cached'), (look['text'], 'fresh'), (look['gen'], 'gen')])
     if follow.get(): main.see('end')
@@ -48,8 +55,6 @@ def show():
     status.set(f"{look['ts']}  cached {cached['n']} + this look {look['n']} tokens, then it wrote {look['gen_n']}\n"
                f"p(not passing) before the bias {pc}, pass logit {look['bias']:+.2f}{', forced to answer' if look['answer'] else ''}, T {look['T']}, repeat penalty {look['rp']} on {look['avoid']} lines\n"
                f"{look['why']}" + (f": {look['line']}" if look['line'] else ''))
-    if write is not None:
-        render(other, [(write['text'], 'cached'), (write['gen'], 'gen')]); other.see('end')
 
 
 def poll():
