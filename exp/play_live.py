@@ -179,7 +179,7 @@ if QWEN:                                                    # Qwen, in its own t
     com = cm.Commentator(QCFG, on_text, qlog, log=log, on_ready=story_ready)
     if os.environ.get('PROMPTVIEW', '0' if os.environ.get('FRAMES') else '1') == '1':   # (the whole prompt, live: a window)
         import subprocess as _sp
-        _sp.Popen([sys.executable, os.path.join('exp', 'prompt_view.py'), com.promptf.name, str(os.getpid())])
+        _sp.Popen([sys.executable, os.path.join('exp', 'prompt_view.py'), com.trace_path, str(os.getpid())])
     def stdin_lines():                                      # (a line typed in the terminal goes to it too)
         try:
             for ln in sys.stdin:

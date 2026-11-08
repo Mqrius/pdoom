@@ -75,7 +75,7 @@ def area_names(brain, A, map_name, log=print):
                  'player would use, starting with "the" (like "the nukage yard" or "the crate room"). Every name must '
                  'be different. One line for every area, in the same order, as "Area <number>: <name>", nothing '
                  'else.\n\n' + ask)]
-    txt = brain.write(msgs, max_tokens=24 * len(rooms) + 40, temperature=0.4)
+    txt = brain.write(msgs, max_tokens=24 * len(rooms) + 40, temperature=0.4, why='naming the areas')
     os.makedirs('logs', exist_ok=True)
     open(os.path.join('logs', f'areas_{map_name}_raw.txt'), 'w', encoding='utf-8').write(ask + '\n----\n' + txt)
     import re

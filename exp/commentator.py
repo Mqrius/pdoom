@@ -8,7 +8,7 @@ thrown away. Chattiness: a bias on the pass token's logit, minus a drift per sec
 line. A line from the owner always gets an answer. Knobs: exp/qwen.toml, re-read whenever it changes.
 Its text streams to on_text(kind, s): kind 'tok' (a piece of a line), 'end' (the line is done), 'pass', 'you' (the
 owner's line), 'info'. Every look, line and knob change is logged (logs/qwen_<stamp>.log)."""
-import os, sys, time, copy, threading, tomllib
+import os, sys, time, copy, json, threading, tomllib
 from collections import deque
 import numpy as np, torch
 af = th = None                                                # (the game's modules: imported by Facts, so Brain runs alone)
@@ -229,7 +229,7 @@ class Brain:
             s.model = AutoModelForCausalLM.from_pretrained(mid, dtype=torch.float16).cuda().eval()
             if s.engine == 'fp16': import qfast; s.fq = qfast.FastQwen(s.model)
         s.end_ids = sorted({s.tok.convert_tokens_to_ids(t) for t in ('<|im_end|>', '<|endoftext|>')} - {None})
-        s.ptext = None; s.pcache = None
+        s.ptext = None; s.pcache = None; s.trace = None; s._traced = None
         log(f'qwen: {mid} loaded in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 1e9:.1f} GB on the GPU so far')
 
     def enc(s, t): return s.tok.encode(t, add_special_tokens=False)
@@ -248,7 +248,7 @@ class Brain:
         s.fq.restore(s.pcache); return s.fq.prefill(fids).float()
 
     @torch.inference_mode()
-    def write(s, msgs, max_tokens=120, temperature=0.7, think=0):
+    def write(s, msgs, max_tokens=120, temperature=0.7, think=0, why=''):
         """Plain generation (naming areas, writing the story so far): the chat messages -> the reply's text. The cached
         prompt is dropped (the next look builds it again). think: Qwen's thinking mode, at most this many thinking
         tokens (cut there: '</think>' is fed and it answers); the thinking is kept in s.last_think, not returned."""
@@ -267,12 +267,15 @@ class Brain:
                 if th[-len(end_t):] == end_t: break
             else: lg = s._feed(end_t + s.enc('\n\n'))           # (out of thinking budget: close it, answer)
             s.last_think = s.tok.decode(th, skip_special_tokens=True).replace('</think>', '').strip()
-            s.think_n = len(th)
+            s.think_n = len(th); out_th = th
         for _ in range(max_tokens):
             tk = s._sample(lg, temperature)
             if tk in s.end_ids: break
             out.append(tk); lg = s._feed([tk])
         s.ptext = None
+        if s.trace is not None:
+            D = lambda i_: s.tok.decode(i_, skip_special_tokens=False)
+            s.trace(dict(k='write', why=why, text=D(list(ids)), n=len(ids), gen=(D(out_th) if think else '') + D(out), gen_n=len(out), T=temperature))
         return s.tok.decode(out, skip_special_tokens=True).strip()
 
     def _feed(s, ids):
@@ -286,8 +289,22 @@ class Brain:
         if T <= 0: return int(torch.argmax(lg))
         return int(torch.multinomial(torch.softmax(lg / T, -1), 1))
 
-    @torch.inference_mode()
     def look(s, cfg, cached, fresh, pass_adj=0.0, answer=False, on_tok=None, avoid=(), speak=None):
+        """One look (_look), and its trace: the tokens really fed (decoded, nothing hidden), all it generated, and why
+        it came to what it did."""
+        s._toks, s._pre, s._why = [], [], ''
+        line, st = s._look(cfg, cached, fresh, pass_adj, answer, on_tok, avoid, speak)
+        if s.trace is not None:
+            D = lambda ids: s.tok.decode(ids, skip_special_tokens=False)
+            if cached != s._traced:
+                c_ = s.enc(cached); s.trace(dict(k='cached', text=D(c_), n=len(c_))); s._traced = cached
+            f_ = s.enc(fresh); g_ = s._pre + s._toks
+            s.trace(dict(k='look', text=D(f_), n=len(f_), gen=D(g_), gen_n=len(g_), why=s._why, line=line, p_speak=st[2], bias=pass_adj,
+                         answer=answer, T=cfg.get('temperature', 0.8), rp=cfg.get('repeat_penalty', 0.0), avoid=len(avoid), ms=st[1]))
+        return line, st
+
+    @torch.inference_mode()
+    def _look(s, cfg, cached, fresh, pass_adj=0.0, answer=False, on_tok=None, avoid=(), speak=None):
         """cached + fresh: the prompt as text. speak None (chat style): the pass is cfg's pass_token ('end': the
         turn's end); else (doc style) speak is the text that starts a line of its own ('QVETCH:'): its first token
         is the decision, the rest is fed. -> (line or None, stats: new tokens, look ms, log10 p(speaking) before the
@@ -303,25 +320,25 @@ class Brain:
             if av and rp: lg[av] -= rp
             lg[pids] += pass_adj
             if answer: lg[pids] = -1e9; lg[s.end_ids] = -1e9      # (the player spoke: it answers)
-            tk = s._sample(lg, T); passed = tk in pids or tk in s.end_ids; toks = [tk]
+            tk = s._sample(lg, T); passed = tk in pids or tk in s.end_ids; toks = s._toks = [tk]
         else:                                                          # doc: does the next line start with its name?
             sp = s.enc(speak); p_speak = float(lp[sp[0]] / np.log(10.0))
             lg[sp[0]] -= pass_adj
             if answer: lg[:] = -1e9; lg[sp[0]] = 0.0
-            tk = s._sample(lg, T); passed = tk != sp[0]
+            tk = s._sample(lg, T); passed = tk != sp[0]; s._toks = [tk]
             if not passed:
                 lg = s._feed(sp)                                       # (its name, fed)
                 if av and rp: lg[av] -= rp
-                tk = s._sample(lg, T); toks = [tk]
+                tk = s._sample(lg, T); toks = s._toks = [tk]; s._pre = sp
         torch.cuda.current_stream().synchronize(); t1 = time.perf_counter()
         st = lambda n, ms_: (len(fids), 1000 * (t1 - t0), p_speak, n, ms_)
-        if passed: return None, st(0, 0.0)
+        if passed: s._why = 'passed: its first token'; return None, st(0, 0.0)
         stops = ['\n'] + ([pt] if speak is None and pt != 'end' else [])
         shown, line = '', None
         NG = cfg.get('repeat_words', 4); old = {g for a in avoid for g in ngrams(a, NG)} if NG else set()
         def drop():                                                    # (a pass after all; take back what was shown)
             if on_tok and shown: on_tok(None)
-            return None, st(0, 0.0)
+            s._why = 'dropped (the pass token, or a repeat of a recent line)'; return None, st(0, 0.0)
         for _ in range(cfg.get('max_tokens', 40)):
             txt = s.tok.decode(toks, skip_special_tokens=True)
             if speak is None and pt != 'end' and txt.lstrip().startswith(pt): return drop()
@@ -344,6 +361,7 @@ class Brain:
         line = re.sub(r'\*[^*]*\*', '', line).strip()           # (stage directions: "*shakes head*")
         if not line or (old and ngrams(line, NG) & old): return drop()
         if on_tok and len(line) > len(shown.strip()): on_tok(line[len(shown.strip()):])
+        s._why = 'spoke'
         return line, st(len(toks), 1000 * (t2 - t1) / len(toks))
 
 
@@ -352,9 +370,9 @@ class Commentator:
         """brain given (qwen_lab.py): no thread, the caller runs step(); cfg: knobs instead of the file's."""
         s.path, s.on_text, s.logf, s.plog = cfg_path, on_text, open(logpath, 'a', encoding='utf-8', buffering=1), log
         s.on_ready = on_ready
-        # (every token it sees: the cached part whenever it changes, each look's fresh part and what came of it)
-        s.promptf = open(logpath[:-4] + '_prompts.txt' if logpath.endswith('.log') else logpath + '_prompts.txt',
-                         'a', encoding='utf-8', buffering=1); s._last_cached = None
+        # (every token it sees and writes, decoded from the ids really used; exp/prompt_view.py shows it live)
+        s.trace_path = (logpath[:-4] if logpath.endswith('.log') else logpath) + '_trace.jsonl'
+        s.tracef = open(s.trace_path, 'a', encoding='utf-8', buffering=1)
         s.mt = cfg_mtime(cfg_path); s.cfg = cfg or load_cfg(cfg_path); s.bias_adj = 0.0
         s.dash, s.events, s.gt, s.ver, s.owner = None, [], 0.0, 0, []
         s.lock = threading.Lock(); s.said = deque(maxlen=s.cfg.get('history', 6)); s.doc = DocLog(s.cfg.get('doc_lines', 40))
@@ -363,7 +381,7 @@ class Commentator:
         s.brief, s.story, s.story_t, s.story_n = '', '', time.time(), 0
         s.story_src = None                      # () -> (log lines, profile words); the game's Tracker, or the lab
         s.scene_src = None                      # (new event texts, old ones) -> the scene's words
-        if brain is not None: s.brain = brain; s.ready = True; return
+        if brain is not None: s.brain = brain; s.brain.trace = s._trace; s.ready = True; return
         s.thread = threading.Thread(target=s._run, daemon=True); s.started = False
 
     def start(s):
@@ -371,6 +389,10 @@ class Commentator:
         what the game holds, and its frame buffers come after the plan (E1M2: 9.6 GB seen at the start, ~14 GB once
         running; the 9B on top spilled into system memory: 170 ms frames)."""
         if not s.started: s.started = True; s.thread.start()
+
+    def _trace(s, rec):
+        try: s.tracef.write(json.dumps(dict(rec, ts=time.strftime('%H:%M:%S'))) + '\n')
+        except (OSError, ValueError): pass
 
     def _w(s, msg): s.logf.write(f'{time.strftime("%H:%M:%S")} {msg}\n')
 
@@ -433,13 +455,6 @@ class Commentator:
         line, st = s.brain.look(C, cached, fresh, adj, answer=bool(owner), on_tok=lambda t: s.on_text('tok', t) if t is not None else s.on_text('retract', ''),
                                 avoid=[a for _, who, a in s.said if who == 'me'], speak=(name.upper() + ':') if doc else None)
         s.stats.append(st)
-        try:
-            ts = time.strftime('%H:%M:%S')
-            if cached != s._last_cached:
-                s.promptf.write(f'\n======== {ts} THE CACHED PART (new: {"notes, " if s.story else ""}prompt, level, examples)\n{cached}\n')
-                s._last_cached = cached
-            s.promptf.write(f'\n---- {ts} LOOK (log10 p(speak) {st[2]:.1f})\n{fresh}\n>> {line if line is not None else "@ (pass)"}\n')
-        except (OSError, ValueError): pass
         for o in owner: s.said.append((now, 'you', o))
         if line is None: s.on_text('pass', ''); return None
         s.on_text('end', line); s._w(f'LOOK {fresh!r}\n{name.upper()}: {line}')
@@ -451,21 +466,22 @@ class Commentator:
         """Every story_every seconds (if something happened since), Qvetch rewrites its story so far."""
         if s.story_src is None or not s.brief: return
         lines, prof = s.story_src()
-        if not force and (now - s.story_t < s.cfg.get('story_every', 30.0) or len(lines) == s.story_n): return
+        key = lines[-1] if lines else 0                      # (not its length: the log is capped, the notes froze at 80)
+        if not force and (now - s.story_t < s.cfg.get('story_every', 30.0) or key == s.story_n): return
         import story as sty
         t0 = time.time()
-        txt = s.brain.write(sty.story_messages(s.cfg, s.brief, s.story, lines, prof), max_tokens=120, temperature=0.5)
+        txt = s.brain.write(sty.story_messages(s.cfg, s.brief, s.story, lines, prof), max_tokens=120, temperature=0.5, why='rewriting its notes')
         txt = txt.replace(s.cfg.get('pass_token', '@'), '').strip()
         e = sentence_end(txt + ' X', 3)                       # (three sentences at most; a cut-off one is dropped)
         if e is None:
             ends = [i + 1 for i, ch in enumerate(txt) if ch in '.!?']; e = ends[-1] if ends else len(txt)
         s.story = txt[:e].strip()
-        s.story_t, s.story_n = now, len(lines)
+        s.story_t, s.story_n = now, key
         s._w(f'STORY ({time.time() - t0:.1f} s): {s.story}'); s.on_text('info', 'story: ' + s.story)
 
     def _run(s):
         try:
-            s.brain = Brain(s.cfg, s.plog)
+            s.brain = Brain(s.cfg, s.plog); s.brain.trace = s._trace
         except Exception as e:
             s.plog(f'qwen: could not load ({type(e).__name__}: {e})'); s.on_text('info', f'Qwen failed to load: {e}'); return
         if s.cfg.get('style') == 'story' and s.on_ready is not None:
