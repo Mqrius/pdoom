@@ -287,6 +287,13 @@ collapse into one.
   the events (the shotgun, the imp, the blue key) and quoting the profile ("Sixty percent. In this place, that's
   better than hope."); "the player" 12, between. Also found by the readout (`exp/qwen_readout.py`): its own six
   recent lines were most of each look (it reads itself), the brief is 800 tokens of "the passage between...".
+- **Real turns (2026-11-08, `use = "story4"`, the default; owner):** "You said lately" is gone. Each user turn is "[Game
+  m:ss] readout", then the user's own words if any; its lines are real assistant turns; a quiet stretch keeps one real
+  `@` turn. Past turns are cached and the cache grows by what was added (a look reads ~70-100 new tokens: 97 ms median
+  alone); a notes rewrite no longer drops it. Context limit 6,144 tokens: ~100 tokens an exchange, so 3-4 minutes
+  (~45 exchanges) of history, then the oldest quarter goes (a full re-read, ~1.8 s on Qwen's thread). Lab: 21 lines (was
+  14), following the rooms, fights and health (it overuses the health percent). In the game: frames 36-38 ms.
+  Each look is read from scratch; the only memory is the text. Two prompts: the commentary and the notes call.
 - Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.

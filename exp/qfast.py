@@ -10,7 +10,7 @@ Same weights as the transformers model (it is passed in); qfast_check.py compare
 import torch, torch.nn.functional as F
 from transformers.models.qwen3_5 import modeling_qwen3_5 as hq
 
-TMAX = 4096                                                    # (doc style's prompts reach ~2,300 tokens)
+TMAX = 6144                                                    # (doc style's prompts reach ~2,300 tokens)
 
 
 def rms0(x, w, eps):                     # Qwen3_5RMSNorm (zero-centred weight), in fp32, back to x's dtype

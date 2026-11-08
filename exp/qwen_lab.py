@@ -10,6 +10,7 @@ base = cm.load_cfg('exp/qwen.toml')
 V = tomllib.load(open('exp/qwen_prompts.toml', 'rb'))
 names = sys.argv[1:] or list(V)
 brain = cm.Brain(base)
+if __import__('os').environ.get('CTX'): brain.ctx_limit = int(__import__('os').environ['CTX'])   # (a low context limit: test the trim)
 
 # the session: (second, events); the state follows from them
 EV = {3: ['a door opened'], 9: ['a zombieman noticed you'], 10: ['you took 8 damage'], 11: ['you hit a zombieman'],
@@ -63,7 +64,7 @@ for vn in names:
     com.last_line = com.prev_look = -1.0
     if cfg.get('style') == 'story':
         if ST is None: ST = story_setup()
-        sty, nm, brief, route = ST; com.brief = brief; com.story_t = 0.0
+        sty, nm, brief, route = ST; com.brief = brief; com.story_t = 0.0; com.turn_t = -1.0
         lab = dict(area=None, since=0.0, visits={}, still=0.0, log=[], shots=0, hits=0, t=0.0)
         def where(t):
             a = None

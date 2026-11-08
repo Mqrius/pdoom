@@ -21,7 +21,7 @@ name = "Qvetch"     # what it is called (the prompt's {name}, the panel)
 
 # the prompt: a variant from qwen_prompts.toml (its prompt and example turns; exp/qwen_lab.py compares them), under
 # this file's own keys (set prompt = """...""" here to override it). chat_shape2 won the lab's round 2 (NOTES).
-use = "story2"          # (story style: the level by named areas, its own notes; "chat_shape2": the plain one)
+use = "story4"          # (story style: the level by named areas, its own notes; "chat_shape2": the plain one)
 
 # (the owner's prompt from the first playtest; as "yours" in qwen_prompts.toml)
 #prompt = """You are {name}, a sarcastic but silent watcher overseeing Doom. Most of the time you say nothing, which is done by saying the character @ by itself.

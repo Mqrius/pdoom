@@ -159,13 +159,14 @@ def user_text(state, events, said, owner, now, last_look):
     return t + ''.join(f'\nThe player says to you now: "{o}"' for o in owner)
 
 
-def chat_texts(tok, cfg, user, extra=''):
+def chat_texts(tok, cfg, user, extra='', turns=()):
     """chat style: the chat template, cut where the user's message starts (the system prompt, its example turns and
     extra text after it, e.g. story style's level and story so far: the cached part)."""
     prompt = cfg['prompt'].replace('{name}', cfg.get('name', 'Qwen')) + (('\n\n' + extra) if extra else '')
     import story as sty                                        # (who: the scenes told about the user, not to "you")
     shots = [m for sh in cfg.get('shots', []) for m in (dict(role='user', content=sty.third_person(sh['user'], cfg.get('who', 'you'))),
                                                         dict(role='assistant', content=sh['reply']))]
+    shots += [m for u_, a_ in turns for m in (dict(role='user', content=u_), dict(role='assistant', content=a_))]   # (real past turns)
     full = tok.apply_chat_template([dict(role='system', content=prompt)] + shots + [dict(role='user', content=user)],
                                    add_generation_prompt=True, enable_thinking=False, tokenize=False)
     i = full.rindex('<|im_start|>user'); return full[:i], full[i:]
@@ -230,6 +231,7 @@ class Brain:
             if s.engine == 'fp16': import qfast; s.fq = qfast.FastQwen(s.model)
         s.end_ids = sorted({s.tok.convert_tokens_to_ids(t) for t in ('<|im_end|>', '<|endoftext|>')} - {None})
         s.ptext = None; s.pcache = None; s.trace = None; s._traced = None
+        s.ctx_limit = s.fq.tmax - 800 if s.engine != 'hf' else 10 ** 9    # (the prompt, before this look's part and its line)
         log(f'qwen: {mid} loaded in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 1e9:.1f} GB on the GPU so far')
 
     def enc(s, t): return s.tok.encode(t, add_special_tokens=False)
@@ -244,7 +246,10 @@ class Brain:
             out = s.model(torch.tensor([fids], device='cuda'), past_key_values=s._cache, use_cache=True)
             s._cache = out.past_key_values; return out.logits[0, -1].float()
         if cached != s.ptext:
-            s.fq.reset(); s.fq.prefill(s.enc(cached)); s.pcache = s.fq.snapshot(); s.ptext = cached
+            if s.ptext and cached.startswith(s.ptext):         # (new turns after the old ones: only those are read)
+                s.fq.restore(s.pcache); s.fq.prefill(s.enc(cached[len(s.ptext):]))
+            else: s.fq.reset(); s.fq.prefill(s.enc(cached))
+            s.pcache = s.fq.snapshot(); s.ptext = cached
         s.fq.restore(s.pcache); return s.fq.prefill(fids).float()
 
     @torch.inference_mode()
@@ -254,9 +259,8 @@ class Brain:
         tokens (cut there: '</think>' is fed and it answers); the thinking is kept in s.last_think, not returned."""
         ids = s.tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=bool(think), tokenize=True,
                                         return_dict=True)['input_ids']
-        s.ptext = None
-        if s.engine == 'hf': lg = s._begin('', list(ids))
-        else: s.fq.reset(); lg = s.fq.prefill(list(ids)).float()
+        if s.engine == 'hf': s.ptext = None; lg = s._begin('', list(ids))
+        else: s.fq.reset(); lg = s.fq.prefill(list(ids)).float()   # (the cached prompt's snapshot stays good)
         out = []; s.last_think = ''
         if think:
             end_t = s.enc('</think>'); th = []
@@ -272,7 +276,7 @@ class Brain:
             tk = s._sample(lg, temperature)
             if tk in s.end_ids: break
             out.append(tk); lg = s._feed([tk])
-        s.ptext = None
+        if s.engine == 'hf': s.ptext = None
         if s.trace is not None:
             D = lambda i_: s.tok.decode(i_, skip_special_tokens=False)
             s.trace(dict(k='write', why=why, text=D(list(ids)), n=len(ids), gen=(D(out_th) if think else '') + D(out), gen_n=len(out), T=temperature))
@@ -369,7 +373,7 @@ class Commentator:
     def __init__(s, cfg_path, on_text, logpath, log=print, cfg=None, brain=None, on_ready=None):
         """brain given (qwen_lab.py): no thread, the caller runs step(); cfg: knobs instead of the file's."""
         s.path, s.on_text, s.logf, s.plog = cfg_path, on_text, open(logpath, 'a', encoding='utf-8', buffering=1), log
-        s.on_ready = on_ready
+        s.on_ready = on_ready; s._ctx_ok = None
         # (every token it sees and writes, decoded from the ids really used; exp/prompt_view.py shows it live)
         s.trace_path = (logpath[:-4] if logpath.endswith('.log') else logpath) + '_trace.jsonl'
         s.tracef = open(s.trace_path, 'a', encoding='utf-8', buffering=1)
@@ -379,6 +383,7 @@ class Commentator:
         s.last_line = time.time(); s.prev_look = time.time(); s.ready = False; s.running = True; s.stats = []
         # story style: the level brief, the story so far (Qvetch's own), where its log and numbers come from
         s.brief, s.story, s.story_t, s.story_n = '', '', time.time(), 0
+        s.turns, s.turn_t, s.quiet = [], time.time(), None   # (real past turns; when the last ended; a quiet look's text)
         s.story_src = None                      # () -> (log lines, profile words); the game's Tracker, or the lab
         s.scene_src = None                      # (new event texts, old ones) -> the scene's words
         if brain is not None: s.brain = brain; s.brain.trace = s._trace; s.ready = True; return
@@ -436,12 +441,21 @@ class Commentator:
             old = [e[1] for e in events if e[0] <= s.prev_look and now - e[0] < 12.0][-3:]
             import story as sty
             pw = C.get('who', 'you'); pn = 'the player' if pw == 'you' else pw; PN = pn[0].upper() + pn[1:]
-            u = sty.third_person(s.scene_src(new, old), pw)
-            if s.said: u += '\nYou said lately (oldest first): ' + '; '.join(
+            extra_ = s.brief + ('\n\nYour notes on the marine so far: ' + s.story if s.story else '')
+            if C.get('turns'):                                 # real turns: the game's readout, then the user's own words
+                ev = sty.merge_events([e[1] for e in events if e[0] > s.turn_t])[-6:]
+                u = f'[Game {clock(gt)}] ' + sty.third_person(s.scene_src(ev, []), pw) + ''.join(f'\n{o}' for o in owner)
+                cached, fresh = chat_texts(s.brain.tok, C, u, extra_, s.turns)
+                while s.turns and cached != s._ctx_ok and len(s.brain.enc(cached)) > s.brain.ctx_limit:   # (full: the oldest go)
+                    del s.turns[:max(1, len(s.turns) // 4)]; cached, fresh = chat_texts(s.brain.tok, C, u, extra_, s.turns)
+                s._ctx_ok = cached
+            else: u = None
+            if u is None or not C.get('turns'): u = sty.third_person(s.scene_src(new, old), pw)
+            if not C.get('turns') and s.said: u += '\nYou said lately (oldest first): ' + '; '.join(
                 (f'{pn} said "{a}"' if who == 'you' else f'"{a}"') + f' ({int(now - t_)}s ago)' for t_, who, a in s.said)
-            u += ''.join(f'\n{PN} says to you now: "{o}"' for o in owner)
-            extra = s.brief + ('\n\nYour notes on the marine so far: ' + s.story if s.story else '')
-            cached, fresh = chat_texts(s.brain.tok, C, u, extra)
+            if not C.get('turns'):
+                u += ''.join(f'\n{PN} says to you now: "{o}"' for o in owner)
+                cached, fresh = chat_texts(s.brain.tok, C, u, extra_)
         elif doc:
             news = s.doc.add_game(state.replace('\n', ' '), events, gt, C.get('status_every', 8.0))
             if not news and not owner: return None
@@ -456,6 +470,12 @@ class Commentator:
                                 avoid=[a for _, who, a in s.said if who == 'me'], speak=(name.upper() + ':') if doc else None)
         s.stats.append(st)
         for o in owner: s.said.append((now, 'you', o))
+        if C.get('turns') and C.get('style') == 'story':
+            if line is None and owner: s.turns.append((u, '@')); s.turn_t = now      # (what the user said stays)
+            elif line is None: s.quiet = s.quiet or u                                 # (the first quiet look since a reply)
+            else:
+                if s.quiet: s.turns.append((s.quiet, '@'))                            # (a real silence, then the line)
+                s.turns.append((u, line)); s.turn_t = now; s.quiet = None
         if line is None: s.on_text('pass', ''); return None
         s.on_text('end', line); s._w(f'LOOK {fresh!r}\n{name.upper()}: {line}')
         if doc: s.doc.lines.append(f'{name.upper()}: {line}')

@@ -54,6 +54,13 @@ def third_person(text, who):
     return first + nl + rest
 
 
+def merge_events(ev):
+    """Repeated events once, with a count ("you picked up armour (x3)"), in order of first appearance."""
+    n = {}
+    for e in ev: n[e] = n.get(e, 0) + 1
+    return [e if c == 1 else f'{e} (x{c})' for e, c in n.items()]
+
+
 def profile_words(shots, hits, kills, total, deaths, secrets, nsec, secs):
     acc = f'{int(round(100 * hits / shots))}% of {shots} shots hit' if shots >= 5 else 'barely a shot fired yet'
     return (f"{int(secs // 60)} minutes in. {kills} of {total} monsters dead, {acc}, "
