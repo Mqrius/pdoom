@@ -317,8 +317,11 @@ resolution and levels; what the headline claim is, stated so it survives a close
 (the owner plays 160x100 for smoothness). The README gets an honest list (exact / fuzzy / cheated / not implemented / doesn't
 run), then a technical section: the tricks and where they came from (HANDOFF.md lists the prior work: Qwenputer,
 nesformer, qwenputer-doom, weight-space programming). The one-sentence claim: the owner has one, take the best of both.
-Licence: the owner wants "anyone can do anything", but thinker.py copies Doom's GPL tables (info.c's states, m_random.c) and
-much logic is ported from its code: open question, GPL-2.0-or-later is the safe choice.
+Licence: GPL-2.0-or-later (decided: thinker.py copies Doom's GPL tables, info.c's states and m_random.c, and much logic is
+ported from its code). LICENSE file still to add.
+Draft announcement (owner's line, then the technical one; fps and level scope to add once final): "pDoom: running Doom in the
+brain of an LLM. Gamestate and textures go in, pixels come out. No training: every wall, monster and pixel is computed by a
+Qwen3.5 model's own attention heads and MLPs, each forward pass one game tic."
 **CUDA (sized 2026-11-09):** the 10 fused kernels are already plain CUDA C++ (the engine has nothing HIP-specific in them).
 hipk.py (58 lines) would need an NVRTC + cuLaunchKernel twin; hard_exit is Windows-only. An hour or so, but nothing here
 can test it (one AMD card): ship AMD, invite the PR, or include it marked untested.
