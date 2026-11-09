@@ -138,5 +138,4 @@ only the rows the host wrote are copied between frames.
 
 Doom's game logic and tables are from [id Software's GPL source](https://github.com/id-Software/DOOM), so this project is
 licensed GPL-2.0-or-later (see `LICENSE`). Levels and art are [Freedoom](https://freedoom.github.io/), downloaded at first
-start. The commentator that talks beside the game lives on the `qvetch` branch. `NOTES.md` and `NOTES_HISTORY.md`
-are the full working record, including what didn't work.
+start. The commentator that talks beside the game lives on the `qvetch` branch. `NOTES.md` holds the working notes.

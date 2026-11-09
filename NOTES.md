@@ -1,8 +1,6 @@
-# p(Doom) — working notes (current state, 2026-11-05)
+# pDoom: working notes
 
-Read this first. It says what exists now, what to watch out for, and what is next. The dated record of how it got
-here (measurements, bugs, designs tried) is `NOTES_HISTORY.md`: look there only for the why of something.
-`HANDOFF.md` describes the very first design (the map baked into the weights), long gone.
+Read this first. It says what exists now, what to watch out for, and what is next. Git history has the dated record.
 
 ## The goal (owner's words, paraphrased)
 Something that can be posted as "Does it run Doom?" / "What's your p(Doom)?" and is **not disappointing when people
@@ -41,7 +39,7 @@ raising, refire spread, P_CheckAmmo, pellets), the full status bar (numbers, sma
 crosses its box diagonal (slopes within ~5%, `hitscan_test` shows them; no hit changed); melee fires at slope 0 (Doom
 aims it within 64 at the punch's angle); a ray sees only its 12 nearest intercepts that can matter; no infighting (monster attacks only hit the player); no gibs for the
 new monster types; the chainsaw cycle is 9 tics (Doom's 0-tic row); weapon pickups switch a tic late; melee does not
-turn the player to the target; no reaction time (Doom: 8 tics before a first missile); no screen melt, no sounds;
+turn the player to the target; no reaction time (Doom: 8 tics before a first missile); no screen melt;
 monsters do not open doors; sight is Doom's P_CheckSight per line (each line's opening tested alone against the
 window to the player's body: two lines shutting it together are missed; `sight_test` saw none in 1,740 cases); sprites
 take their light from their spawn sector.
@@ -55,9 +53,7 @@ against the state; `play_live ... mute` turns it off), **exits and level transit
 walk-over 52, 124 secret: `exit_lines_test`; at the tally's end play_live starts itself again as the next map
 (E1M3's secret exit: E1M9), carrying health, armour, ammo, weapons and the ready weapon (raised from the bottom);
 keys and power-ups dropped; a death restarts the level from a pistol start; E1M6-7 skipped until they fit; after
-E1M8 a new game. The transition itself is untested in the window). Left: Qwen integration (the owner: maybe the
-most important); sound ids from the network instead of the host's diffing (the owner's idea: the tokens that
-decide an event output its sound, as pixels output colours).
+E1M8 a new game. The transition itself is untested in the window).
 **Playtest notes (owner, 2026-11-06), open:** a twitching sprite (the body on a pole, far ahead and right of the
 start: a snap note); ViZDoom missing geometry (snap note); vertical render glitches; fireballs may not fly
 diagonally down (unsure); 160x100 plays at ~30 fps, not the ~40 the frame time allows (the host's Python?); the
@@ -143,8 +139,7 @@ or a moving sector; no things): exact, 2,640 -> 1,990 lines a group, frame 59.1 
 for only the imps that read sight next tic (A_Look / A_Chase entered, a hitscan now; ranked, 3 groups instead of 9):
 the copies fell 17,910 -> 5,970 tokens but the frame only to 58.7 ms (the slot reads cost a layer of 2.1 ms) and
 3% of E1M2's sight checks went wrong (ranks of high-index imps). Sight was not the cost: layers 0-4 are the movement
-pairs (mpair: 87 imps x 60 blockmap slots, MLP-heavy) and the line copies. The start copy 6 ms (x 4.8 GB). Earlier: With Qwen beside it
-(+8.5 GB in fp16) E1M2-E1M4 were over the owner's 18 GB limit; with the 4-bit engine (+2.6 GB) they fit. Loading E1M2 crashed in capture: a host read of "can a key
+pairs (mpair: 87 imps x 60 blockmap slots, MLP-heavy) and the line copies. The start copy 6 ms (x 4.8 GB). Loading E1M2 crashed in capture: a host read of "can a key
 come after this query" inside graph recording, which E1M1's plan never needed; now kept from the warm-up.)
 | E1M8 | 930 | 0 | 12,288 | 2.2 GB | **plays**: a 150-tic walk right (fixed: no monsters left out the player's last token); the barons (3003) are not monsters yet |
 | E1M9 | 1935 | 143 | **32,768** | 10.4 GB | |
@@ -170,195 +165,41 @@ come after this query" inside graph recording, which E1M1's plan never needed; n
   barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
 - Every unknown special is ignored (the level plays, that line does nothing). Player 1's start comes from the map.
 
-**Qvetch moved (2026-11-09): every Qwen-commentator file and the `qwen` flag of play_live live on the `qvetch` branch now.**
-The next sections describe that work; on `main` the files they name are gone.
-
-## Qwen integration: the plan (agreed with the owner 2026-11-06: options 1 + 2)
-**What:** live commentary you can talk back to ("Doom itself backseat-driving your Doom"), plus a dungeon master that
-now and then edits the game. Not a player.
-**Model:** bigger and quantized beats small and 16-bit. At batch size 1 a token costs one read of the weights:
-0.6B 16-bit ~1.2 GB (~3-6 ms a token), 4B 4-bit ~2.2 GB (~5-8 ms), 8B 4-bit ~4.5 GB (~10-14 ms). One token a tic
-at 160x100 keeps ~25-30 fps. Memory: 160x100 fits either; at full res planning peaks ~16 GB, so 4B is the safe size.
-Context stays small (a few dozen words of game state plus the owner's lines).
-**Phases:**
-0. *Prototype beside the network* (one session): the real Qwen in play_live's process (fp16 first; measure tokens/s
-   on ROCm Windows), fed the game's facts (temporarily as host-formatted text); the owner types replies. Answers:
-   is it fun, how fast really. Also test 4-bit there (whatever runs on ROCm Windows; else our own GEMV kernel).
-1. *Words from the network*: the compiled stages write Qwen's own token embeddings into a few text-slot tokens each
-   tic (health, ammo, the nearest monster's kind, kills, this tic's events: the sound ids already say what happened),
-   by a table read of embedding rows (thinker-style tables: a vocabulary of numbers 0-200, monster and weapon names,
-   event words). Qwen reads the game as words; no trained adapter.
-2. *Qwen in the checkpoint*: its layers block-diagonal with ours (its dims on text tokens only; the engine skips the
-   zeros, so the game's tokens never run Qwen and Qwen's never run the game). Engine work: a dense (and 4-bit GEMV)
-   path for the text tokens, RoPE and Qwen's QK-norm on their heads, real RMSNorm on them (our tokens fake it with the
-   ballast). Placement: Qwen reads last tic's word slots (host feedback), so it adds no depth to the frame.
-3. *Talk back and the dungeon master*: the owner's typed words are appended as text tokens (prefilled over a frame or
-   two); Qwen's commands come from a small allowed vocabulary (constrained sampling: spawn, lights, open, ...), the host
-   turns them into state edits (the sector and mover tokens are already host-editable: edit_demo.py).
-**Open:** which Qwen (the family our checkpoint's architecture comes from; the owner mentions newer ones), 4-bit
-format and kernel, how often it speaks (every few tics, or on events).
-**Decided after (owner, 2026-11-06):** (a) Qwen stays out of the engine's planning: a dense block of its own in the same
-layers (planning finds sparse structure; Qwen has none, and its growing text would break the cached plan); only the
-game's writes into the word slots are planned. (b) No game words inside its sentences: the game is a *dashboard* of
-fixed slots (state plus a short rolling list of recent events) rewritten in place each tic; new tokens read it, old
-ones keep what they saw. **Turns (owner's idea): Qwen always has one.** Every tic it gets a look and either speaks or
-emits a pass token; a pass is computed and thrown away (no growing transcript: 35 a second of silence). Once speaking
-it emits a word-piece a tic, each reading the current dashboard, so it can switch tack mid-sentence. The owner's typed
-line goes on the dashboard (seen at its next look, mid-sentence too) and into the transcript at its next pause.
-Chattiness: a bias on the pass token's probability (drifting with time since its last comment), tuned so it decides
-for itself but neither chatters nor reacts robotically to every hit. Unknown until phase 0: whether a small model
-uses the pass token well from a prompt alone (else the bias and a minimum gap, still no training).
-**Tuned live, shown live (owner):** prompting is a vibe, not a test: the system prompt, pass bias, minimum gap and
-temperature live in a small file play_live re-reads when it changes (edit it mid-playtest; no restart, no replan: Qwen
-is outside the plan), plus hotkeys for chattier / quieter; each change is logged beside the play recording. Its
-tokens show the moment they come (a panel beside the game, or the terminal): a pass is a line break, runs of passes
-collapse into one.
-
-## Qwen phase 0: built (2026-11-06; `play_live ... qwen`, `exp/commentator.py`, knobs `exp/qwen.toml`)
-- Qwen3.5-4B fp16 in its own thread and CUDA stream beside the network (the game loop syncs only its own stream).
-  The host writes the facts as text (commentator.Facts: diffs of the player's and movers' state, sound ids). Named
-  Qvetch (owner's pick of a name is open). Panel beside the game (a pass: a line break), Enter to talk, [ ] bias.
-- Measured (7900 XT): load 9 s, 8.5 GB; a look (~200 new tokens on the cached prompt) ~200 ms alone, ~475 ms beside
-  the game; a token 46 ms alone (kernel-launch bound: the DeltaNet layers fall back to PyTorch's reference code),
-  93 ms beside the game; the network's frame 29 ms -> 50-60 ms while Qwen works. Memory 17.7 GB together at 160x100:
-  at the owner's limit. 4-bit (or our own engine running Qwen) is needed before full res.
-- Prompting (owner: rules hurt a small model; give a vibe and a conversation shape): a history of real turns that all
-  speak teaches it to always speak, so its lines are quoted in the question, or (doc style, the Janus way) there is
-  no assistant at all: a game log it writes into, the decision being whether the next line starts with its name.
-  `exp/qwen_lab.py` runs prompt variants (`exp/qwen_prompts.toml`) over one scripted 3-minute session.
-- The pass token is a knob (owner: "@", which it never says otherwise); a line starting with it is a pass, a pass
-  or a newline later in a line ends it unseen. The turn's end token works too but needs a huge bias.
-- Lab results (`logs/qwen_lab_run1.txt`, `run2.txt`; 180 looks of the scripted session):
-  rules-first prompt: 4 lines, answered the player with "..."; vibe + a preloaded conversation that is mostly @
-  (`chat_shape`): by far the most alive voice, but 81 rambling lines with verbatim repeats; the game's log as a
-  document (`doc_log`, Janus-style): tender and odd, but it copies its own lines into loops, and looks cost 0.5 s
-  (the whole log is prefilled); a commentary-track document: trivia-bot, loops. Round 2 with two output filters
-  (not rules): `sentences` (a line ends after one or two) and `repeat_words` (a line sharing four words in a row
-  with a recent line is dropped, already-shown words taken back): `chat_shape2` 13 lines, no repeats, every player
-  line answered in character -> the default (`use = "chat_shape2"` in qwen.toml). `doc_log2`: 8 lines, the most
-  unhinged ("The imp was my boyfriend."), slow. Lesson: a vibe plus a conversation shape, then filter the output;
-  repetition and length are fixed outside the prompt, not with more rules.
-- **Made cheap (2026-11-06, `engine = "q4"`, the default):** the profile said "CPU-bound" (40.6 of 45.8 ms
-  issuing) but a GPU graph of our own decoder (`exp/qfast.py`: fixed-size state, the DeltaNet recurrence and the
-  attention's key buffers; matches transformers, 20/20 greedy picks) only gave 39 ms: the CPU was waiting on a full
-  queue. The real cost: rocBLAS's batch-1 matrix-vector runs at 180-300 GB/s on these shapes (the card: ~620;
-  `exp/gemv_bench.py`). So `exp/q4.py`: 4-bit weights (groups of 64, scale + offset, round-to-nearest) and our own
-  hiprtc kernel (a wave per 4 rows, 32 weights a lane a step; 660 GB/s on the output matrix), prefills dequantize
-  per matrix (a kernel, 0.1 ms) into a scratch buffer for torch's matmul; loaded on the CPU and quantized onto the
-  GPU (fp16 never on the GPU). Alone: 17.6 ms a token. Beside the game (700 frames, imp): the frame 31-35 ms (was
-  50-60; 29 alone), a token 33 ms (was 93), a look 133-201 ms (was 475), both together 13.4 GB (was 17.7); Qwen
-  itself 2.6 GB (was 8.6). The lab's voice survives 4 bits (`logs/qwen_lab_run3_q4.txt`). Trap met on the way: a
-  check holding fp16 and its cache peaked at 16.4 GB and spilled into system memory (100 ms a token, 6.8 s prefills).
-  Left: the ~1 ms a layer outside the matrices (small ops; fuse them), the small matrices' 160-180 GB/s (latency).
-- **Context as a story (2026-11-06, `use = "story1"`, the default; owner: "story style makes more sense"):** three
-  layers by rate of change. The level: sectors grouped into areas (`exp/areas.py`: joined across walkable openings
-  64+ wide; doors, lifts, secret spots apart; features: size, sky, liquid floor, light, what it holds), named once per
-  map by Qwen ("Area 59: the chainsaw yard"; cached `.cache/areas_<MAP>.json`, raw reply `logs/areas_<MAP>_raw.txt`).
-  The story so far: Qvetch's own notes on "the marine" (3 sentences, every 30 s with something new; from the game's
-  log of events and area changes, and a profile in words: kills, accuracy, deaths, secrets). Both in the cached part.
-  The scene each look (`exp/story.py` scene_words): the area (and whether it is a revisit), monsters with sight of
-  you and where (front / side / behind, distance in words), standing still, health and weapon, what just happened.
-  Lab: names fit, notes mostly factual (some confabulation: an invented death), 6 lines in 180 looks, using places
-  ("The vast hall... vast for one thing: the silence between blows."). In the game: scenes from the real state.
-  Traps met: Qwen copied the literal "id:" label (ask for "Area N: name"); two rooms got one name (deduped); F.conv1d
-  on ROCm goes to MIOpen, which compiles per new length: a long prompt hung 20 min, and it was also most of a token's
-  time (fp16 graph 39 -> 18.4 ms a token, a 200-token prefill 292 -> 99 ms once replaced by shifted multiply-adds).
-- **Is it coherent at all? (`exp/qwen_chat.py`, plain multi-turn chats, no game):** fp16 is fully coherent: facts,
-  arithmetic, memory across turns, an exact log summary (55 damage, added right), and as Qvetch a vivid, in-character
-  persona that remembers what you said ("You told me... you died to an Imp for the third time"). Its natural register
-  is long theatrical replies with stage directions. Our 4-bit (round-to-nearest, groups of 64) costs: plain chat
-  still fine, but it added 8+10+20+17 = 45, the persona turned shouty, and it lost the thread when asked to recall.
-  So the game was starving it (a pass-or-one-line job, no real turns, its own lines only quoted), and 4-bit RTN also
-  hurts. Options: better weights (8-bit, or 4-bit with smaller groups / sensitive layers kept), real dialogue turns
-  when the player talks.
-- **Thinking mode and 8-bit (2026-11-07):** with thinking on (`Brain.write(think=N)`), 4-bit adds right and keeps the
-  thread, but it thinks to the 800-token cap nearly every reply: 9-18 s (fp16 11-41 s); only for background work.
-  8-bit (`engine = "q8"`, the default now; `q4.py` Q8Linear: symmetric int8, groups of 64, our kernel): weight error
-  16x below 4-bit; the layer matrices as fast as 4-bit (latency-bound), the output matrix 0.92 vs 0.53 ms; 4.34 GB.
-  Plain chats without thinking: 55 right, recall right ("Tom, Doom"; "you died to an imp for the third time").
-  Beside the game (600 frames): frames 30-31 ms (as with 4-bit; 36-38 while it writes its notes), a token 52 ms
-  speaking, ~15 GB together.
-- **9B at 4 bits (2026-11-07, the default now: `model = "Qwen/Qwen3.5-9B"`, `engine = "q4"`):** in the plain chats
-  it is as right as 4B at 8 bits (55, both recalls) and a better Qvetch: calmer, literary, uses its own prompt ("It's
-  just a cat to me, really. A fluffy, horned cat that wants to play."). Our simple 4-bit is fine at this size. 6.25
-  GB alone (the shared ASCII vocabulary); beside E1M1 at 160x100 16.7 GB together (the owner's limit ~18), frames
-  32-35 ms (4B at 8 bits: 30-31; copy-back and read-back a little slower too), a token 35 ms speaking, a look ~130-190
-  ms. No room left for bigger maps or full res beside it: there 4B at 8 bits (~15 GB) or a better 3-bit 9B (GPTQ).
-- **Told about "the user" (2026-11-07, owner's idea; `who`, `use = "story2"` the default):** in a user message "you"
-  is the assistant, so "You are in the healing chamber, health 118%" told Qwen it was there ("the chamber you're
-  bleeding out in" at 118%). Lab, the 9B, one session each: "you" 10 lines, mostly mood; "the user" 14, reacting to
-  the events (the shotgun, the imp, the blue key) and quoting the profile ("Sixty percent. In this place, that's
-  better than hope."); "the player" 12, between. Also found by the readout (`exp/qwen_readout.py`): its own six
-  recent lines were most of each look (it reads itself), the brief is 800 tokens of "the passage between...".
-- **Real turns (2026-11-08, `use = "story4"`, the default; owner):** "You said lately" is gone. Each user turn is "[Game
-  m:ss] readout", then the user's own words if any; its lines are real assistant turns; a quiet stretch keeps one real
-  `@` turn. Past turns are cached and the cache grows by what was added (a look reads ~70-100 new tokens: 97 ms median
-  alone); a notes rewrite no longer drops it. Context limit 6,144 tokens: ~100 tokens an exchange, so 3-4 minutes
-  (~45 exchanges) of history, then the oldest quarter goes (a full re-read, ~1.8 s on Qwen's thread). Lab: 21 lines (was
-  14), following the rooms, fights and health (it overuses the health percent). In the game: frames 36-38 ms.
-  Each look is read from scratch; the only memory is the text. Two prompts: the commentary and the notes call.
-- Monsters ride lifts (2026-11-06): a sector id per mover (msid: the touched line's side, else kept), its live
-  floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
-  the player's last token); `exp/monster_lift_test.py`.
-
-## Next: split Qvetch off, release standalone p(Doom) (agreed with the owner 2026-11-09; not started)
-**Split.** GitHub cannot fork a repo into its own owner's account, so "fork" means a `qvetch` branch from today's main
-(8a33bc6), or a second repo. Main then drops it in one commit, no history rewrite. Qvetch-only: exp/ areas, commentator,
-gemv_bench, prompt_view, q4, q4_bench, q4_check, q8_bench, qfast, qfast_check, qwen.toml, qwen_bench, qwen_chat, qwen_lab,
-qwen_prof, qwen_prompts.toml, qwen_readout, story; 13 lines of QWEN hooks in play_live. Stays in main: hard_exit, the
-excepthook, the exit deadline, the frame watchdog (none are Qwen's), engine fixes.
-**Facts found for the release (2026-11-09):**
-- No LICENSE in the repo (nothing is licensed until one is added). Qwen3.5 is Apache 2.0; Freedoom is BSD-style.
-- Runs on AMD only as written: engine.py's fused kernels go through hipk.py (hiprtc, ROCm on Windows, gfx1100). README and
-  HANDOFF.md are stale (README: "Python 3.13", old scripts). constraints.txt is the only dependency record.
-- `pdoom.py` is the one-command start (venv, torch from AMD's index, Freedoom checked by hash). First start compiles and
-  plans (minutes); .cache/ holds 3.4-4.3 GB per level and size and `cache_trim` keeps it bounded.
-**Open decisions (the owner's):** what the release is (code that builds the weights; or a downloadable checkpoint too, e.g.
-on Hugging Face: it would hold Freedoom's art, which BSD allows); supported hardware (AMD only, or a CUDA port first); default
-resolution and levels; what the headline claim is, stated so it survives a close look (see The goal).
-**Decided (owner, 2026-11-09):** Qvetch goes on a `qvetch` branch. Code on GitHub only, no Hugging Face. 320x200 is the default
-(the owner plays 160x100 for smoothness). The README gets an honest list (exact / fuzzy / cheated / not implemented / doesn't
-run), then a technical section: the tricks and where they came from (HANDOFF.md lists the prior work: Qwenputer,
-nesformer, qwenputer-doom, weight-space programming). The one-sentence claim: the owner has one, take the best of both.
-Licence: GPL-2.0-or-later (decided: thinker.py copies Doom's GPL tables, info.c's states and m_random.c, and much logic is
-ported from its code). LICENSE file still to add.
-Draft announcement (owner's line, then the technical one; fps and level scope to add once final): "pDoom: running Doom in the
-brain of an LLM. Gamestate and textures go in, pixels come out. No training: every wall, monster and pixel is computed by a
-Qwen3.5 model's own attention heads and MLPs, each forward pass one game tic."
-**CUDA (sized 2026-11-09):** the 10 fused kernels are already plain CUDA C++ (the engine has nothing HIP-specific in them).
-hipk.py (58 lines) would need an NVRTC + cuLaunchKernel twin; hard_exit is Windows-only. An hour or so, but nothing here
-can test it (one AMD card): ship AMD, invite the PR, or include it marked untested.
-**Unmodified Qwen FPS (computed 2026-11-09, not measured):** the whole game does not fit. Dense in the stock class: 88-128 B
-parameters (hidden 16,384, 86 layers), 0.4-0.5 TB at fp32, 700-775k tokens, hidden state 46-51 GB. A forward pass without
-a cache is ~1.5 EFLOP (crude): about half a day per frame on this card even if it fitted; hours with the prefix cached. The
-stock class has only ever run an 80x50 crop of an old version (46 s a frame on CPU, HANDOFF). A real number needs another
-way: every layer through the stock module's code, one at a time (5 GB each), checked against the engine.
+## Release: decisions and what is left
+**Decided (owner, 2026-11-09):** code on GitHub only, no Hugging Face. 320x200 is the default (the owner plays 160x100 for
+smoothness). Licence GPL-2.0-or-later (thinker.py copies Doom's GPL tables, info.c's states and m_random.c, and much logic is
+ported from its code). AMD only for release. The Qwen commentator lives on the `qvetch` branch. `pdoom.py` is the start.
+**Draft announcement** (fps and level scope to add once final): "pDoom: running Doom in the brain of an LLM. Gamestate and
+textures go in, pixels come out. No training: every wall, monster and pixel is computed by a Qwen3.5 model's own attention
+heads and MLPs, each forward pass one game tic."
+**CUDA (sized 2026-11-09):** the fused kernels are already plain CUDA C++. hipk.py (58 lines) would need an NVRTC +
+cuLaunchKernel twin; hard_exit is Windows-only. An hour or so, but nothing here can test it (one AMD card).
+**Unmodified Qwen FPS (computed 2026-11-09, not measured):** the whole game does not fit. Dense in the stock class: 94-128 B
+parameters (hidden 16,384, 86 layers), 0.4-0.5 TB at fp32, 775k tokens, hidden state 51 GB. About half a day per frame on this
+card even if it fitted; hours with the prefix cached.
 **Before release, unverified or unfinished:**
 - The full suite has not run since the sight cull and FusedHead.cap_for (run at 160x100 and 320x200).
-- Stock-transformers proof: stock_full.py (removed, in git history) belonged to the first design (the map in the weights) and said nothing
-  about today's network. Needed: every layer through the stock module's code, one at a time, compared with the engine.
-- Which levels ship: E1M1, E1M5 play; E1M2-4 ~16 fps at 160x100, unplayed to the end; E1M6-7 too big. Missing content
-  (spectres, lost souls, barons, E1M8's boss floor, stairs, crushers) decides how far a player can get.
-- A level's transition and a real Esc exit, by hand; a run from a clean clone on a clean venv.
+- Stock-module proof: every layer through the stock module's code, one at a time (5 GB each), compared with the engine.
+  `exp/engine_vs_stock.py` is the starting point (movement only so far).
+- A level's transition and a real Esc exit, by hand; a run from a clean clone on a clean venv (`pdoom.py`).
+- Other levels at 320x200 are unmeasured, so they run at 160x100.
 - A technical / interactive explainer page: the owner has one from an outdated snapshot to reuse or replace,
   https://claude.ai/code/artifact/64b65670-290b-4a1f-9f18-24d2f32abcac
-- Presentation: README, a short video or GIF, the tweet ("Does it run Doom?" / "What's your p(Doom)?"), an honest
-  list of what the host does (input, display, copy-back, sound playback) and what it does not.
+- Presentation: a short video or GIF, the tweet ("Does it run Doom?" / "What's your p(Doom)?").
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
   sequence, and the only way backwards is the host's copy-back (one tic). Autoaim needed its own ray tokens after
   the walls; the teleport is found from last tic's step. Design new stages by where their tokens go first.
 - **Channels belong to tokens, not to the model.** Two inputs can share a channel when no head reads both kinds of
-  token (the rays' checklist on the walls' ids: 25% less frame memory). The same idea is the packed residual, and the
-  room for Qwen. But writes are ordered per channel by the compiler: two stages writing one channel serialize.
+  token (the rays' checklist on the walls' ids: 25% less frame memory). The same idea is the packed residual. But writes are ordered per channel by the compiler: two stages writing one channel serialize.
 - **Every fixed width is a level-size assumption:** 256 sector ids, 16-wide one-hots, 'a level has monsters', the
   E1M1 special list. map_probe / map_frame walk / special_test found them in minutes without a playtest.
 - **A test that checks only its endpoint can pass while the rest breaks:** hitscan matched while the renderer read
   ray values (shadowed names in the giant compile function: stages go in their own functions now), and a commented-out
   door flag slipped through until door_test ran. Run the tests a change touches, the suite at a batch's end.
 - **The network as the source of every output stream:** pixels, sound ids, soon words. The host is an I/O device
-  (shows, plays, types in); the deciding token emits what happened. Qwen's commentary is the same pattern.
+  (shows, plays, types in); the deciding token emits what happened.
 - **Depth grows with features** (160x100: 74 -> 86 layers today); sequential choices become one-step forms
   (the sound pick), and reads split so slow values don't hold up fast ones (the shot's hit vs its effects' point).
 - **Write ordering is the compiler's, not the transformer's:** heads and MLPs of one layer may add into one channel
@@ -440,7 +281,7 @@ lookup it replaces. Rows can only be picked by keys, which means one token per r
 spans and texture tokens already are. Also floors and ceilings are not columns of a texture at all (Doom draws them as
 horizontal spans), so they could never be sliced per column. What does carry over: work that is the same for a whole
 run of rows belongs on a run token, and the pixel should do one lookup.
-**Measured why the pixels are expensive** (`exp/group_ops.py`, `exp/zero_units.py`): ~1,580 units per pixel, only 13%
+**Measured why the pixels are expensive** (`exp/group_ops.py`): ~1,580 units per pixel, only 13%
 exactly zero on a real frame, so engine-side skipping cannot help; the cost is the shape "per row x per sprite slot x
 per post": each pixel tests all 8 sprite slots against all 10 posts (and 4 grate slots), present or not.
 **Rejected on the way:** a smaller post limit for sprites (imp frames really have 5-10 posts per column); judging
@@ -528,7 +369,7 @@ the bar's digit math gated by a flag (bar pixels share an engine token group wit
 - **One-hot inputs per token explode the structure analysis** (a row one-hot made every pixel its own input pattern:
   124k patterns, tables over 10 GB): declare them in `onehot_families`.
 - **Debug taps:** `c.dbg_post` / `c.dbg_pix` dicts of expressions survive channel reuse (compiler maps them);
-  `exp/post_dbg.py` reads them at their own layer (attention outputs: one layer later than MLP outputs).
+  read them at their own layer (attention outputs: one layer later than MLP outputs).
 - **Row geometry:** with the status bar the view is 168 rows centred on row 84 (`row_v`), not HT / 2.
 - **Test scripts end with `os._exit(0)`** (GPU teardown can hang on exit): inside the suite that hung the whole
   process; the suite turns it into the end of the test.
@@ -565,7 +406,7 @@ tokens), constant norm (power-of-two ballast), fused hiprtc kernels (`hipk.py`),
 - Speed: `graph_prof.py W H K [top]` (each layer's graph timed, what it holds), `layer_kern.py W H K L1,L2` (each
   head's and the MLP's graph within a layer), `depth.py W H K [n]` (critical path, CPU only), `exact_ab.py W H K
   save|cmp name` (bit-for-bit A/B of an engine change over played tics), `layer_work.py W H K L0-L1` (MLP work per
-  layer by token kind), `group_ops.py W H K kind L0-L1` (which ops a token kind's units come from), `frame_time.py`. (`head_time.py` is stale.)
+  layer by token kind), `group_ops.py W H K kind L0-L1` (which ops a token kind's units come from), `frame_time.py`.
 - Precision: `precision.py` (fp32 vs fp64 per op), `ranges.py` (compile-time ranges), `render_prec.py`.
 
 ## File map

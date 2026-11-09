@@ -1948,7 +1948,7 @@ def writable(c):
     """What the host may write between frames, for the engine's structural planning (Engine._structure): [(flag
     channels, channels)]: on tokens where a flag is non-zero, those inputs can change. Everything else stays as the
     embedded frame has it (a 0 there is 0 forever). The copy-back (FEED), the buttons, the test scripts' state
-    edits (all FEED inputs) and sector edits (edit_demo: world state as tokens)."""
+    edits (all FEED inputs) and sector edits (world state as tokens)."""
     I = c.inputs; out = []
     to = {'player': 'isply', 'movers': 'ismon', 'sectors': 'issec', 'pickups': 'ispick', 'switches': 'isswitch',
           'swcopies': 'isswc', 'drops': 'isdrop', 'fxs': 'isfx'}
@@ -1966,7 +1966,7 @@ def invisible_lines():
     """Two-sided lines that draw nothing: both sides the same floor, ceiling, flats and light, no middle texture,
     and neither sector moved by a door, lift or floor (their heights would change). Left out of the wall list's peel:
     each took a slot in every column it crosses (at the start, 12 of 160 columns ran out of slots before reaching a
-    solid wall). A sector edited by hand (edit_demo) could make one visible: it would not draw."""
+    solid wall). A sector edited by hand could make one visible: it would not draw."""
     LD, S_, D_ = ml.LD, mp['S'], mp['D']; moving = set()
     for L in LD:
         if L[3] in (1, 26, 117) and L[6] != -1: moving.add(D_[L[6]]['sec'])
