@@ -1,4 +1,4 @@
-"""Real Doom, to compare against p(Doom) by hand: ViZDoom (a ZDoom engine) running freedoom1.wad's E1M1 at skill 3
+"""Real Doom, to compare against pDoom by hand: ViZDoom (a ZDoom engine) running freedoom1.wad's E1M1 at skill 3
 (Hurt Me Plenty, as ours), with the status bar, the weapon and real-time play (35 tics a second) in a window.
 Controls as play_live: W A S D move, mouse or arrows turn, left click or Ctrl fires, Space or E uses, Esc for ZDoom's
 menu (quit there, or close the window). play_doom.py [check]   (check: start without a window, run a second, quit)"""

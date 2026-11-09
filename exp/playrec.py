@@ -45,7 +45,7 @@ class Recorder:
         s.path = os.path.join(REC_DIR, f'rec_{stamp}.npz'); s.logpath = os.path.join('logs', f'play_{stamp}.log')
         s.meta = dict(meta, W=af.W, H=af.HT, K=af.K)
         s.log = open(s.logpath, 'w', buffering=1)
-        s.log.write(f'# p(Doom) play log {stamp}: {s.meta}; one line per tic (the inputs of that tic, before the network '
+        s.log.write(f'# pDoom play log {stamp}: {s.meta}; one line per tic (the inputs of that tic, before the network '
                     f'ran); replay: exp/replay.py {s.path}\n')
         s.NI = af.nmovers('imp')
 

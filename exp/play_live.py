@@ -104,7 +104,7 @@ bnames = list(ct.button_inputs(0, 0, 0).keys()); bidx = torch.tensor([c.inputs[k
 bfire = c.inputs['bfire']; buse = c.inputs.get('buse')
 
 log('opening the window'); S = 4 if af.W <= 160 else 2; size = (af.W * S, int(af.HT * S * 1.2))   # window scale
-pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('p(Doom)')
+pygame.init(); screen = pygame.display.set_mode(size); pygame.display.set_caption('pDoom')
 if not int(os.environ.get('FRAMES', 0)): pygame.event.set_grab(True); pygame.mouse.set_visible(False)   # (FRAMES: a test, no grab)
 centre = (size[0] // 2, size[1] // 2); pygame.mouse.set_pos(centre)
 SNAPS = os.path.join('exp', 'snaps')
@@ -218,7 +218,7 @@ while running:
     if len(prof) == 30:                                        # where a frame's time goes (ms), every 30 frames
         pm = 1000 * np.mean(prof, 0); prof = []
         log(f'frame: network {pm[0]:.1f} ms, copy-back {pm[1]:.1f}, picture to CPU {pm[2]:.1f}, window {pm[3]:.1f}')
-    t = time.time(); pygame.display.set_caption(f'p(Doom)  {1 / max(t - t_last, 1e-3):.1f} fps'); t_last = t
+    t = time.time(); pygame.display.set_caption(f'pDoom  {1 / max(t - t_last, 1e-3):.1f} fps'); t_last = t
 exit_deadline()                                                 # (no pygame.quit: ending the process closes the window)
 if rec is not None: rec.close()
 if MAXF: print('DONE'); print('imps at', [(round(float(a) * af.SC), round(float(b) * af.SC)) for a, b in zip(x[mrows, mch['ax']], x[mrows, mch['ay']])])
