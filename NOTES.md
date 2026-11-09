@@ -170,6 +170,9 @@ come after this query" inside graph recording, which E1M1's plan never needed; n
   barons (3003, E1M8's boss and its floor at their death); things: teleport destinations (14).
 - Every unknown special is ignored (the level plays, that line does nothing). Player 1's start comes from the map.
 
+**Qvetch moved (2026-11-09): every Qwen-commentator file and the `qwen` flag of play_live live on the `qvetch` branch now.**
+The next sections describe that work; on `main` the files they name are gone.
+
 ## Qwen integration: the plan (agreed with the owner 2026-11-06: options 1 + 2)
 **What:** live commentary you can talk back to ("Doom itself backseat-driving your Doom"), plus a dungeon master that
 now and then edits the game. Not a player.
@@ -337,6 +340,8 @@ way: every layer through the stock module's code, one at a time (5 GB each), che
 - Which levels ship: E1M1, E1M5 play; E1M2-4 ~16 fps at 160x100, unplayed to the end; E1M6-7 too big. Missing content
   (spectres, lost souls, barons, E1M8's boss floor, stairs, crushers) decides how far a player can get.
 - A level's transition and a real Esc exit, by hand; a run from a clean clone on a clean venv.
+- A technical / interactive explainer page: the owner has one from an outdated snapshot to reuse or replace,
+  https://claude.ai/code/artifact/64b65670-290b-4a1f-9f18-24d2f32abcac
 - Presentation: README, a short video or GIF, the tweet ("Does it run Doom?" / "What's your p(Doom)?"), an honest
   list of what the host does (input, display, copy-back, sound playback) and what it does not.
 
