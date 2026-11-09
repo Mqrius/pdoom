@@ -298,6 +298,31 @@ collapse into one.
   floor read by id when it touches no line. A tic late (the sector decisions come after the movers', since they need
   the player's last token); `exp/monster_lift_test.py`.
 
+## Next: split Qvetch off, release standalone p(Doom) (agreed with the owner 2026-11-09; not started)
+**Split.** GitHub cannot fork a repo into its own owner's account, so "fork" means a `qvetch` branch from today's main
+(8a33bc6), or a second repo. Main then drops it in one commit, no history rewrite. Qvetch-only: exp/ areas, commentator,
+gemv_bench, prompt_view, q4, q4_bench, q4_check, q8_bench, qfast, qfast_check, qwen.toml, qwen_bench, qwen_chat, qwen_lab,
+qwen_prof, qwen_prompts.toml, qwen_readout, story; 13 lines of QWEN hooks in play_live. Stays in main: hard_exit, the
+excepthook, the exit deadline, the frame watchdog (none are Qwen's), engine fixes.
+**Facts found for the release (2026-11-09):**
+- No LICENSE in the repo (nothing is licensed until one is added). Qwen3.5 is Apache 2.0; Freedoom is BSD-style.
+- Runs on AMD only as written: engine.py's fused kernels go through hipk.py (hiprtc, ROCm on Windows, gfx1100). README and
+  HANDOFF.md are stale (README: "Python 3.13", old scripts). constraints.txt is the only dependency record.
+- Nothing has a one-command start; the WAD goes in wad_in/ by hand; first start compiles and plans (minutes);
+  .cache/ is 22 GB here and engine caches are never pruned (keyed by source hash, every code change adds more).
+**Open decisions (the owner's):** what the release is (code that builds the weights; or a downloadable checkpoint too, e.g.
+on Hugging Face: it would hold Freedoom's art, which BSD allows); supported hardware (AMD only, or a CUDA port first); default
+resolution and levels; what the headline claim is, stated so it survives a close look (see The goal).
+**Before release, unverified or unfinished:**
+- The full suite has not run since the sight cull and FusedHead.cap_for (run at 160x100 and 320x200).
+- Stock-transformers proof: stock_full.py is the "really runs in an unmodified Qwen3_5TextModel" evidence; re-run it on
+  the final circuit.
+- Which levels ship: E1M1, E1M5 play; E1M2-4 ~16 fps at 160x100, unplayed to the end; E1M6-7 too big. Missing content
+  (spectres, lost souls, barons, E1M8's boss floor, stairs, crushers) decides how far a player can get.
+- A level's transition and a real Esc exit, by hand; a run from a clean clone on a clean venv.
+- Presentation: README, a short video or GIF, the tweet ("Does it run Doom?" / "What's your p(Doom)?"), an honest
+  list of what the host does (input, display, copy-back, sound playback) and what it does not.
+
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
   sequence, and the only way backwards is the host's copy-back (one tic). Autoaim needed its own ray tokens after
