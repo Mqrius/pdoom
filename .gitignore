@@ -12,3 +12,4 @@ exp/recs/
 exp/replay_*.png
 logs/play_*.log
 exp/snaps/
+!docs/*.png
