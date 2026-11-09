@@ -1,5 +1,5 @@
 """Play the network live: WASD to move and strafe, the mouse (or the arrow keys) to turn, Esc to quit.
-play_live.py [W H K] [imp] [mute]   (default 160 100 24; imp: an imp stands in front of the start, awake; mute: no
+play_live.py [W H K] [imp] [mute]   (default 320 200 24; imp: an imp stands in front of the start, awake; mute: no
 sound; MAP=E1Mn: another level, see NOTES)
 Space or E: use (doors, lift switches). Left mouse button or Ctrl: fire (the pistol; the bullet hits what the centre pixel shows).
 F2: mark this moment in the play log (no freezing). Every tic is recorded (exp/playrec.py: exp/recs/, logs/play_*.log;
@@ -9,7 +9,7 @@ exact frame; exp/snap_trace.py reads it), Tab or Esc goes back to the game.
 Each frame is one Doom tic: the host writes the keys and the mouse's turn into the player token, runs the network,
 shows its pixels, and copies the final token's next-state outputs back into the player token (it computes no game
 logic; it plays the sound ids the network outputs: exp/sound.py).
-At ~3 frames a second the game runs at about a tenth of Doom's 35 tics a second: slow motion, every tic exact."""
+One tic per frame: below Doom's 35 frames a second the game runs in slow motion (about 20 tics a second at 320x200)."""
 import os, sys, time, threading, traceback
 
 
@@ -40,7 +40,7 @@ import numpy as np, torch, pygame
 sys.path.insert(0, '.'); sys.path.insert(0, 'exp')
 IMP = 'imp' in sys.argv[1:]; MUTE = 'mute' in sys.argv[1:]
 ARGV = list(sys.argv); nums = [a for a in sys.argv[1:] if a not in ('imp', 'mute')]
-W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['160', '100', '24'])
+W_, H_, K_ = (nums[:3] if len(nums) > 2 else ['320', '200', '24'])
 sys.argv = [sys.argv[0], W_, H_, K_]
 import attn_full as af, control as ct
 from engine import Engine
@@ -84,7 +84,9 @@ def next_level(secret):
     exit_deadline()
     if rec is not None: rec.close()
     env = dict(os.environ, MAP=nxt, PDOOM_CARRY='1'); env.pop('NEXT_AT', None)
-    import subprocess; subprocess.Popen([sys.executable] + ARGV, env=env); hard_exit()
+    argv = ARGV                                             # (only E1M1 is measured at full resolution: the others may not fit)
+    if af.W > 160 and nxt != 'E1M1': argv = [ARGV[0], '160', '100', K_] + [a_ for a_ in ARGV[1:] if a_ in ('imp', 'mute')]
+    import subprocess; subprocess.Popen([sys.executable] + argv, env=env); hard_exit()
 mrows = torch.nonzero(x[:, c.inputs['ismon']] > 0.5).flatten(); mst, mtics = c.inputs['mst'], c.inputs['mtics']
 fb = af.Feedback(c, x, 4)                                   # what the host copies back each tic (af.FEED)
 OC = [0] + [next(iter(c.outputs[k])) for k in ('r', 'g', 'b')] + fb.OC

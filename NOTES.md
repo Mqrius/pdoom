@@ -311,8 +311,8 @@ excepthook, the exit deadline, the frame watchdog (none are Qwen's), engine fixe
 - No LICENSE in the repo (nothing is licensed until one is added). Qwen3.5 is Apache 2.0; Freedoom is BSD-style.
 - Runs on AMD only as written: engine.py's fused kernels go through hipk.py (hiprtc, ROCm on Windows, gfx1100). README and
   HANDOFF.md are stale (README: "Python 3.13", old scripts). constraints.txt is the only dependency record.
-- Nothing has a one-command start; the WAD goes in wad_in/ by hand; first start compiles and plans (minutes);
-  .cache/ is 22 GB here and engine caches are never pruned (keyed by source hash, every code change adds more).
+- `pdoom.py` is the one-command start (venv, torch from AMD's index, Freedoom checked by hash). First start compiles and
+  plans (minutes); .cache/ holds 3.4-4.3 GB per level and size and `cache_trim` keeps it bounded.
 **Open decisions (the owner's):** what the release is (code that builds the weights; or a downloadable checkpoint too, e.g.
 on Hugging Face: it would hold Freedoom's art, which BSD allows); supported hardware (AMD only, or a CUDA port first); default
 resolution and levels; what the headline claim is, stated so it survives a close look (see The goal).
@@ -335,8 +335,8 @@ stock class has only ever run an 80x50 crop of an old version (46 s a frame on C
 way: every layer through the stock module's code, one at a time (5 GB each), checked against the engine.
 **Before release, unverified or unfinished:**
 - The full suite has not run since the sight cull and FusedHead.cap_for (run at 160x100 and 320x200).
-- Stock-transformers proof: stock_full.py is the "really runs in an unmodified Qwen3_5TextModel" evidence; re-run it on
-  the final circuit.
+- Stock-transformers proof: stock_full.py belongs to the first design (compile_scene, the map in the weights) and says nothing
+  about today's network. Needed: every layer through the stock module's code, one at a time, compared with the engine.
 - Which levels ship: E1M1, E1M5 play; E1M2-4 ~16 fps at 160x100, unplayed to the end; E1M6-7 too big. Missing content
   (spectres, lost souls, barons, E1M8's boss floor, stairs, crushers) decides how far a player can get.
 - A level's transition and a real Esc exit, by hand; a run from a clean clone on a clean venv.

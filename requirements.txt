@@ -1,0 +1,7 @@
+numba==0.68.1
+numpy==2.5.4
+pillow==13.0.0
+pygame-ce==2.5.8
+safetensors==0.8.0
+tokenizers==0.23.3
+transformers==5.22.1
