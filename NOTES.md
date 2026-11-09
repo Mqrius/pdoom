@@ -335,7 +335,7 @@ stock class has only ever run an 80x50 crop of an old version (46 s a frame on C
 way: every layer through the stock module's code, one at a time (5 GB each), checked against the engine.
 **Before release, unverified or unfinished:**
 - The full suite has not run since the sight cull and FusedHead.cap_for (run at 160x100 and 320x200).
-- Stock-transformers proof: stock_full.py belongs to the first design (compile_scene, the map in the weights) and says nothing
+- Stock-transformers proof: stock_full.py (removed, in git history) belonged to the first design (the map in the weights) and said nothing
   about today's network. Needed: every layer through the stock module's code, one at a time, compared with the engine.
 - Which levels ship: E1M1, E1M5 play; E1M2-4 ~16 fps at 160x100, unplayed to the end; E1M6-7 too big. Missing content
   (spectres, lost souls, barons, E1M8's boss floor, stairs, crushers) decides how far a player can get.
