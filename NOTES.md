@@ -313,6 +313,20 @@ excepthook, the exit deadline, the frame watchdog (none are Qwen's), engine fixe
 **Open decisions (the owner's):** what the release is (code that builds the weights; or a downloadable checkpoint too, e.g.
 on Hugging Face: it would hold Freedoom's art, which BSD allows); supported hardware (AMD only, or a CUDA port first); default
 resolution and levels; what the headline claim is, stated so it survives a close look (see The goal).
+**Decided (owner, 2026-11-09):** Qvetch goes on a `qvetch` branch. Code on GitHub only, no Hugging Face. 320x200 is the default
+(the owner plays 160x100 for smoothness). The README gets an honest list (exact / fuzzy / cheated / not implemented / doesn't
+run), then a technical section: the tricks and where they came from (HANDOFF.md lists the prior work: Qwenputer,
+nesformer, qwenputer-doom, weight-space programming). The one-sentence claim: the owner has one, take the best of both.
+Licence: the owner wants "anyone can do anything", but thinker.py copies Doom's GPL tables (info.c's states, m_random.c) and
+much logic is ported from its code: open question, GPL-2.0-or-later is the safe choice.
+**CUDA (sized 2026-11-09):** the 10 fused kernels are already plain CUDA C++ (the engine has nothing HIP-specific in them).
+hipk.py (58 lines) would need an NVRTC + cuLaunchKernel twin; hard_exit is Windows-only. An hour or so, but nothing here
+can test it (one AMD card): ship AMD, invite the PR, or include it marked untested.
+**Unmodified Qwen FPS (computed 2026-11-09, not measured):** the whole game does not fit. Dense in the stock class: 88-128 B
+parameters (hidden 16,384, 86 layers), 0.4-0.5 TB at fp32, 700-775k tokens, hidden state 46-51 GB. A forward pass without
+a cache is ~1.5 EFLOP (crude): about half a day per frame on this card even if it fitted; hours with the prefix cached. The
+stock class has only ever run an 80x50 crop of an old version (46 s a frame on CPU, HANDOFF). A real number needs another
+way: every layer through the stock module's code, one at a time (5 GB each), checked against the engine.
 **Before release, unverified or unfinished:**
 - The full suite has not run since the sight cull and FusedHead.cap_for (run at 160x100 and 320x200).
 - Stock-transformers proof: stock_full.py is the "really runs in an unmodified Qwen3_5TextModel" evidence; re-run it on
