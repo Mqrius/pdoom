@@ -112,8 +112,9 @@ picks that row of a table. Doom's state table, random tables, sprites and palett
 
 **One position per pixel,** all sharing weights, like a fragment shader. Columns come before pixels: each column token
 peels its 24 nearest walls front to back by attention, then span tokens work out which surface owns which rows, as
-Doom's renderer does, and a pixel only finds its span and fetches a texel. The earlier version of this idea, with the
-pixel as the unit, came from the [raycaster on E1M1's floor plan](https://github.com/mapestree/qwenputer-doom).
+Doom's renderer does, and a pixel only finds its span and fetches a texel. Earlier compiled-Qwen Doom work, such as
+[qwenputer-doom](https://github.com/mapestree/qwenputer-doom), ran serially on a CPU compiled into the model. Doing the
+whole frame in one parallel pass is what makes it interactive.
 
 **Prefer one-hot queries and keys carrying the value.** Thermometer-coded queries made each key sum about 320 products,
 and a one-hot column query is one. This halved the cost of a peel.
@@ -129,7 +130,7 @@ keeps only the units that reach an output that is read. The plan is checked agai
 as unsound if it disagrees. Hard picks and bucketed lookups replace softmax over hundreds of thousands of keys. Static
 tokens are cached in a prefix bank.
 
-**Making it fast on a GPU.** About 10 fused kernels replace thousands of small ones (`engine.FusedHead`), compiled at runtime
+**Making it fast on a GPU.** Each attention head runs as one fused kernel instead of a chain of small ones (`engine.FusedHead`), compiled at runtime
 with hiprtc so nothing but Python and pip is needed (`hipk.py`). Each layer is replayed as a captured GPU graph, and
 only the rows the host wrote are copied between frames.
 
