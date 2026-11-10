@@ -2,7 +2,7 @@
 
 **Doom, running in the brain of an LLM. Game state and textures go in, pixels come out.**
 
-<img src="docs/hero.png" width="640" alt="A hall in the first level with the pistol raised and Doom's status bar, as output by the network">
+<img src="docs/play.gif" width="640" alt="A recorded fight in the first level: a demon charges across the nukage, the player shoots it and imps, and takes a hit">
 
 The picture and the game logic are computed by a neural network with Qwen3.5's architecture. Nobody trained it. A
 compiler turned the game into weights, the way C becomes machine code.
@@ -22,7 +22,7 @@ The last layer's numbers are the output. On the pixel tokens they're the colours
 they're the world one step later, which is copied back in as the next input. One forward pass is one tic, Doom's
 unit of game time.
 
-<img src="docs/kill.png" width="800" alt="Four frames: firing at an imp at point-blank range, the imp hit and bleeding, collapsing, and dead on the floor">
+<img src="docs/kill.png" width="800" alt="Four frames of the network's output: firing at a demon, the demon recoiling at point-blank range, being shot apart, and collapsing">
 
 ## What it is, and what it isn't
 
@@ -33,13 +33,9 @@ unit of game time.
 | **Outside the network** | A small host passes in your keys, shows the pixels, copies the state back and plays the sounds. |
 | **Not the stock runtime** | A custom engine runs the weights, skipping work it can prove is zero. Written out in full the model would be about 0.5 TB, so the whole game has never run on the unmodified `transformers` code. |
 | **Not Qwen's mind** | It has Qwen3.5's shape and none of its trained weights. It can't chat. |
-| **Missing** | Spectres, lost souls, barons, stairs, crushers, menus and saves. |
+| **Missing** | Spectres, lost souls, barons, the chaingun and bigger weapons, stairs, crushers, menus and saves. |
 
 The levels and art are [Freedoom](https://freedoom.github.io/)'s, a free replacement for Doom's. The full list of differences is in [NOTES.md](NOTES.md).
-
-<img src="docs/vs_doom.png" width="800" alt="The same spot in pDoom, left, and in the ViZDoom engine, right">
-
-*pDoom on the left, the ViZDoom engine on the right. Only the view is matched, so ammo and armour differ.*
 
 ## Run it
 

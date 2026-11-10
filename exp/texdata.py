@@ -39,7 +39,8 @@ SPRITES = {
 # Berserk heals to 100 (no berserk fist yet). Not here (stay scenery): backpack, weapons other than the chainsaw,
 # powerups other than berserk and soulsphere.
 AMAX = dict(am=200.0, sh=50.0, rk=50.0, ce=300.0)
-PICKUPS = {2014: (None, 0, dict(h200=1, cnt=1)), 2015: (None, 0, dict(a200=1, abon=1, cnt=1)), 2013: (None, 0, dict(h200=100, cnt=1)),
+PICKUPS = {2026: (None, 0, dict(cnt=1)),                             # the computer map: taken and counted (no automap to fill in)
+           2014: (None, 0, dict(h200=1, cnt=1)), 2015: (None, 0, dict(a200=1, abon=1, cnt=1)), 2013: (None, 0, dict(h200=100, cnt=1)),
            2011: ('hp', 100, dict(h100=10)), 2012: ('hp', 100, dict(h100=25)), 2023: (None, 0, dict(h100=100, pstr=1, cnt=1)),
            2018: ('ap', 100, dict(a100=100, at=1)), 2019: ('ap', 200, dict(a200=200, at=2)),
            2007: ('am', 200, dict(am=10)), 2048: ('am', 200, dict(am=50)), 2008: ('sh', 50, dict(sh=4)),

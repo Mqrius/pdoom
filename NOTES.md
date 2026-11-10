@@ -185,7 +185,9 @@ card even if it fitted; hours with the prefix cached.
 - Other levels at 320x200 are unmeasured, so they run at 160x100.
 - A technical / interactive explainer page: the owner has one from an outdated snapshot to reuse or replace,
   https://claude.ai/code/artifact/64b65670-290b-4a1f-9f18-24d2f32abcac
-- Presentation: a short video or GIF, the tweet ("Does it run Doom?" / "What's your p(Doom)?").
+- Presentation: the tweet ("Does it run Doom?" / "What's your p(Doom)?"). The README's GIF and stills are recorded E1M1 runs redrawn at 320x200.
+- E1M3's normal exit needs its stairs: the green switch at (-2200, 1496) is special 7 (build stairs, tag 18, five sectors, +8 each), not implemented. Special 20 (raise floor, tag 16) and 138 (lights) are missing there too.
+- The computer map (2026) is now a pickup with no effect, but the network hasn't been seen taking one: the E1M2 test placed the player beside it and neither network nor reference took it. Check by walking onto it.
 
 ## What this session taught (2026-11-06)
 - **Token order is the dataflow.** Attention only looks back: whatever must be read has to sit earlier in the
