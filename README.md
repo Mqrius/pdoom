@@ -1,76 +1,64 @@
 # pDoom
 
-**Doom, running in the brain of an LLM. Game state and textures go in, pixels come out.**
+**Playable Doom, compiled straight into Qwen3.5 weights. Game state and textures go in, pixels come out.**
 
-<img src="docs/play.gif" width="640" alt="A recorded fight in the first level: a demon charges across the nukage, the player shoots it and imps, and takes a hit">
+<img src="docs/play.gif" width="640" alt="A recorded fight in E1M1: a demon charges across the nukage, the player shoots it and imps, and takes a hit">
 
-The picture and the game logic are computed by a neural network with Qwen3.5's architecture. Nobody trained it. A
-compiler turned the game into weights, the way C becomes machine code.
+This started with a joke prompt after seeing [Qwenputer](https://github.com/divagr18/qwenputer) and [nesformer](https://github.com/dbreunig/nesformer):
 
-## What is this?
+> *"A RISC CPU and a NES CPU embedded entirely in neural weights. Very clever, but it begs the question: what's your current P(Doom)? Aka the chance that we can run Doom in Qwen weights."*
 
-A language model is a stack of layers working on a long row of tokens. In each layer, every token can look at the
-tokens before it and do a little arithmetic. Normally the tokens are words, training sets the weights, and what
-comes out is the next word.
+Claude's forecast: **~1% within 5 years** for real-time play (nudged up to ~2% when I suggested compiling Doom directly instead of emulating a CPU, with ~25 seconds per frame even for an aggressive single-map build).
 
-pDoom keeps the machinery and changes the rest. The row is 775,000 tokens holding the textures, the map, your key
-presses and one blank token per pixel. They pass through 86 layers.
+Turns out that estimate assumed a serial CPU stepping token-by-token. pDoom throws out the CPU and runs the entire frame in parallel in **one forward pass** of an 86-layer Qwen3.5 transformer. Nobody trained it on gameplay footage—this isn't a diffusion world model hallucinating hallways. A compiler (`compiler.py`) translates Doom's actual renderer, physics, weapons, and monster AI directly into attention heads and MLP weights, the way a C compiler emits machine code.
+
+Run through a custom sparse engine that skips the compiled model's zeros, it plays live on a single GPU at ~20 fps at full 320×200 (or ~30 fps at 160×100): WASD and mouse look, walls and lighting, doors, lifts, teleporters, pickups, imps throwing fireballs, demons charging you, death and restart, and the end-of-level tally screen. One forward pass is one game tic.
+
+## How a single frame works
+
+A language model runs a stack of layers over a sequence of tokens, letting each token attend to earlier ones and do some math. Normally those tokens are words and the output is the next word.
+
+pDoom keeps the transformer machinery and turns the token sequence into working memory. Every tic, roughly **775,000 tokens** go in: every texture and Doom lookup table (~611k tokens, cached once), the map's sectors, walls, and monsters, your key presses, and 64,000 blank screen tokens (one per pixel).
 
 <img src="docs/one-tic.svg" width="660" alt="Textures, the map, your keys and a blank screen go in as tokens. 86 layers draw the frame and play the game. The last layer's activations are the pixels and the next tic's state, which loops back in.">
 
-The last layer's numbers are the output. On the pixel tokens they're the colours on your screen. On the game tokens
-they're the world one step later, which is copied back in as the next input. One forward pass is one tic, Doom's
-unit of game time.
+They pass through 86 layers of causal attention and SwiGLU MLPs. At the far end, the pixel tokens hold the RGB colours for your screen, and the game tokens hold the world one tic later. A thin host loop copies that state straight back into the next pass's input, and the whole thing runs again.
 
 <img src="docs/kill.png" width="800" alt="Four frames of the network's output: firing at a demon, the demon recoiling at point-blank range, being shot apart, and collapsing">
 
-## What it is, and what it isn't
+## How you actually cram Doom into a transformer
 
-| | |
-|---|---|
-| **In the network** | Drawing, movement, collision, doors, lifts, monsters, shooting, damage, pickups, the status bar, and which sound to play. |
-| **Close, not exact** | Rules are tested step by step against logic written from Doom's source, but some details differ. |
-| **Outside the network** | A small host passes in your keys, shows the pixels, copies the state back and plays the sounds. |
-| **Not the stock runtime** | A custom engine runs the weights, skipping work it can prove is zero. Written out in full the model would be about 0.5 TB, so the whole game has never run on the unmodified `transformers` code. |
-| **Not Qwen's mind** | It has Qwen3.5's shape and none of its trained weights. It can't chat. |
-| **Missing** | Spectres, lost souls, barons, the chaingun and bigger weapons, stairs, crushers, menus and saves. |
+Building a 3D shooter out of matrix multiplies and softmax takes a few fun hacks:
 
-The levels and art are [Freedoom](https://freedoom.github.io/)'s, a free replacement for Doom's. The full list of differences is in [NOTES.md](NOTES.md).
+- **Token order is control flow.** Causal attention can only look backwards, so the layout of the sequence *is* the program's execution order. Textures and map geometry sit up front; walls, columns, spans, and pixels come next; your shotgun has to sit *after* the renderer so it can look back at what's under the crosshair. The only way information flows backwards is through the next tic.
+- **Depth peeling in 24 attention layers.** Each screen column token uses an attention layer to find the nearest wall it hasn't drawn yet, marks it off, and repeats 24 layers deep.
+- **Lookup tables by attention.** With query `i` and row `k`, an attention score of `2ik - k²` peaks cleanly at `k = i`. That's how the network reads Doom's RNG table, monster state tables, and colour palette.
+- **Multiplying in SwiGLU and pinning RMSNorm.** SwiGLU's gated product approximates `a * b` as `silu(K + a) * b - silu(K) * b` when the offset `K` is large. To stop RMSNorm from rescaling everything unpredictably, channel 0 holds a huge power of two (`2^44`), locking the denominator to a known exact constant (borrowed from [qwenTPU](https://github.com/Bobliuuu/qwentpu)).
+- **Running a 0.5 TB model at 20 fps.** Written out densely in fp32, this would be a ~100B-parameter (~0.5 TB) Qwen3.5 model—way too big for a consumer card, and hours per frame on unmodified Hugging Face `transformers`, so the full game has never run on the stock dense runtime. Almost all of those weights are exact zeros, though. `engine.py` reads the weights alone (knowing nothing about Doom), prunes everything it can prove is zero (inspired by [nesformer](https://github.com/dbreunig/nesformer)), and fuses what's left into GPU kernels. On smaller stages like movement, `exp/engine_vs_stock.py` checks the sparse engine directly against the unmodified `Qwen3_5TextModel`.
 
-## Run it
+## Play it
 
-You need Windows, Python 3.12 and an AMD Radeon RX 7900 card with 20 GB. It has only been tested on a 7900 XT.
+Out of the box, this is set up for my machine: **Windows**, **Python 3.12**, and an **AMD Radeon RX 7900 XT (20 GB)**.
 
 ```bash
 py -3.12 pdoom.py
 ```
 
-The first run sets everything up, and compiling each level takes a few minutes once. WASD and mouse to move, click to
-fire, Space to use, 1-3 for weapons, Esc to quit. It runs at about 20 fps at 320x200.
+The first run sets up `.venv`, downloads [Freedoom](https://freedoom.github.io/), and compiles the level (a few minutes once, then cached). Controls are WASD + mouse to move and aim, click to fire, Space to use doors and switches, `1`–`3` for weapons, and `Esc` to quit.
 
-For about 30 fps at 160x100:
+- **Smoother (~30 fps at 160×100):** `py -3.12 pdoom.py 160`
+- **Other Episode 1 levels (160×100 only for now):** `py -3.12 pdoom.py E1M5` (`E1M6` and `E1M7` don't fit in 20 GB VRAM yet)
+- **Other GPUs / Linux:** Only the ~50-line loader in `hipk.py` is AMD/HIP-specific (and a couple of small bits in the launcher are Windows-specific)—the fused kernels are already plain CUDA-style C++. Point a coding agent at it and it should be able to adapt it to any GPU with 20+ GB VRAM in a few minutes (16 GB might also work, especially at 160×100). Pull requests are very welcome.
+- **Want an actual LLM watching you play?** Check out the `qvetch` branch, where a real Qwen reads the live game state and comments on your run.
 
-```bash
-py -3.12 pdoom.py 160
-```
+## The fine print
 
-Other levels run at 160x100 only, for example `py -3.12 pdoom.py E1M5`. E1M6 and E1M7 don't fit yet. NVIDIA isn't supported, but only
-`hipk.py` is AMD-specific, so pull requests are welcome. On the `qvetch` branch, a real Qwen comments on your play.
+- **What the host does:** `exp/play_live.py` is just an I/O wrapper. It feeds in your keyboard/mouse state, displays the output pixels, copies the updated game-state channels back for the next tic, and plays Freedoom's sound lumps when the network flags a sound event. No game logic or rendering runs in Python.
+- **Qwen's architecture, not Qwen's mind:** `main` has none of Qwen's trained weights, so it can't chat with you.
+- **Close to Doom, not demo-exact:** Mechanics are tested tic-by-tic against a reference ported from Doom's source, aiming for *feels like Doom* rather than bit-exact demo compatibility (e.g. parallel RNG, no monster infighting). Still missing: spectres, lost souls, barons, the chaingun and heavier weapons, stairs, crushers, menus, and saves. See [NOTES.md](NOTES.md) for the full list of differences.
 
-## For the transformer-curious
+## Prior art & licence
 
-- **Multiplying with an MLP.** SwiGLU's gate gives `silu(K + a) * b - silu(K) * b`, close to `a * b` when the offset `K` is large.
-- **Table lookups by attention.** With query `i` and row `k`, the score `2ik - k²` peaks at `k = i`. Doom's state table,
-  random numbers and palette are read this way.
-- **Exact normalisation.** One channel holds a huge power of two, so each RMSNorm divides by a known constant
-  (from [qwenTPU](https://github.com/Bobliuuu/qwentpu)).
-- **Peeling walls.** Each screen column's token finds its nearest wall not yet taken, one attention layer at a time, 24 deep.
-- **Token order is program order,** because attention only looks back.
-- **A sparse engine.** From the weights alone, knowing nothing about Doom, `engine.py` works out what can't be zero and
-  runs the rest as fused GPU kernels (zero-skipping from [nesformer](https://github.com/dbreunig/nesformer)).
+Other compiled-transformer projects worth seeing: [Qwenputer](https://github.com/divagr18/qwenputer), [qwenTPU](https://github.com/Bobliuuu/qwentpu), [nesformer](https://github.com/dbreunig/nesformer), and [weight-space programming](https://rikiyat.github.io/blog/weight-space-programming/).
 
-Compiled-transformer prior art: [Qwenputer](https://github.com/divagr18/qwenputer) and [weight-space programming](https://rikiyat.github.io/blog/weight-space-programming/).
-
-## Licence
-
-GPL-2.0-or-later, because the game logic and tables derive from [id Software's Doom source](https://github.com/id-Software/DOOM).
+Licensed under **GPL-2.0-or-later**, since the game logic and tables derive from [id Software's Doom source](https://github.com/id-Software/DOOM). Levels and art are from [Freedoom](https://freedoom.github.io/).
