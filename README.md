@@ -16,13 +16,13 @@ Run through a custom sparse engine that skips the compiled model's zeros, it pla
 
 ## How a single frame works
 
-A language model runs a stack of layers over a sequence of tokens, letting each token attend to earlier ones and do some math. Normally those tokens are words and the output is the next word.
+A language model runs a stack of layers over a sequence of positions, letting each one attend to earlier positions and update its residual stream. Normally the input is word embeddings and an LM head turns the final residual into next-word probabilities.
 
-pDoom keeps the transformer machinery and turns the token sequence into working memory. Every tic, roughly **775,000 tokens** go in: every texture and Doom lookup table (~611k tokens, cached once), the map's sectors, walls, and monsters, your key presses, and 64,000 blank screen tokens (one per pixel).
+pDoom keeps the transformer stack, drops the LM head, and uses the sequence as working memory. Every tic, roughly **775,000 positions** go in as `inputs_embeds`, laid out in causal order: every texture and Doom lookup table (~611k positions, cached once), your keys and the live map (sectors, doors, walls, monsters), a blank screen of 64,000 pixel positions plus 12 shot-ray positions, and game-state slots at the end.
 
-<img src="docs/one-tic.svg" width="660" alt="Textures, the map, your keys and a blank screen go in as tokens. 86 layers draw the frame and play the game. The last layer's activations are the pixels and the next tic's state, which loops back in.">
+<img src="docs/one-tic.svg" width="660" alt="775,000 input positions (textures and tables, keys and map, blank screen and shot rays, logic and state slots) pass through 86 layers in one forward pass. With no LM head, the final residual stream yields RGB channels on the pixel positions and next-tic state channels on the game-state positions, which loop back into the next input.">
 
-They pass through 86 layers of causal attention and SwiGLU MLPs. At the far end, the pixel tokens hold the RGB colours for your screen, and the game tokens hold the world one tic later. A thin host loop copies that state straight back into the next pass's input, and the whole thing runs again.
+They pass through 86 layers of causal attention and SwiGLU MLPs. There is no token sampling at the end—what comes out is the **final residual stream** (`last_hidden_state`). Three channels (`r`, `g`, `b`) on the 64,000 pixel positions are read straight out as the frame you see, and state channels on the game-state positions hold the world one tic later. A thin host loop copies those updated state channels back into `inputs_embeds` for the next pass, and the whole thing runs again.
 
 <img src="docs/kill.png" width="800" alt="Four frames of the network's output: firing at a demon, the demon recoiling at point-blank range, being shot apart, and collapsing">
 
@@ -30,8 +30,8 @@ They pass through 86 layers of causal attention and SwiGLU MLPs. At the far end,
 
 Building a 3D shooter out of matrix multiplies and softmax takes a few fun hacks:
 
-- **Token order is control flow.** Causal attention can only look backwards, so the layout of the sequence *is* the program's execution order. Textures and map geometry sit up front; walls, columns, spans, and pixels come next; your shotgun has to sit *after* the renderer so it can look back at what's under the crosshair. The only way information flows backwards is through the next tic.
-- **Depth peeling in 24 attention layers.** Each screen column token uses an attention layer to find the nearest wall it hasn't drawn yet, marks it off, and repeats 24 layers deep.
+- **Sequence order is control flow.** Causal attention can only look backwards, so the layout of the sequence *is* the program's execution order. Textures and map geometry sit up front; walls and monsters come next; the 12 autoaim and pellet ray positions sit after the walls (with the 9 shot rays after the 3 autoaim tries so they can read the winning aim slope), and monster updates sit after the shot so they know when they got hit. The only way information flows backwards is through the next tic.
+- **Depth peeling in 24 attention layers.** Each screen column uses an attention layer to find the nearest wall it hasn't drawn yet, marks it off, and repeats 24 layers deep (and each shot ray peels its 12 nearest wall/monster intercepts the same way).
 - **Lookup tables by attention.** With query `i` and row `k`, an attention score of `2ik - k²` peaks cleanly at `k = i`. That's how the network reads Doom's RNG table, monster state tables, and colour palette.
 - **Multiplying in SwiGLU and pinning RMSNorm.** SwiGLU's gated product approximates `a * b` as `silu(K + a) * b - silu(K) * b` when the offset `K` is large. To stop RMSNorm from rescaling everything unpredictably, channel 0 holds a huge power of two (`2^44`), locking the denominator to a known exact constant (borrowed from [qwenTPU](https://github.com/Bobliuuu/qwentpu)).
 - **Running a 0.5 TB model at 20 fps.** Written out densely in fp32, this would be a ~100B-parameter (~0.5 TB) Qwen3.5 model—way too big for a consumer card, and hours per frame on unmodified Hugging Face `transformers`, so the full game has never run on the stock dense runtime. Almost all of those weights are exact zeros, though. `engine.py` reads the weights alone (knowing nothing about Doom), prunes everything it can prove is zero (inspired by [nesformer](https://github.com/dbreunig/nesformer)), and fuses what's left into GPU kernels. On smaller stages like movement, `exp/engine_vs_stock.py` checks the sparse engine directly against the unmodified `Qwen3_5TextModel`.
